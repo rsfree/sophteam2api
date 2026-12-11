@@ -54,10 +54,14 @@ func DefaultConfig() Config {
 
 // State 需要跨重启保留的本地状态。会话 token 会随刷新轮换，必须落盘。
 type State struct {
-	AccessToken      string            `json:"access_token,omitempty"`
-	RefreshToken     string            `json:"refresh_token,omitempty"`
-	Expires          time.Time         `json:"expires,omitempty"`
-	LastDailyDate    string            `json:"last_daily_date,omitempty"`
+	AccessToken   string    `json:"access_token,omitempty"`
+	RefreshToken  string    `json:"refresh_token,omitempty"`
+	Expires       time.Time `json:"expires,omitempty"`
+	LastDailyDate string    `json:"last_daily_date,omitempty"`
+	// LastDailyAttempt / DailyFailCount 用于失败重试：只在「全部成功」时推进
+	// LastDailyDate，否则按指数退避重试，避免一次网络抖动就整日漏签。
+	LastDailyAttempt time.Time         `json:"last_daily_attempt,omitempty"`
+	DailyFailCount   int               `json:"daily_fail_count,omitempty"`
 	LastCheckInDate  string            `json:"last_check_in_date,omitempty"`
 	LastCheckInAt    time.Time         `json:"last_check_in_at,omitempty"`
 	LastCheckInTotal int64             `json:"last_check_in_total,omitempty"`
@@ -396,12 +400,12 @@ func (s *Service) ClaimAll(ctx context.Context) ([]ClaimOutcome, error) {
 		}
 		out = append(out, oc)
 	}
-	if len(out) > 0 {
-		s.mu.Lock()
-		s.state.LastClaimAt = s.cfg.Now()
-		s.mu.Unlock()
-		_ = s.Save()
-	}
+	// 无论有没有可领项都要记录时间：否则「当前无奖励可领」会让调度每分钟
+	// 重新拉一次快照，白白放大上游调用。
+	s.mu.Lock()
+	s.state.LastClaimAt = s.cfg.Now()
+	s.mu.Unlock()
+	_ = s.Save()
 	return out, firstErr
 }
 
@@ -489,7 +493,14 @@ func (s *Service) RunDaily(ctx context.Context) *DailyOutcome {
 		out.Claimed = claims
 	}
 	s.mu.Lock()
-	s.state.LastDailyDate = out.Date
+	s.state.LastDailyAttempt = now
+	if len(out.Errors) == 0 {
+		s.state.LastDailyDate = out.Date
+		s.state.DailyFailCount = 0
+	} else {
+		// 失败不推进 LastDailyDate：否则当天再也不会重试，一次失败等于漏签一天。
+		s.state.DailyFailCount++
+	}
 	s.mu.Unlock()
 	_ = s.Save()
 	return out
@@ -513,6 +524,37 @@ func (s *Service) RunScheduler(ctx context.Context) {
 	}
 }
 
+// dailyDue 判断每日例行是否该跑，含失败退避。
+//
+// 退避序列 1,2,4,8,16,32 分钟封顶：没有退避的话每个 tick 都会重打上游，
+// 上游限流时反而更难恢复；而完全不重试则一次抖动就漏签一整天。
+func (s *Service) dailyDue(now time.Time) bool {
+	if !s.cfg.AutoCheckIn {
+		return false
+	}
+	s.mu.Lock()
+	lastDaily := s.state.LastDailyDate
+	attempt, fails := s.state.LastDailyAttempt, s.state.DailyFailCount
+	s.mu.Unlock()
+
+	if lastDaily == now.Format("2006-01-02") {
+		return false
+	}
+	if now.Hour() < s.cfg.CheckInHour {
+		return false
+	}
+	if fails > 0 && !attempt.IsZero() {
+		shift := fails - 1
+		if shift > 5 {
+			shift = 5
+		}
+		if now.Sub(attempt) < time.Duration(1<<shift)*time.Minute {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) tickScheduler(ctx context.Context) {
 	if !s.HasSession() {
 		return
@@ -526,6 +568,22 @@ func (s *Service) tickScheduler(ctx context.Context) {
 	s.mu.Unlock()
 
 	dueDaily := s.cfg.AutoCheckIn && lastDaily != today && now.Hour() >= s.cfg.CheckInHour
+	// 失败退避：1,2,4,8,16,32 分钟封顶。没有退避的话每个 tick 都会重打上游，
+	// 上游限流时反而更难恢复。
+	if dueDaily {
+		s.mu.Lock()
+		attempt, fails := s.state.LastDailyAttempt, s.state.DailyFailCount
+		s.mu.Unlock()
+		if fails > 0 && !attempt.IsZero() {
+			shift := fails - 1
+			if shift > 5 {
+				shift = 5
+			}
+			if now.Sub(attempt) < time.Duration(1<<shift)*time.Minute {
+				dueDaily = false
+			}
+		}
+	}
 	dueClaim := s.cfg.AutoClaim && (lastClaim.IsZero() || now.Sub(lastClaim) >= s.cfg.ClaimInterval)
 
 	if !dueDaily && !dueClaim {
@@ -537,9 +595,11 @@ func (s *Service) tickScheduler(ctx context.Context) {
 	if dueDaily {
 		out := s.RunDaily(cctx)
 		if len(out.Errors) > 0 {
-			s.cfg.Logf("[welfare] 每日例行存在错误: %v", out.Errors)
+			s.cfg.Logf("[welfare] 每日例行存在错误（将退避重试）: %v", out.Errors)
+			return
 		}
-		return
+		// 签到成功不 return：同一次 tick 里顺手把可领取的奖励也领了，
+		// 否则当天的领取要等下一个 ClaimInterval。
 	}
 	if claims, err := s.ClaimAll(cctx); err != nil {
 		s.cfg.Logf("[welfare] 自动领取失败: %v", err)

@@ -27,6 +27,8 @@ type Handler struct {
 	// Aliases 别名 → 上游真实模型名。别名让客户端可以用简短稳定的名字，
 	// 也让「换套餐/换模型」不必改客户端代码。
 	Aliases map[string]string
+	// SanitizeErrors 为真时把上游错误体收敛成四键信封；默认透传。
+	SanitizeErrors bool
 	// ReqLog 请求级明细；nil = 不记录。
 	ReqLog *reqlog.Log
 	// Cache 非流式响应缓存；nil 或 TTL=0 表示关闭。
@@ -290,6 +292,12 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 			if act.Cooldown != "" {
 				w.Header().Set("x-sophteam-pool-action", act.Cooldown)
 			}
+			// 默认原样透传上游错误体（客户端可能依赖上游业务码）；
+			// 显式开启后统一收敛成四键信封，不回显上游文本。
+			if h.SanitizeErrors {
+				writeSanitizedError(w, resp.StatusCode)
+				return
+			}
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(payload)
 			return
@@ -453,6 +461,32 @@ func writeError(w http.ResponseWriter, status int, msg, code string) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]string{"message": msg, "type": code, "code": code},
+	})
+}
+
+// writeSanitizedError 把上游错误收敛成固定文案的四键信封。
+// 只保留状态码语义，不回显上游 message / request id / URL。
+func writeSanitizedError(w http.ResponseWriter, status int) {
+	typ, code, msg := "api_error", "upstream_error", "The upstream returned an error."
+	switch {
+	case status == 401:
+		typ, code, msg = "authentication_error", "invalid_api_key", "The upstream rejected the credential."
+	case status == 402:
+		typ, code, msg = "billing_error", "insufficient_quota", "The upstream account has insufficient quota."
+	case status == 403:
+		typ, code, msg = "permission_error", "model_not_allowed", "The upstream denied access to this model."
+	case status == 404:
+		typ, code, msg = "not_found_error", "not_found", "The requested resource was not found."
+	case status == 429:
+		typ, code, msg = "rate_limit_error", "rate_limit_exceeded", "The upstream is rate limiting requests."
+	case status >= 500:
+		typ, code, msg = "api_error", "upstream_error", "The upstream returned an error."
+	}
+	w.Header().Del("Content-Length")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"message": msg, "type": typ, "code": code, "param": nil},
 	})
 }
 

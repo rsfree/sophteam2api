@@ -78,8 +78,11 @@ const (
 
 // Account 一把上游密钥及其运行时状态。
 type Account struct {
-	ID          string  `json:"id"`
-	APIKey      string  `json:"api_key"`
+	ID string `json:"id"`
+	// APIKey 明文只存在于内存；落盘时若配置了 StateKey 则改写为 APIKeyEnc。
+	APIKey string `json:"api_key,omitempty"`
+	// APIKeyEnc 是 AES-256-GCM 密文（base64）。与 APIKey 互斥。
+	APIKeyEnc   string  `json:"api_key_enc,omitempty"`
 	Label       string  `json:"label"`
 	Enabled     bool    `json:"enabled"`
 	WeightScale float64 `json:"weight_scale"`

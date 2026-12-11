@@ -2,6 +2,7 @@ package pool
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,8 @@ import (
 	"github.com/rsfree/sophteam2api/internal/upstream"
 )
 
-// stateFile 落盘格式。密钥明文存储于本地文件，权限 0600。
+// stateFile 落盘格式。配置了 StateKey 时 api_key 以密文（api_key_enc）存储；
+// 否则沿用旧的明文 api_key，权限 0600。
 type stateFile struct {
 	Version  int        `json:"version"`
 	SavedAt  time.Time  `json:"saved_at"`
@@ -34,8 +36,28 @@ func (p *Pool) Load() error {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	needsRewrite := false
 	for _, a := range st.Accounts {
-		if a == nil || a.APIKey == "" {
+		if a == nil {
+			continue
+		}
+		switch {
+		case a.APIKeyEnc != "":
+			// 密文优先：配置缺 key 时不能静默当成空池，否则会把号池「正常启动成空」。
+			if len(p.cfg.StateKey) == 0 {
+				return fmt.Errorf("状态文件已加密，但未配置 SOPHTEAM_STATE_KEY")
+			}
+			plain, err := Open(p.cfg.StateKey, a.APIKeyEnc)
+			if err != nil {
+				return fmt.Errorf("账号 %s 解密失败: %w", a.ID, err)
+			}
+			a.APIKey = plain
+			a.APIKeyEnc = ""
+		case a.APIKey != "" && len(p.cfg.StateKey) > 0:
+			// 旧的明文文件：本次启动后重写为密文。
+			needsRewrite = true
+		}
+		if a.APIKey == "" {
 			continue
 		}
 		if a.ID == "" {
@@ -61,7 +83,7 @@ func (p *Pool) Load() error {
 	case WeightedRandom, RoundRobin, SequentialExhaust:
 		p.cfg.Strategy = st.Strategy
 	}
-	p.dirty = false
+	p.dirty = needsRewrite // 明文→密文的迁移在下次 Save 完成
 	return nil
 }
 
@@ -82,10 +104,27 @@ func (p *Pool) Save(force bool) error {
 		Accounts: make([]*Account, 0, len(p.order)),
 	}
 	for _, id := range p.order {
-		st.Accounts = append(st.Accounts, p.byID[id])
+		// 复制一份再序列化：加密只影响落盘，不能污染内存里的明文密钥。
+		a := *p.byID[id]
+		st.Accounts = append(st.Accounts, &a)
 	}
 	p.dirty = false
 	p.mu.Unlock()
+
+	if len(p.cfg.StateKey) > 0 {
+		for _, a := range st.Accounts {
+			enc, err := Seal(p.cfg.StateKey, a.APIKey)
+			if err != nil {
+				return err
+			}
+			a.APIKeyEnc = enc
+			a.APIKey = ""
+		}
+	} else {
+		for _, a := range st.Accounts {
+			a.APIKeyEnc = ""
+		}
+	}
 
 	data, err := json.MarshalIndent(st, "", " ")
 	if err != nil {

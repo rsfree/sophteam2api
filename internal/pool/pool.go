@@ -25,6 +25,8 @@ type Config struct {
 	// BalanceCooldown 按量密钥（非订阅）402 后的冷却时长。
 	// 余额是「充值即恢复」的外部状态，不能像套餐额度那样按天封死。
 	BalanceCooldown time.Duration
+	// StateKey 是状态文件里 api_key 的加密密钥；空 = 沿用明文落盘（兼容旧部署）。
+	StateKey []byte
 }
 
 // DefaultConfig 给出一组保守默认值。

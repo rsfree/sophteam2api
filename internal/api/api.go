@@ -39,6 +39,8 @@ type Server struct {
 	SAT *sat.Service
 	// Code 编码代理（官方 SophCode 引擎）
 	Code *code.Runner
+	// Chat 是 /code/v1 投影策略（工作目录根、只读权限模式、成本上限、限流）。
+	Chat ChatPolicy
 	// ReqLog 请求级明细（排障用）；nil = 未启用
 	ReqLog *reqlog.Log
 }

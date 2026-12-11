@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -380,12 +379,10 @@ func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatR
 		return
 	}
 
-	workdir := strings.TrimSpace(r.Header.Get("X-Sophteam-Workdir"))
-	if workdir != "" {
-		if st, err := os.Stat(workdir); err != nil || !st.IsDir() {
-			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
-			return
-		}
+	workdir, wdOK := s.Chat.ResolveWorkDir(r.Header.Get("X-Sophteam-Workdir"))
+	if !wdOK {
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "workdir_denied", msgWorkDirDenied)
+		return
 	}
 
 	// 会话必须脱离 HTTP 请求的生命周期：本轮返回后客户端还要执行工具再回填，
@@ -394,7 +391,7 @@ func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatR
 	sess, err := s.Code.RunSession(context.Background(), code.Request{
 		Prompt:         prompt,
 		Model:          model,
-		PermissionMode: "dont_ask",
+		PermissionMode: s.Chat.permission(),
 		WorkDir:        workdir,
 		MCPTools:       tools,
 	})

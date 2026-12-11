@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -74,14 +75,139 @@ const (
 	msgTimeout           = "The request timed out."
 	msgUpstream          = "The upstream returned an invalid response."
 	msgInternal          = "An internal error occurred."
+	msgRateLimited       = "Too many requests. Retry later."
+	msgPriceExceeded     = "The requested model exceeds the configured cost limit."
+	msgWorkDirDenied     = "The requested working directory is not allowed."
+	msgModeDenied        = "The requested permission mode is not allowed."
 	toolResultTextPrefix = "（工具返回："
 	toolResultTextSuffix = "）"
+	// toolResultErrText 是引擎自执行工具失败时的固定文案。
+	// 失败原文常含容器路径、命令、内部堆栈，属于上游实现细节，不下发。
+	toolResultErrText = "（工具执行失败，错误详情已省略）"
 )
 
 // toolResultMaxRunes 是工具结果下发的统一上限。
 // 流式与非流式对同一请求必须给出一致结果，不能因 stream 取值不同而裁剪不同长度。
 // 4000 rune 约等于一屏代码加命令输出，单帧 4KB 对 SSE 无压力。
 const toolResultMaxRunes = 4000
+
+// ChatPolicy 是 /code/v1 投影的安全与成本边界。零值即可安全使用：
+// 不开放工作目录头、强制 plan 只读投影、不限价、不限流。
+//
+// 为什么默认只读：这条前门是对公网暴露的普通推理口，调用方只需要「读问题、给答案」；
+// 引擎本身带 Bash / Write / Edit，一旦允许写，持密钥者就能在容器里执行任意命令
+// （实测可读到 /app/data/pool.json 里的上游密钥）。写能力只保留在管理面的 /code/run。
+type ChatPolicy struct {
+	// WorkRoot 非空时，X-Sophteam-Workdir 必须落在该目录内（符号链接解析后比较）。
+	// 为空时一律拒绝该请求头，绝不回落到引擎默认目录。
+	WorkRoot string
+	// Permission 是投影固定使用的引擎权限模式；空 = plan（实测：禁写文件、无 Bash）。
+	Permission string
+	// MaxPrice > 0 时拒绝 priceFactor 超过该值的模型，防误选 8× 档位。
+	MaxPrice float64
+	// RPM > 0 时按自然分钟限流。
+	RPM int
+
+	mu     sync.Mutex
+	window int64
+	count  int
+}
+
+func (p *ChatPolicy) permission() string {
+	if p.Permission == "" {
+		return "plan"
+	}
+	return p.Permission
+}
+
+// allow 是进程级分钟窗口限流；RPM<=0 恒放行。
+func (p *ChatPolicy) allow(now time.Time) bool {
+	if p == nil || p.RPM <= 0 {
+		return true
+	}
+	w := now.Unix() / 60
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.window != w {
+		p.window, p.count = w, 0
+	}
+	if p.count >= p.RPM {
+		return false
+	}
+	p.count++
+	return true
+}
+
+// ResolveWorkDir 把请求头解析成引擎可用的绝对路径。
+//
+// 返回 ok=false 表示策略拒绝，调用方必须报错而不是回落到默认目录——
+// 静默回落会让调用方以为自己指定的目录生效了。
+func (p *ChatPolicy) ResolveWorkDir(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", true
+	}
+	if p.WorkRoot == "" {
+		return "", false
+	}
+	root, err := filepath.Abs(p.WorkRoot)
+	if err != nil {
+		return "", false
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", false
+	}
+	// 两侧都解析符号链接：只做字面前缀比较会被 root/../data 或软链绕过。
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(realRoot, real)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." {
+		return real, true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return real, true
+}
+
+// engineMeta 是引擎给出的真实执行代价。token 三键恒为 0（引擎不回报），
+// 因此不映射成 usage，而是以扩展字段 _engine 下发，避免伪造标准语义。
+type engineMeta struct {
+	Credits    float64
+	NumTurns   int
+	DurationMS int64
+	Ratio      float64
+}
+
+func engineMetaMap(m engineMeta) map[string]any {
+	return map[string]any{
+		"credits":             m.Credits,
+		"num_turns":           m.NumTurns,
+		"duration_ms":         m.DurationMS,
+		"context_usage_ratio": m.Ratio,
+	}
+}
+
+// safeToolResult 收敛工具输出：失败一律用固定文案，成功才截断下发。
+func safeToolResult(content string, isError bool) string {
+	if isError {
+		return toolResultErrText
+	}
+	return truncate(content, toolResultMaxRunes)
+}
 
 func writePublicError(w http.ResponseWriter, status int, typ, code, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -138,12 +264,27 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"id":       m.Value,
 			"object":   "model",
 			"created":  time.Now().Unix(),
 			"owned_by": "sophteam",
-		})
+			// 引擎目录里本来就带真实倍率，不透出的话客户端只能选完才知道贵。
+			"_price_factor": m.PriceFactor,
+		}
+		if m.DisplayName != "" {
+			item["_display_name"] = m.DisplayName
+		}
+		if m.Scene != "" {
+			item["_scene"] = m.Scene
+		}
+		if m.IsDefault {
+			item["_is_default"] = true
+		}
+		if s.Chat.MaxPrice > 0 && m.PriceFactor > s.Chat.MaxPrice {
+			item["_blocked_reason"] = "price_exceeded"
+		}
+		out = append(out, item)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": out})
@@ -156,6 +297,12 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Code == nil {
 		writePublicError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
+		return
+	}
+	// 限流放在解析 body 之前：被挡的请求不该消耗解码与引擎启动成本。
+	if !s.Chat.allow(time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		writePublicError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", msgRateLimited)
 		return
 	}
 
@@ -187,8 +334,13 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		model = "auto"
 	}
-	if !s.chatModelAllowed(r, model) {
+	factor, ok := s.chatModelFactor(r.Context(), model)
+	if !ok {
 		writePublicError(w, http.StatusNotFound, "not_found_error", "not_found", msgNotFound)
+		return
+	}
+	if s.Chat.MaxPrice > 0 && factor > s.Chat.MaxPrice {
+		writePublicError(w, http.StatusForbidden, "invalid_request_error", "model_price_exceeded", msgPriceExceeded)
 		return
 	}
 
@@ -218,20 +370,26 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
 		ignored = append(ignored, "max_tokens")
 	}
-	// 内部元数据一律不进响应：被忽略的参数与 usage 估算来源只写服务端日志。
+	// 内部元数据（忽略参数、usage 来源）不进响应体，但「哪些参数被忽略」
+	// 必须让客户端可见，否则 set 了 temperature 的调用方会以为它生效了。
 	if len(ignored) > 0 {
+		w.Header().Set("X-Sophteam-Ignored-Params", strings.Join(ignored, ","))
 		log.Printf("[chat] model=%s ignored_params=%s", model, strings.Join(ignored, ","))
 	}
 
-	// 工作目录不是 Chat Completions 的标准参数，用显式头传递。
-	workdir := strings.TrimSpace(r.Header.Get("X-Sophteam-Workdir"))
-	if workdir != "" {
-		if st, statErr := os.Stat(workdir); statErr != nil || !st.IsDir() {
-			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
-			return
-		}
+	// 工作目录不是标准参数，用显式头传递，但必须落在策略允许的根之下。
+	workdir, wdOK := s.Chat.ResolveWorkDir(r.Header.Get("X-Sophteam-Workdir"))
+	if !wdOK {
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "workdir_denied", msgWorkDirDenied)
+		return
 	}
-	runReq := code.Request{Prompt: prompt, Model: model, PermissionMode: "dont_ask", WorkDir: workdir}
+	// 权限模式由服务端策略固定：调用方无权借此打开写/执行能力。
+	runReq := code.Request{
+		Prompt:         prompt,
+		Model:          model,
+		PermissionMode: s.Chat.permission(),
+		WorkDir:        workdir,
+	}
 	events, errs, err := s.Code.Stream(r.Context(), runReq)
 	if err != nil {
 		s.chatMapEngineError(w, err)
@@ -263,7 +421,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"message":       message,
 			"finish_reason": "stop",
 		}},
+		// 引擎的真实扣费与耗时：token 恒 0 故不进 usage，用扩展字段承载。
+		"_engine": engineMetaMap(out.Engine),
 	}
+	w.Header().Set("X-Sophteam-Permission-Mode", s.Chat.permission())
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -287,6 +448,7 @@ type completionResult struct {
 	Content     string
 	ToolCalls   []toolCall
 	ToolResults []toolResult
+	Engine      engineMeta
 }
 
 // chatStream 逐块发送 SSE。引擎按整段 assistant 文本给内容，因此每个文本块一条 delta；
@@ -411,7 +573,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 					}
 				case "tool_result":
 					if !seenToolCalls[ev.ToolID] {
-						folded := foldedToolResultText(truncate(ev.Result, toolResultMaxRunes))
+						folded := foldedToolResultText(safeToolResult(ev.Result, ev.IsError))
 						content.WriteString(folded)
 						if !send(chunk(map[string]any{"content": folded}, nil)) {
 							return
@@ -420,7 +582,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 					}
 					if !send(chunk(map[string]any{"tool_result": map[string]any{
 						"tool_call_id": ev.ToolID,
-						"content":      truncate(ev.Result, toolResultMaxRunes),
+						"content":      safeToolResult(ev.Result, ev.IsError),
 						"is_error":     ev.IsError,
 					}}, nil)) {
 						return
@@ -442,7 +604,14 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 					}
 				case "result":
 					finished = true
-					if !send(chunk(map[string]any{}, "stop")) {
+					frame := chunk(map[string]any{}, "stop")
+					frame["_engine"] = engineMetaMap(engineMeta{
+						Credits:    ev.Credits,
+						NumTurns:   ev.NumTurns,
+						DurationMS: ev.DurationMS,
+						Ratio:      ev.Ratio,
+					})
+					if !send(frame) {
 						return
 					}
 				}
@@ -475,12 +644,12 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 				out.ToolCalls = append(out.ToolCalls, tc)
 			case "tool_result":
 				if !seen[ev.ToolID] {
-					b.WriteString(foldedToolResultText(truncate(ev.Result, toolResultMaxRunes)))
+					b.WriteString(foldedToolResultText(safeToolResult(ev.Result, ev.IsError)))
 					continue
 				}
 				out.ToolResults = append(out.ToolResults, toolResult{
 					ToolCallID: ev.ToolID,
-					Content:    truncate(ev.Result, toolResultMaxRunes),
+					Content:    safeToolResult(ev.Result, ev.IsError),
 					IsError:    ev.IsError,
 				})
 			case "refused":
@@ -489,6 +658,12 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 				return out, errEngine
 			case "result":
 				finished = true
+				out.Engine = engineMeta{
+					Credits:    ev.Credits,
+					NumTurns:   ev.NumTurns,
+					DurationMS: ev.DurationMS,
+					Ratio:      ev.Ratio,
+				}
 			}
 		}
 	}
@@ -529,18 +704,19 @@ func (s *Server) chatMapEngineError(w http.ResponseWriter, err error) {
 	}
 }
 
-// chatModelAllowed 校验模型名；目录取不到时放行（由引擎给出真实失败）。
-func (s *Server) chatModelAllowed(r *http.Request, model string) bool {
-	models, err := s.codeCatalog(r.Context())
+// chatModelFactor 返回模型的计费倍率；目录取不到时放行（factor=0，由引擎给出真实失败）。
+// 放行而非拒绝：目录握手依赖引擎启动，此时报 404 会把「暂不可用」误报成「模型不存在」。
+func (s *Server) chatModelFactor(ctx context.Context, model string) (float64, bool) {
+	models, err := s.codeCatalog(ctx)
 	if err != nil {
-		return true
+		return 0, true
 	}
 	for _, m := range models {
 		if m.Value == model {
-			return true
+			return m.PriceFactor, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 // flattenMessages 把对话压成引擎可读的文本记录。

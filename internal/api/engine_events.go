@@ -15,6 +15,12 @@ type engineEventCompact struct {
 	Result  string
 	IsError bool
 	Ratio   float64
+	// Credits / DurationMS / NumTurns 只在 result 事件上有效。
+	// 引擎不回报 token（input/output 恒 0），但会给出真实扣费 credits，
+	// 这是唯一可对账的成本口径，必须透出而不是只写日志。
+	Credits    float64
+	DurationMS int64
+	NumTurns   int
 }
 
 // parseEngine 把一行引擎 JSON 拆成零到多个可下发事件。
@@ -35,7 +41,10 @@ func parseEngine(line []byte) []engineEventCompact {
 			OutputTokens int     `json:"output_tokens"`
 			ContextRatio float64 `json:"context_usage_ratio"`
 		} `json:"usage"`
-		Message struct {
+		TotalCredits float64 `json:"total_credits"`
+		DurationMS   int64   `json:"duration_ms"`
+		NumTurns     int     `json:"num_turns"`
+		Message      struct {
 			Content []struct {
 				Type      string          `json:"type"`
 				Text      string          `json:"text"`
@@ -104,7 +113,13 @@ func parseEngine(line []byte) []engineEventCompact {
 			}
 			return []engineEventCompact{{Kind: "error"}}
 		}
-		return []engineEventCompact{{Kind: "result", Ratio: probe.Usage.ContextRatio}}
+		return []engineEventCompact{{
+			Kind:       "result",
+			Ratio:      probe.Usage.ContextRatio,
+			Credits:    probe.TotalCredits,
+			DurationMS: probe.DurationMS,
+			NumTurns:   probe.NumTurns,
+		}}
 	}
 	return nil
 }
