@@ -201,3 +201,43 @@ func (c *Client) PlanRaw(ctx context.Context, what string) (json.RawMessage, err
 	}
 	return c.Fetch(ctx, p, nil)
 }
+
+// PlanKey 套餐内的一把密钥（apiKey 为掩码，明文需控制台重新验证身份后查看）。
+type PlanKey struct {
+	APIKeyID     int64  `json:"api_key_id"`
+	MaskedKey    string `json:"masked_key"`
+	PlanCode     string `json:"plan_code"`
+	LastUsedTime string `json:"last_used_time"`
+}
+
+// PlanKeys 列出套餐密钥。上游对明文另设 SUDO 二次验证，此处只能拿到掩码。
+func (c *Client) PlanKeys(ctx context.Context) ([]PlanKey, error) {
+	raw, err := c.Fetch(ctx, "/api/orgs/"+c.OrgID+"/token-plan/keys", nil)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		APIKeyID     int64  `json:"apiKeyId"`
+		APIKey       string `json:"apiKey"`
+		PlanCode     string `json:"planCode"`
+		LastUsedTime string `json:"lastUsedTime"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		// 可能是数组形态
+		var arr []struct {
+			APIKeyID     int64  `json:"apiKeyId"`
+			APIKey       string `json:"apiKey"`
+			PlanCode     string `json:"planCode"`
+			LastUsedTime string `json:"lastUsedTime"`
+		}
+		if err2 := json.Unmarshal(raw, &arr); err2 != nil {
+			return nil, err
+		}
+		out := make([]PlanKey, 0, len(arr))
+		for _, x := range arr {
+			out = append(out, PlanKey{x.APIKeyID, x.APIKey, x.PlanCode, x.LastUsedTime})
+		}
+		return out, nil
+	}
+	return []PlanKey{{r.APIKeyID, r.APIKey, r.PlanCode, r.LastUsedTime}}, nil
+}

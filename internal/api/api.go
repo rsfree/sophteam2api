@@ -392,6 +392,11 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 	} else {
 		out["rewards"] = rw
 	}
+	if keys, err := s.Platform.PlanKeys(ctx); err != nil {
+		errs["keys"] = err.Error()
+	} else {
+		out["keys"] = keys
+	}
 	for _, what := range []string{"packs", "plans", "usage"} {
 		if raw, err := s.Platform.PlanRaw(ctx, what); err != nil {
 			errs[what] = err.Error()
