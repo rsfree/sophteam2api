@@ -262,12 +262,15 @@ type turnOutcome struct {
 	Calls   []mcp.Call
 	Refused bool
 	Err     error
+	// Engine 是本轮的扣费与耗时；工具调用轮（无 result）为零值。
+	Engine engineMeta
 }
 
 // driveTurn 读到「引擎给出最终结果」或「引擎发起工具调用」为止。
 // onText 非空时逐段下发正文（流式用）。
 func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *turnOutcome {
 	var b strings.Builder
+	var meta engineMeta
 	emit := func(t string) {
 		b.WriteString(t)
 		if onText != nil {
@@ -280,10 +283,10 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 		select {
 		case line, ok := <-sess.Events:
 			if !ok {
-				return finishOnEOF(b.String(), sess)
+				return finishOnEOF(b.String(), sess, meta)
 			}
-			if kind, err := applyEvents(line, emit); kind != turnNone {
-				out := &turnOutcome{Text: b.String(), Err: err}
+			if kind, err := applyEvents(line, emit, &meta); kind != turnNone {
+				out := &turnOutcome{Text: b.String(), Err: err, Engine: meta}
 				out.Refused = kind == turnRefused
 				return out
 			}
@@ -321,10 +324,10 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 
 		case line, ok := <-sess.Events:
 			if !ok {
-				return finishOnEOF(b.String(), sess)
+				return finishOnEOF(b.String(), sess, meta)
 			}
-			if kind, err := applyEvents(line, emit); kind != turnNone {
-				out := &turnOutcome{Text: b.String(), Err: err}
+			if kind, err := applyEvents(line, emit, &meta); kind != turnNone {
+				out := &turnOutcome{Text: b.String(), Err: err, Engine: meta}
 				out.Refused = kind == turnRefused
 				return out
 			}
@@ -333,11 +336,11 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 }
 
 // finishOnEOF 处理事件流提前关闭：必须报错，不能伪造成功终态。
-func finishOnEOF(text string, sess *code.Session) *turnOutcome {
+func finishOnEOF(text string, sess *code.Session, meta engineMeta) *turnOutcome {
 	if err := <-sess.Errs; err != nil {
-		return &turnOutcome{Text: text, Err: err}
+		return &turnOutcome{Text: text, Err: err, Engine: meta}
 	}
-	return &turnOutcome{Text: text, Err: fmt.Errorf("事件流提前结束")}
+	return &turnOutcome{Text: text, Err: fmt.Errorf("事件流提前结束"), Engine: meta}
 }
 
 // turnEnd 表示本轮为何终结。
@@ -353,7 +356,7 @@ const (
 // applyEvents 应用一条引擎事件，返回终结类型。
 // 不在这里构造 turnOutcome：正文要由调用方用当前累积值补上，
 // 否则「终结前最后一段正文」会丢。
-func applyEvents(line []byte, emit func(string)) (turnEnd, error) {
+func applyEvents(line []byte, emit func(string), meta *engineMeta) (turnEnd, error) {
 	for _, ev := range parseEngine(line) {
 		switch ev.Kind {
 		case "text":
@@ -363,6 +366,14 @@ func applyEvents(line []byte, emit func(string)) (turnEnd, error) {
 		case "error":
 			return turnErr, fmt.Errorf("引擎返回错误")
 		case "result":
+			if meta != nil {
+				*meta = engineMeta{
+					Credits:    ev.Credits,
+					NumTurns:   ev.NumTurns,
+					DurationMS: ev.DurationMS,
+					Ratio:      ev.Ratio,
+				}
+			}
 			return turnResult, nil
 		}
 	}
@@ -413,7 +424,7 @@ func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatR
 	}
 	if len(out.Calls) == 0 {
 		sess.Close()
-		s.writeToolTurnText(w, req.Stream, model, out.Text)
+		s.writeToolTurnText(w, req.Stream, model, out.Text, out.Engine)
 		return
 	}
 
@@ -434,7 +445,7 @@ func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatR
 	}
 	toolsPool.put(ids, &toolSession{sess: sess}, idMap)
 
-	s.writeToolTurnCalls(w, req.Stream, model, out.Text, calls)
+	s.writeToolTurnCalls(w, req.Stream, model, out.Text, calls, out.Engine)
 }
 
 // resumeWithToolResults 把客户端的工具结果回填给挂起的会话。
@@ -484,7 +495,7 @@ func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, r
 	}
 	if len(out.Calls) == 0 {
 		first.sess.Close()
-		s.writeToolTurnText(w, req.Stream, model, out.Text)
+		s.writeToolTurnText(w, req.Stream, model, out.Text, out.Engine)
 		return
 	}
 
@@ -504,14 +515,14 @@ func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, r
 	}
 	toolsPool.put(ids, &toolSession{sess: first.sess}, idMap)
 	_ = firstID
-	s.writeToolTurnCalls(w, req.Stream, model, out.Text, calls)
+	s.writeToolTurnCalls(w, req.Stream, model, out.Text, calls, out.Engine)
 }
 
 // ── 输出 ──────────────────────────────────────────────────
 
-func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, text string) {
+func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, text string, meta engineMeta) {
 	if !stream {
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"id": "chatcmpl-" + randToken(12), "object": "chat.completion", "created": time.Now().Unix(),
 			"model": model,
 			"choices": []map[string]any{{
@@ -519,7 +530,11 @@ func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, te
 				"message":       map[string]any{"role": "assistant", "content": text},
 				"finish_reason": "stop",
 			}},
-		})
+		}
+		if em := engineMetaMapIfAny(meta); em != nil {
+			resp["_engine"] = em
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -533,27 +548,36 @@ func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, te
 	w.WriteHeader(http.StatusOK)
 	id := "chatcmpl-" + randToken(12)
 	created := time.Now().Unix()
-	frame := func(delta map[string]any, finish any) {
-		b, _ := json.Marshal(map[string]any{
+	chunkOf := func(delta map[string]any, finish any) map[string]any {
+		return map[string]any{
 			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
-		})
+		}
+	}
+	frame := func(delta map[string]any, finish any) {
+		b, _ := json.Marshal(chunkOf(delta, finish))
 		fmt.Fprintf(w, "data: %s\n\n", b)
 	}
 	frame(map[string]any{"role": "assistant"}, nil)
 	if text != "" {
 		frame(map[string]any{"content": text}, nil)
 	}
-	frame(map[string]any{}, "stop")
+	last := chunkOf(map[string]any{}, "stop")
+	if em := engineMetaMapIfAny(meta); em != nil {
+		last["_engine"] = em
+	}
+	if b, err := json.Marshal(last); err == nil {
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	flusher.Flush()
 }
 
-func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, text string, calls []toolCall) {
+func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, text string, calls []toolCall, meta engineMeta) {
 	if !stream {
 		msg := map[string]any{"role": "assistant", "content": text}
 		msg["tool_calls"] = calls
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"id": "chatcmpl-" + randToken(12), "object": "chat.completion", "created": time.Now().Unix(),
 			"model": model,
 			"choices": []map[string]any{{
@@ -561,7 +585,11 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 				"message":       msg,
 				"finish_reason": "tool_calls",
 			}},
-		})
+		}
+		if em := engineMetaMapIfAny(meta); em != nil {
+			resp["_engine"] = em
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -575,11 +603,14 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 	w.WriteHeader(http.StatusOK)
 	id := "chatcmpl-" + randToken(12)
 	created := time.Now().Unix()
-	frame := func(delta map[string]any, finish any) {
-		b, _ := json.Marshal(map[string]any{
+	chunkOf := func(delta map[string]any, finish any) map[string]any {
+		return map[string]any{
 			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
-		})
+		}
+	}
+	frame := func(delta map[string]any, finish any) {
+		b, _ := json.Marshal(chunkOf(delta, finish))
 		fmt.Fprintf(w, "data: %s\n\n", b)
 	}
 	frame(map[string]any{"role": "assistant"}, nil)
@@ -592,7 +623,13 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 			"function": map[string]any{"name": c.Function.Name, "arguments": c.Function.Arguments},
 		}}}, nil)
 	}
-	frame(map[string]any{}, "tool_calls")
+	last := chunkOf(map[string]any{}, "tool_calls")
+	if em := engineMetaMapIfAny(meta); em != nil {
+		last["_engine"] = em
+	}
+	if b, err := json.Marshal(last); err == nil {
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	flusher.Flush()
 }

@@ -201,6 +201,15 @@ func engineMetaMap(m engineMeta) map[string]any {
 	}
 }
 
+// engineMetaMapIfAny 在没有任何真实数据时返回 nil：工具调用轮尚未产生 result，
+// 下发一堆 0 会让客户端以为「零成本」而不是「本轮未结算」。
+func engineMetaMapIfAny(m engineMeta) map[string]any {
+	if m.Credits == 0 && m.NumTurns == 0 && m.DurationMS == 0 && m.Ratio == 0 {
+		return nil
+	}
+	return engineMetaMap(m)
+}
+
 // safeToolResult 收敛工具输出：失败一律用固定文案，成功才截断下发。
 func safeToolResult(content string, isError bool) string {
 	if isError {

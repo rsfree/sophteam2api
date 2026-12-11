@@ -186,7 +186,7 @@ func TestWriteToolTurnCallsStreamFrameOrder(t *testing.T) {
 	calls[1].Function.Arguments = `{"cmd":"ls"}`
 
 	rec := httptest.NewRecorder()
-	(&Server{}).writeToolTurnCalls(rec, true, "auto", "我先看下", calls)
+	(&Server{}).writeToolTurnCalls(rec, true, "auto", "我先看下", calls, engineMeta{})
 
 	var kinds []string
 	var toolFrames []map[string]any
@@ -242,7 +242,7 @@ func TestWriteToolTurnCallsNonStreamShape(t *testing.T) {
 	c.Function.Arguments = `{"text":"hi"}`
 
 	rec := httptest.NewRecorder()
-	(&Server{}).writeToolTurnCalls(rec, false, "auto", "", []toolCall{c})
+	(&Server{}).writeToolTurnCalls(rec, false, "auto", "", []toolCall{c}, engineMeta{})
 
 	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
