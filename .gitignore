@@ -24,3 +24,8 @@ recon/flows/
 
 # 本地会话数据
 .workbuddy/
+
+# 部署物料中的敏感/大体积部分
+deploy/**/.env
+deploy/**/artifacts/
+deploy/**/data/
