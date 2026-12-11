@@ -1,0 +1,115 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestFlattenMessagesFoldsToolResults(t *testing.T) {
+	msgs := []chatMessage{
+		{Role: "system", Content: json.RawMessage(`"你是助手"`)},
+		{Role: "user", Content: json.RawMessage(`"北京天气"`)},
+		{Role: "assistant", Content: json.RawMessage(`[{"type":"text","text":"我查一下"}]`)},
+		{Role: "tool", Content: json.RawMessage(`"晴 25C"`)},
+	}
+	out, err := flattenMessages(msgs)
+	if err != nil {
+		t.Fatalf("flatten: %v", err)
+	}
+	for _, want := range []string{"系统指令：你是助手", "用户：北京天气", "助手：我查一下", "（工具返回：晴 25C）"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("缺少 %q，实际：%s", want, out)
+		}
+	}
+	if strings.Contains(out, "tool_calls") {
+		t.Fatal("不得伪造 tool_calls")
+	}
+}
+
+func TestFlattenMessagesRejectsUnknownRole(t *testing.T) {
+	if _, err := flattenMessages([]chatMessage{{Role: "wizard", Content: json.RawMessage(`"x"`)}}); err == nil {
+		t.Fatal("未知角色应报错")
+	}
+}
+
+func TestParseEngineEvent(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		kind string
+		text string
+	}{
+		{"assistant 文本", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"答案"}]}}`, "assistant_text", "答案"},
+		{"只有思考", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}`, "assistant", ""},
+		{"成功终态", `{"type":"result","subtype":"success","is_error":false}`, "result", ""},
+		{"拒答 406", `{"type":"result","is_error":true,"error_code":406}`, "refused", ""},
+		{"其他错误", `{"type":"result","is_error":true,"error_code":500}`, "error", ""},
+		{"非 JSON", `oops`, "", ""},
+	}
+	for _, c := range cases {
+		k, txt := parseEngineEvent([]byte(c.in))
+		if k != c.kind || txt != c.text {
+			t.Errorf("%s: got (%q,%q)，期望 (%q,%q)", c.name, k, txt, c.kind, c.text)
+		}
+	}
+}
+
+func TestPublicErrorEnvelopeHasFourKeys(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writePublicError(rec, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 %d", rec.Code)
+	}
+	var body map[string]map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	inner, ok := body["error"]
+	if !ok {
+		t.Fatal("缺少 error")
+	}
+	if len(inner) != 4 {
+		t.Fatalf("error 必须是四键，实际 %d: %v", len(inner), inner)
+	}
+	for _, k := range []string{"message", "type", "param", "code"} {
+		if _, ok := inner[k]; !ok {
+			t.Fatalf("缺少 %s", k)
+		}
+	}
+	if inner["param"] != nil {
+		t.Fatal("param 必须为 null")
+	}
+	if strings.Contains(inner["message"].(string), "upstream") {
+		t.Fatal("message 不得回显上游")
+	}
+}
+
+func TestCollectCompletionRequiresTerminal(t *testing.T) {
+	// 只有正文没有 result：必须报中断，不得伪造 stop。
+	events := make(chan []byte, 2)
+	errs := make(chan error, 1)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"半句"}]}}`)
+	close(events)
+	errs <- nil
+	if _, _, err := collectCompletion(events, errs); err != errInterrupted {
+		t.Fatalf("期望 errInterrupted，实际 %v", err)
+	}
+}
+
+func TestCollectCompletionSuccess(t *testing.T) {
+	events := make(chan []byte, 3)
+	errs := make(chan error, 1)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"1+1="}]}}`)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"2"}]}}`)
+	events <- []byte(`{"type":"result","is_error":false}`)
+	close(events)
+	errs <- nil
+	text, finish, err := collectCompletion(events, errs)
+	if err != nil || finish != "stop" || text != "1+1=2" {
+		t.Fatalf("got (%q,%q,%v)", text, finish, err)
+	}
+}

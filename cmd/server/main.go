@@ -200,6 +200,7 @@ func main() {
 		mux.HandleFunc("/sat/v1/", sat.NotGateway())
 	}
 	apiSrv.Register(mux)
+	api.RegisterChatCompat(mux, apiSrv)
 
 	addr := net_JoinHostPort(cfg.Host, cfg.Port)
 	srv := &http.Server{

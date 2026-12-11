@@ -323,6 +323,52 @@ open http://127.0.0.1:8788/code
 **注意**：引擎带文件写入与命令执行工具，`permission_mode` 默认 `dont_ask`（自动放行）。
 只做问答时请在 prompt 里显式要求只读，或把权限模式改成更保守的值。
 
+## 5.9 OpenAI 兼容前门（Sophcode → Chat Completions）
+
+把编码代理投影成标准 Chat Completions，OpenAI SDK 只改 `base_url` 即可：
+
+```python
+client = OpenAI(base_url="http://127.0.0.1:8788/code/v1", api_key="<ADMIN_KEY>")
+client.chat.completions.create(model="auto", messages=[{"role":"user","content":"你好"}])
+```
+
+| 方法 | 路径 |
+|---|---|
+| POST | `/code/v1/chat/completions`（同时注册 `/chat/completions`） |
+| GET | `/code/v1/models` |
+
+**投影规则**（这是 agent，不是同构上游）
+
+| 输入 | 处理 |
+|---|---|
+| system/developer | 前置「系统指令：…」 |
+| user / assistant | 依次拼成「用户：…」「助手：…」 |
+| tool / function | 折叠成「（工具返回：…）」，**不伪造 tool_calls** |
+| `tools` / `functions` / `tool_choice` / `n>1` | `400 unsupported_parameter`，显式拒绝 |
+| `temperature` / `top_p` / `stop` / `max_tokens` | 引擎不可控，忽略并在响应头 `X-Sophteam-Ignored-Params` 列出 |
+
+**错误契约**：只回四键信封，不回显上游文本、request id、URL 或异常字符串。
+
+```json
+{"error":{"message":"The request is invalid. Check the request parameters.",
+          "type":"invalid_request_error","param":null,"code":"invalid_request"}}
+```
+
+| 情形 | HTTP / code |
+|---|---|
+| 本地密钥错误 | 401 `authentication_error/invalid_api_key` |
+| 未知模型 | 404 `not_found_error/not_found` |
+| 工具/采样能力不支持 | 400 `invalid_request_error/unsupported_parameter` |
+| 引擎安全拒答（406） | 400 `invalid_request_error/content_filter` |
+| 流缺终态 / 引擎异常 | 502 `api_error/stream_interrupted` 或 `invalid_upstream_response` |
+| 引擎超时 | 504 `timeout_error/upstream_timeout` |
+
+**流式**：每段 assistant 文本一个 delta，收到 `result` 才发 `finish_reason:"stop"` + `[DONE]`；
+没有终态时发一帧公开 error 再 `[DONE]`，**不伪造 stop**。
+
+**已知偏差**：`usage` 三键恒为 0——引擎只回 credits（如 0.29），不回 token 数，
+适配层不臆造 token 计费。
+
 ## 6. 行为约定
 
 - **错误透传**：上游非 2xx 原样返回（状态码、body、`request_id`），不改写。
