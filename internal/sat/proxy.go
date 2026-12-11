@@ -78,6 +78,10 @@ func (p *Proxy) ServeModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid local api key", "invalid_api_key")
 		return
 	}
+	if !p.Service.LoggedIn() {
+		writeErr(w, http.StatusServiceUnavailable, "SAT 未登录：先完成设备授权", "sat_not_logged_in")
+		return
+	}
 	body, status, err := p.do(r, "/v1/models", nil)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "上游不可达: "+err.Error(), "upstream_unavailable")
@@ -241,4 +245,18 @@ func writeErr(w http.ResponseWriter, status int, msg, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]string{"message": msg, "code": code, "type": "sophteam_sat"},
 	})
+}
+
+// NotGateway 明确回绝 SAT 直连推理网关。
+//
+// 实测：SAT 在 SophNet /v1 上一律 401「授权信息不正确」，但在
+// api3.qoder.sh 上鉴权通过（返回的是业务错误而非 401），说明它是
+// Qoder Agent 的凭证，不是 OpenAI 兼容网关的 Bearer。
+// 保留一个显式回绝，避免把「能签发 SAT」误当成「能调 /v1」。
+func NotGateway() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotImplemented,
+			"SAT 仅适用于 Qoder Agent 协议，不能作为 SophNet /v1 的 Bearer；如已确认后端支持中继凭证，可设 SOPHTEAM_SAT_RELAY_PROXY=true 启用实验转发",
+			"sat_not_gateway_credential")
+	}
 }

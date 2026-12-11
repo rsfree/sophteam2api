@@ -245,38 +245,33 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 
 ## 5.7 SAT 通道（设备授权 + 租约）
 
-用途：不依赖桌面客户端取得推理凭证。链路与官方 headless CLI 完全一致：
+用途：不依赖桌面客户端取得 SophCode 的运行时凭证。链路与官方 headless CLI 一致：
 
 ```
 POST /api/open-apis/sophcode-cli/auth/device        -> device_code + user_code（匿名可调）
-   浏览器打开 https://sophnet.com/authorize.html?user_code=XXXX 确认（唯一人工步骤）
+   浏览器打开 https://sophnet.com/sophcode/authorize.html?user_code=XXXX 确认
 POST /api/open-apis/sophcode-cli/auth/device/token  -> access_token / refresh_token
 POST /api/open-apis/sophcode-cli/auth/refresh       -> 轮换（一次性，只有本服务持有）
-POST /api/open-apis/sophcode-cli/runtime/leases     -> leaseId / leaseEpoch
-POST .../runtime/leases/{id}/qoder-token            -> 短期 SAT
-POST {relayBase}/v1/chat/completions  Bearer <SAT>
+POST /api/open-apis/sophcode-cli/runtime/leases     -> leaseId / leaseEpoch（实测 5 分钟）
+POST .../runtime/leases/{id}/qoder-token            -> SAT（实测 10 分钟、约 1KB）
 ```
 
-三步走通：
+授权页的真实路径是 `/sophcode/authorize.html`；`/authorize.html` 只是 SPA 兜底页。
 
-```bash
-curl -X POST -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8788/panel/api/sat/device
-# 浏览器确认后：
-curl -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
-     -d '{"device_code":"<上一步返回>","wait_seconds":180}' \
-     http://127.0.0.1:8788/panel/api/sat/login
+**实测边界（重要）**
 
-curl -s http://127.0.0.1:8788/sat/v1/chat/completions \
-  -H "Authorization: Bearer sk-sophteam" -H "Content-Type: application/json" \
-  -d '{"model":"GLM-5.2","messages":[{"role":"user","content":"你好"}]}'
-```
+| 探测 | 结果 | 含义 |
+|---|---|---|
+| SAT → `SophNet /v1/chat/completions` | `401 授权信息不正确` | **SAT 不是网关 Bearer** |
+| SAT → `api3.qoder.sh/.../agent_chat_generation` | 200（业务错误而非 401） | SAT 属于 **Qoder Agent** |
+| `POST .../relay-token` | `404 资源不存在` | 中继凭证未开通 |
+| `GET .../runtime/capabilities` | features 无 `relay_credential` | 同上，后端未启用 |
 
-**设计要点**
+因此 `/sat/v1/*` **默认关闭**，返回 501 `sat_not_gateway_credential`；
+只有确认后端开通中继凭证后，才设 `SOPHTEAM_SAT_RELAY_PROXY=true` 启用实验转发。
 
-- SAT 按需签发并缓存到过期前 60 秒；上游返回 401 时作废缓存、重签并重试一次。
-- 租约心跳暂由请求驱动（无请求不续租）；`DELETE */sat/lease` 可主动释放。
-- 凭证链与福利中心的 Web 会话完全独立：两套 refresh token，各自续期互不影响。
-- 与号池的边界：`/v1/*` 走 `stkp-` 密钥池，`/sat/v1/*` 走设备授权，互不干扰。
+结论：`SOPHTEAM_CODE` 的 100 元额度只能在官方客户端的 SophCode / Qoder Agent 里消耗，
+**不能转换成 OpenAI 兼容的 `/v1` 调用**。要 `/v1`，只能走 `stkp-` 套餐或按量充值。
 
 ## 6. 行为约定
 
