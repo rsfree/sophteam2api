@@ -19,9 +19,9 @@ concurrency:
 
 jobs:
   release:
-    # 逃生阀：message 含标记时整条流水线跳过；github-actions[bot] 自触发的推送兜底。
-    # workflow_dispatch 没有 head_commit，用 || '' 兜底避免取属性失败。
-    if: ${{ github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message || '', '[skip release]') }}
+    # 逃生阀只对分支推送生效：打 tag 本身即明确发布意图，不该被 commit message 影响
+    # （tag 推送事件里 head_commit 指向被标记的提交，message 同样会命中跳过标记）。
+    if: ${{ github.actor != 'github-actions[bot]' && (github.ref_type == 'tag' || !contains(github.event.head_commit.message || '', '[skip release]')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -32,10 +32,11 @@ jobs:
           ref: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref || github.sha) }}
           fetch-depth: 0
 
-      - name: Setup Python
-        uses: actions/setup-python@v7
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          python-version: '3.13'
+          go-version-file: go.mod
+          cache: true
 
       - name: Resolve version
         id: ver
@@ -59,10 +60,6 @@ jobs:
             TAG="v${MA}.${MI}.$((PA + 1))"
           fi
 
-          if [ "$MODE" = tag ] && git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "tag ${TAG} already exists (release/backfill allowed)"
-          fi
-
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}"  >> "$GITHUB_OUTPUT"
           echo "Mode: ${MODE} -> ${TAG}"
@@ -77,38 +74,55 @@ jobs:
           if [ "$MODE" = auto ]; then
             PREV=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)
             if [ -z "$PREV" ]; then RANGE=HEAD; else RANGE="${PREV}..HEAD"; fi
+            LIMIT=""
           else
             if PREV=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${TAG}^" 2>/dev/null); then
               RANGE="${PREV}..${TAG}"
+              LIMIT=""
             else
               RANGE="${TAG}"
+              LIMIT="--max-count=50"     # 首个 release 限长，避免正文过大
             fi
           fi
 
           {
             echo 'body<<CHANGELOG_EOF'
             echo '## Changes'
-            if [ "$MODE" = auto ] || [ -n "${PREV:-}" ]; then
-              git log "$RANGE" --pretty='- %s (%h)' --no-merges || echo '- Initial release'
-            else
-              # 首个 release：全量历史限长，避免正文过大
-              git log "$RANGE" --pretty='- %s (%h)' --no-merges --max-count=50 || echo '- Initial release'
-            fi
+            git log "$RANGE" --pretty='- %s (%h)' --no-merges $LIMIT || echo '- Initial release'
             echo 'CHANGELOG_EOF'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build
+      - name: Test
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip build
-          python -m build
+          go vet ./...
+          go test ./...
+
+      - name: Build binaries
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VERSION="${TAG#v}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            GOOS="${target%/*}"; GOARCH="${target#*/}"
+            EXT=""
+            [ "$GOOS" = "windows" ] && EXT=".exe"
+            echo "building ${GOOS}/${GOARCH}"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "dist/sophteam2api-${GOOS}-${GOARCH}${EXT}" ./cmd/server
+          done
+          ls -lh dist
 
       - name: Verify artifacts
         run: |
           set -euo pipefail
           test -d dist || { echo "::error::dist/ not found after build"; exit 1; }
-          [ -n "$(ls -A dist)" ] || { echo "::error::dist/ is empty"; exit 1; }
-          ls -la dist
+          COUNT=$(ls -1 dist | wc -l)
+          echo "artifacts: $COUNT"
+          [ "$COUNT" -ge 5 ] || { echo "::error::expected 5 binaries, got $COUNT"; exit 1; }
 
       - name: Create tag
         if: ${{ steps.ver.outputs.mode == 'auto' }}

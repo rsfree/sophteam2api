@@ -1,0 +1,275 @@
+// Package api 提供号池管理面（JSON API + 内置面板）。
+package api
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/rsfree/sophteam2api/internal/pool"
+)
+
+// Server 管理面。
+type Server struct {
+	Pool      *pool.Pool
+	AdminKey  string
+	LocalKey  string
+	Upstream  string
+	Client    *http.Client
+	StartedAt time.Time
+}
+
+// Register 挂载全部管理路由。
+func (s *Server) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /admin", s.panel)
+	mux.HandleFunc("GET /admin/", s.panel)
+	mux.HandleFunc("GET /admin/overview", s.overview)
+	mux.HandleFunc("GET /admin/accounts", s.listAccounts)
+	mux.HandleFunc("POST /admin/accounts", s.addAccount)
+	mux.HandleFunc("PATCH /admin/accounts/{id}", s.patchAccount)
+	mux.HandleFunc("DELETE /admin/accounts/{id}", s.deleteAccount)
+	mux.HandleFunc("POST /admin/accounts/{id}/reset", s.resetAccount)
+	mux.HandleFunc("POST /admin/accounts/{id}/test", s.testAccount)
+	mux.HandleFunc("POST /admin/strategy", s.setStrategy)
+	mux.HandleFunc("GET /admin/models", s.models)
+}
+
+func (s *Server) authorized(r *http.Request) bool {
+	expect := s.AdminKey
+	if expect == "" {
+		expect = s.LocalKey
+	}
+	if expect == "" {
+		host := r.RemoteAddr
+		if i := strings.LastIndex(host, ":"); i > 0 {
+			host = host[:i]
+		}
+		return host == "127.0.0.1" || host == "::1" || host == "localhost"
+	}
+	auth := r.Header.Get("Authorization")
+	token := ""
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+		token = strings.TrimSpace(auth[7:])
+	}
+	if token == "" {
+		token = strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
+	return token == expect
+}
+
+func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stats":        s.Pool.Stats(),
+		"model_matrix": s.Pool.ModelMatrix(),
+		"strategy":     s.Pool.Strategy(),
+		"strategies":   []string{pool.WeightedRandom, pool.RoundRobin, pool.SequentialExhaust},
+		"now":          time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": s.Pool.View()})
+}
+
+type addRequest struct {
+	APIKey      string   `json:"api_key"`
+	Label       string   `json:"label"`
+	Enabled     *bool    `json:"enabled"`
+	WeightScale *float64 `json:"weight_scale"`
+	MaxInFlight *int     `json:"max_in_flight"`
+}
+
+func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	var req addRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.APIKey) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "api_key 必填"})
+		return
+	}
+	a, err := s.Pool.Add(req.APIKey, req.Label, req.Enabled, req.WeightScale, req.MaxInFlight)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.Pool.Save(false)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
+}
+
+type patchRequest struct {
+	Label       *string  `json:"label"`
+	Enabled     *bool    `json:"enabled"`
+	WeightScale *float64 `json:"weight_scale"`
+	MaxInFlight *int     `json:"max_in_flight"`
+}
+
+func (s *Server) patchAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	id := r.PathValue("id")
+	var req patchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
+		return
+	}
+	a, ok := s.Pool.Update(id, req.Label, req.Enabled, req.WeightScale, req.MaxInFlight)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		return
+	}
+	_ = s.Pool.Save(false)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
+}
+
+func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	if !s.Pool.Remove(r.PathValue("id")) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		return
+	}
+	_ = s.Pool.Save(false)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) resetAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	a, ok := s.Pool.Reset(r.PathValue("id"))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		return
+	}
+	_ = s.Pool.Save(false)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
+}
+
+// testAccount 用指定模型真实调用一次，直接返回上游判定。
+func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	a := s.Pool.Get(r.PathValue("id"))
+	if a == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = "GLM-5.2"
+	}
+
+	body, _ := json.Marshal(map[string]any{
+		"model":      model,
+		"messages":   []map[string]string{{"role": "user", "content": "Reply with exactly: OK"}},
+		"max_tokens": 8,
+		"stream":     false,
+	})
+	start := time.Now()
+	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
+		s.Upstream+"/v1/chat/completions", strings.NewReader(string(body)))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+a.APIKey)
+
+	resp, err := s.Client.Do(httpReq)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "连接失败: " + err.Error(), "elapsed_ms": elapsed})
+		return
+	}
+	defer resp.Body.Close()
+	payload, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode == http.StatusOK {
+		s.Pool.NoteSuccess(a, model, pool.Usage{})
+		_ = s.Pool.Save(false)
+		reply := ""
+		var doc struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(payload, &doc) == nil && len(doc.Choices) > 0 {
+			reply = doc.Choices[0].Message.Content
+			if len(reply) > 40 {
+				reply = reply[:40]
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": 200, "model": model, "reply": reply, "elapsed_ms": elapsed})
+		return
+	}
+
+	act := s.Pool.NoteError(a, model, resp.StatusCode, string(payload))
+	_ = s.Pool.Save(false)
+	text := string(payload)
+	if len(text) > 400 {
+		text = text[:400]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": false, "status": resp.StatusCode, "body": text,
+		"action": act, "elapsed_ms": elapsed,
+	})
+}
+
+func (s *Server) setStrategy(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	var req struct {
+		Strategy string `json:"strategy"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
+		return
+	}
+	if err := s.Pool.SetStrategy(req.Strategy); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.Pool.Save(false)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "strategy": s.Pool.Strategy()})
+}
+
+func (s *Server) models(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"model_matrix": s.Pool.ModelMatrix()})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
