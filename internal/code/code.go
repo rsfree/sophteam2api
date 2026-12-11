@@ -31,9 +31,12 @@ type Config struct {
 	DefaultWorkDir string
 	DefaultModel   string
 	PermissionMode string
-	Timeout        time.Duration
-	SAT            *sat.Service
-	Logf           func(string, ...any)
+	// ClearSystemPrompt / SystemPrompt 控制引擎自带人设是否被覆盖。
+	ClearSystemPrompt bool
+	SystemPrompt      string
+	Timeout           time.Duration
+	SAT               *sat.Service
+	Logf              func(string, ...any)
 }
 
 // Runner 负责拉起引擎并转发事件流。
@@ -63,6 +66,11 @@ type Request struct {
 	SessionID      string `json:"session_id,omitempty"`
 	Resume         bool   `json:"resume,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
+	// SystemPrompt 非空时替换引擎默认系统提示。
+	SystemPrompt string `json:"system_prompt,omitempty"`
+	// ClearSystemPrompt 为真时传 --system-prompt ""，抹掉引擎自带的
+	// Qoder 编码代理人设（模型便不再自称 Qoder 编程助手）。
+	ClearSystemPrompt bool `json:"clear_system_prompt,omitempty"`
 
 	// MCPTools 是要暴露给引擎的客户端工具。非空时会话注册一个内嵌 MCP server，
 	// 引擎通过 control_request{mcp_message} 回调本进程执行——由客户端决定结果。
@@ -124,6 +132,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 	if model != "" {
 		args = append(args, "--model", model)
 	}
+	args = append(args, systemPromptArgs(req, r.cfg)...)
 	if req.SessionID != "" {
 		if req.Resume {
 			args = append(args, "--resume", req.SessionID)
@@ -552,4 +561,25 @@ func (r *Runner) Catalog(ctx context.Context) ([]Model, error) {
 		return nil, fmt.Errorf("取模型目录超时: %w", err)
 	}
 	return nil, fmt.Errorf("引擎未上报模型目录")
+}
+
+// systemPromptArgs 构造系统提示相关参数。
+//
+// 引擎自带 Qoder 编码代理人设，问「你是谁」会答「我是 Qoder 编程助手」。
+// ClearSystemPrompt 用空串覆盖它；SystemPrompt 非空则替换成自定义内容。
+// 两者都未设置时不传参，保持引擎默认——默认行为不因这个开关改变。
+func systemPromptArgs(req Request, cfg Config) []string {
+	if req.ClearSystemPrompt {
+		return []string{"--system-prompt", ""}
+	}
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		return []string{"--system-prompt", req.SystemPrompt}
+	}
+	if cfg.ClearSystemPrompt {
+		return []string{"--system-prompt", ""}
+	}
+	if strings.TrimSpace(cfg.SystemPrompt) != "" {
+		return []string{"--system-prompt", cfg.SystemPrompt}
+	}
+	return nil
 }

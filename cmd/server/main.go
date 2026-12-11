@@ -77,7 +77,10 @@ type config struct {
 	CodeWorkDir    string
 	CodeModel      string
 	CodePermission string
-	CodeTimeout    time.Duration
+	// CodeClearSystemPrompt 抹掉引擎自带的 Qoder 人设。
+	CodeClearSystemPrompt bool
+	CodeSystemPrompt      string
+	CodeTimeout           time.Duration
 
 	// /code/v1 投影策略（安全与成本边界）
 	ChatWorkRoot   string
@@ -182,13 +185,15 @@ func main() {
 
 	// 编码代理：官方 SophCode 引擎 + 服务账号凭证（= Sophcode 页签同一条链路）。
 	codeRunner := code.New(code.Config{
-		EnginePath:     cfg.CodeEngine,
-		DefaultWorkDir: cfg.CodeWorkDir,
-		DefaultModel:   cfg.CodeModel,
-		PermissionMode: cfg.CodePermission,
-		Timeout:        cfg.CodeTimeout,
-		SAT:            satSvc,
-		Logf:           log.Printf,
+		EnginePath:        cfg.CodeEngine,
+		DefaultWorkDir:    cfg.CodeWorkDir,
+		DefaultModel:      cfg.CodeModel,
+		PermissionMode:    cfg.CodePermission,
+		ClearSystemPrompt: cfg.CodeClearSystemPrompt,
+		SystemPrompt:      cfg.CodeSystemPrompt,
+		Timeout:           cfg.CodeTimeout,
+		SAT:               satSvc,
+		Logf:              log.Printf,
 	})
 
 	apiSrv := &api.Server{
@@ -340,7 +345,10 @@ func loadConfig() config {
 		CodeWorkDir:    envOr("SOPHTEAM_CODE_WORKDIR", cwdOr("/tmp")),
 		CodeModel:      envOr("SOPHTEAM_CODE_MODEL", "auto"),
 		CodePermission: envOr("SOPHTEAM_CODE_PERMISSION", "dont_ask"),
-		CodeTimeout:    time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
+		// 引擎默认带 Qoder 编码代理人设；ClearSystemPrompt 抹掉它。
+		CodeClearSystemPrompt: envBool("SOPHTEAM_CODE_CLEAR_SYSTEM_PROMPT", false),
+		CodeSystemPrompt:      os.Getenv("SOPHTEAM_CODE_SYSTEM_PROMPT"),
+		CodeTimeout:           time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
 
 		// /code/v1 投影：默认不开放工作目录头、强制只读、不限价不限流。
 		ChatWorkRoot:   envOr("SOPHTEAM_CHAT_WORKROOT", ""),
