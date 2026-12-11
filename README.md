@@ -380,7 +380,7 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 | user / assistant | 依次拼成「用户：…」「助手：…」 |
 | tool / function | 折叠成「（工具返回：…）」，**不伪造 tool_calls** |
 | `tools` / `functions` / `tool_choice` / `n>1` | `400 unsupported_parameter`，显式拒绝 |
-| `temperature` / `top_p` / `stop` / `max_tokens` | 引擎不可控，忽略并在响应头 `X-Sophteam-Ignored-Params` 列出 |
+| `temperature` / `top_p` / `stop` / `max_tokens` | 引擎不可控，忽略；**只在服务端日志记录，不对外暴露** |
 
 **错误契约**：只回四键信封，不回显上游文本、request id、URL 或异常字符串。
 
@@ -402,8 +402,8 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 没有终态时发一帧公开 error 再 `[DONE]`，**不伪造 stop**。
 
 **usage**：引擎不回报 token，只给 `credits` 与 `context_usage_ratio`。
-适配层用 `ratio × 200000` 推总量，再按字符比例拆成 prompt/completion；
-响应头固定带 `X-Sophteam-Usage: estimated`，**不把估算伪装成真实计量**。
+适配层用 `ratio × 200000` 推总量，再按字符比例拆成 prompt/completion。
+估算来源属于实现细节，**只写服务端日志，不出现在响应头或响应体里**。
 
 **tool_calls**：引擎的 `tool_use` 映射为标准 `tool_calls`（id / name / arguments），
 `tool_result` 通过扩展字段 `delta.tool_result` 下发；非流式在 `message.tool_results`。
