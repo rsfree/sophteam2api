@@ -356,10 +356,15 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := strings.TrimSpace(req.Model)
+	entryModel := strings.TrimSpace(req.Model)
 	// 入口暴露真实模型名（GLM-5.3），引擎只认别名（gmodel）：这里做重定向。
 	// 别名本身也照旧可用，且大小写不敏感。
-	model = s.resolveCodeModel(r.Context(), model)
+	model := s.resolveCodeModel(r.Context(), entryModel)
+	// 回显用客户端自己写的名字，否则它发 GLM-5.3 却收到 gmodel 会以为被替换了。
+	displayModel := entryModel
+	if displayModel == "" {
+		displayModel = model
+	}
 	if model == "" {
 		model = "auto"
 	}
@@ -426,7 +431,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Stream {
-		s.chatStream(w, r, model, events, errs)
+		s.chatStream(w, r, displayModel, model, events, errs)
 		return
 	}
 
@@ -444,7 +449,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		"id":      "chatcmpl-" + randToken(12),
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
-		"model":   model,
+		"model":   displayModel,
+		// _alias 给出引擎实际使用的别名，便于排查与对照 /code/v1/models。
+		"_alias": model,
 		"choices": []map[string]any{{
 			"index":         0,
 			"message":       message,
@@ -482,7 +489,9 @@ type completionResult struct {
 
 // chatStream 逐块发送 SSE。引擎按整段 assistant 文本给内容，因此每个文本块一条 delta；
 // 工具调用与结果分别是 tool_calls 与扩展的 tool_result，收到 result 才给 finish_reason。
-func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string, events <-chan []byte, errs <-chan error) {
+// chatStream 推流。displayModel 是回显给客户端的名字（客户端自己写的），
+// alias 是引擎实际使用的别名，随首帧以 _alias 下发。
+func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel, alias string, events <-chan []byte, errs <-chan error) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writePublicError(w, http.StatusInternalServerError, "server_error", "internal_error", msgInternal)
@@ -507,7 +516,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{
-			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+			"id": id, "object": "chat.completion.chunk", "created": created, "model": displayModel, "_alias": alias,
 			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
 		}
 	}

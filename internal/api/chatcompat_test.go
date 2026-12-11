@@ -160,7 +160,7 @@ func TestToolResultTruncationConsistent(t *testing.T) {
 	close(errCh2)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", evCh2, errCh2)
+	(&Server{}).chatStream(rec, req, "model", "model", evCh2, errCh2)
 
 	stream := -1
 	for _, line := range strings.Split(rec.Body.String(), "\n") {
@@ -284,7 +284,7 @@ func TestChatStreamFoldsOrphanToolResults(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", events, errs)
+	(&Server{}).chatStream(rec, req, "model", "model", events, errs)
 	body := rec.Body.String()
 	if !strings.Contains(body, `"content":"（工具返回：孤儿输出）"`) {
 		t.Fatalf("SSE 正文未包含折叠结果：%s", body)
@@ -307,7 +307,7 @@ func TestChatStreamDeduplicatesToolUse(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", events, errs)
+	(&Server{}).chatStream(rec, req, "model", "model", events, errs)
 	body := rec.Body.String()
 	if got := strings.Count(body, `"tool_calls"`); got != 1 {
 		t.Fatalf("tool_calls 帧数 = %d，期望 1：%s", got, body)
@@ -329,7 +329,7 @@ func TestChatStreamErrorAndDoneAreSentAtMostOnce(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", events, errs)
+	(&Server{}).chatStream(rec, req, "model", "model", events, errs)
 	body := rec.Body.String()
 	if got := strings.Count(body, `"message":"`+msgUpstream+`"`); got != 1 {
 		t.Fatalf("error 帧数 = %d，期望 1：%s", got, body)
