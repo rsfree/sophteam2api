@@ -199,6 +199,7 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_LOCAL_KEY` | 空 | 下游校验密钥；空 = 不校验 |
 | `SOPHTEAM_ADMIN_KEY` | 空 | 管理面密钥；空 = 回落 LOCAL_KEY |
 | `SOPHTEAM_STATE_FILE` | `data/pool.json` | 号池状态落盘（冷却/熔断/模型台账） |
+| `SOPHTEAM_STATE_KEY` | 空 | 32 字节密钥（base64/hex）；配了则 `api_key` 以 AES-256-GCM 密文落盘，并自动迁移旧明文。空 = 明文 + 启动告警 |
 | `SOPHTEAM_STRATEGY` | `weighted_random` | 选号策略 |
 | `SOPHTEAM_MAX_IN_FLIGHT` | `8` | 单账号并发上限，0 = 不限 |
 | `SOPHTEAM_MAX_RETRY` | `3` | 单请求最多换几个账号 |
@@ -208,6 +209,11 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_MODEL_BLOCK_TTL` | `86400` | 模型未开通的跳过时长（秒） |
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
 | `SOPHTEAM_MODEL_ALIASES` | 空 | 别名映射，`gmodel=GLM-5.3,fast=GLM-5.2`；非法条目自动丢弃 |
+| `SOPHTEAM_CHAT_PERMISSION` | `plan` | `/code/v1` 固定权限模式；`plan` = 只读（禁写、无 Bash） |
+| `SOPHTEAM_CHAT_WORKROOT` | 空 | 允许的工作目录根；空 = 拒绝 `X-Sophteam-Workdir` |
+| `SOPHTEAM_CHAT_MAX_PRICE` | `0` | 拒绝 priceFactor 超限的模型；0 = 不限，建议 4 |
+| `SOPHTEAM_CHAT_RPM` | `0` | `/code/v1` 每分钟请求上限；0 = 不限 |
+| `SOPHTEAM_ERROR_FORMAT` | `legacy` | `legacy` 透传上游错误体；`openai` 收敛为四键信封 |
 | `SOPHTEAM_REQLOG_SIZE` | `2000` | 请求明细保留条数（内存环形缓冲，不落盘） |
 | `SOPHTEAM_CACHE_TTL` | `0` | 非流式响应缓存秒数；0 = 关闭 |
 | `SOPHTEAM_CACHE_SIZE` | `500` | 缓存条目上限 |
@@ -412,7 +418,7 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 | `tool_choice: "none"` | 不注册工具 |
 | `tool_choice` 其它取值 | 全量注册；引擎不保证一定调用，语义弱于 OpenAI |
 | `n>1` | `400 unsupported_parameter` |
-| `temperature` / `top_p` / `stop` / `max_tokens` | 引擎不可控，忽略；**只在服务端日志记录，不对外暴露** |
+| `temperature` / `top_p` / `stop` / `max_tokens` | 引擎不可控，忽略；被忽略的项通过响应头 `X-Sophteam-Ignored-Params` 列出，不写进响应体 |
 
 **错误契约**：只回四键信封，不回显上游文本、request id、URL 或异常字符串。
 
@@ -434,9 +440,38 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 **流式**：每段 assistant 文本一个 delta，收到 `result` 才发 `finish_reason:"stop"` + `[DONE]`；
 没有终态时发一帧公开 error 再 `[DONE]`，**不伪造 stop**。
 
-**usage**：引擎不回报 token（`result.usage` 全为 0，只有 credits 与上下文占比）。
-按适配契约「usage 不完整就省略，不要补零」，响应里**不返回 `usage` 字段**，
-而不是填 0 或填估算值。credits 只写服务端日志。
+**usage**：引擎不回报 token（`result.usage` 的 input/output 恒为 0），
+按适配契约「usage 不完整就省略，不要补零」，响应里**不返回 `usage` 字段**。
+但真实扣费必须可见，因此以扩展字段下发：
+
+```json
+"_engine": {"credits": 0.2686, "num_turns": 1, "duration_ms": 776, "context_usage_ratio": 0.1065}
+```
+
+流式在 `finish_reason:"stop"` 那一帧携带同一个 `_engine`。字段来源是引擎
+`result.total_credits` / `duration_ms` / `num_turns` / `usage.context_usage_ratio`，未做任何估算。
+
+## 5.9.1 安全边界（生产必读）
+
+`/code/v1` 是公网可写的推理口，而引擎自带 Bash / Write / Edit。三项约束缺一不可：
+
+| 约束 | 默认 | 作用 |
+|---|---|---|
+| `SOPHTEAM_CHAT_PERMISSION` | `plan` | 只读投影。实测 `plan` 下引擎禁写文件、不暴露 Bash；`default` 仍可执行命令 |
+| `SOPHTEAM_CHAT_WORKROOT` | 空 | 空 = 拒绝任何 `X-Sophteam-Workdir` 头；非空时必须是解析软链后仍在根内的目录 |
+| `SOPHTEAM_STATE_KEY` | 空 | 32 字节密钥，配了之后 `pool.json` 只存 `api_key_enc`（AES-256-GCM） |
+
+为什么必须同时限制：容器里 `/app/data` 是唯一可写挂载，`pool.json` 存着上游密钥。
+若放开工作目录且用 `dont_ask`，任何持推理密钥的调用方都能让 agent 在该目录执行
+`grep`/`cat` 把密钥读进回复。实测过一次，返回体里直接带出了命中的行数。
+
+配套措施：
+
+- `/code/v1/models` 返回 `_price_factor` / `_display_name`，超限模型带 `_blocked_reason`；
+- `SOPHTEAM_CHAT_MAX_PRICE` 拒绝高倍率模型（建议 4，挡掉 8× 档位）；
+- `SOPHTEAM_CHAT_RPM` 按分钟限流；
+- 引擎自执行工具**失败**时结果固定为「（工具执行失败，错误详情已省略）」，不回显容器路径与命令。
+- `/v1` 切 `SOPHTEAM_ERROR_FORMAT=openai` 可把上游错误体收敛为四键信封（默认透传）。
 
 **tool_calls（引擎自执行）**：引擎自己的 `tool_use` 映射为标准 `tool_calls`
 （id / name / arguments），`tool_result` 通过扩展字段 `delta.tool_result` 下发；
@@ -447,7 +482,8 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 `tool_calls`，工具由客户端执行后回填——见下一节。
 
 `/code` 页面已切到这条通道（`/code/v1/chat/completions` + `stream:true`），
-多轮上下文由前端维护，工作目录经 `X-Sophteam-Workdir` 头传递。
+多轮上下文由前端维护；工作目录经 `X-Sophteam-Workdir` 头传递，
+但只有配置了 `SOPHTEAM_CHAT_WORKROOT` 且在根内才会被接受，否则 400 `workdir_denied`。
 
 ## 5.10 客户端工具调用（MCP 协商）
 

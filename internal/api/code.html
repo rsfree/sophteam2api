@@ -112,7 +112,9 @@ async function loadModels(){
     sel.innerHTML = '';
     for (const m of d.data){
       const o = document.createElement('option');
-      o.value = m.id; o.textContent = m.id;
+      o.value = m.id;
+      o.textContent = m.id + (m._price_factor ? ' · ' + m._price_factor + '×' : '');
+      if (m._blocked_reason) o.textContent += '（超成本上限）';
       if (m.id === 'auto') o.selected = true;
       sel.append(o);
     }
@@ -129,8 +131,29 @@ async function refresh(){
     if (!c.engine_ready) setState(false,'引擎缺失');
     else if (!c.logged_in) { setState(false,'未登录'); showAuth(); }
     else setState(true, '就绪');
-    if (!$('#cwd').value && c.default_workdir) $('#cwd').value = c.default_workdir;
+    await loadPolicy();
+    if (!$('#cwd').disabled && !$('#cwd').value && c.default_workdir) $('#cwd').value = c.default_workdir;
   }catch(e){ setState(false,'状态不可用'); }
+}
+
+// loadPolicy 读服务端的投影策略：没开工作目录根就禁用输入框，
+// 否则用户填了也只会拿到 400 workdir_denied。
+async function loadPolicy(){
+  try{
+    const r = await fetch('/code/v1/policy', {headers: authHeader()});
+    if (!r.ok) return;
+    const p = await r.json();
+    const cwd = $('#cwd');
+    if (!p.workdir_root){
+      cwd.value=''; cwd.disabled=true;
+      cwd.placeholder='工作目录未开放';
+      cwd.title='服务端未配置 SOPHTEAM_CHAT_WORKROOT，使用引擎默认目录';
+    }else{
+      cwd.disabled=false;
+      cwd.placeholder='工作目录（限 '+p.workdir_root+' 内）';
+    }
+    if (p.permission) cwd.dataset.permission = p.permission;
+  }catch(e){}
 }
 
 async function showAuth(){
@@ -204,7 +227,7 @@ async function send(){
 
   const body = {model: $('#model').value || 'auto', messages: history, stream: true};
   const headers = {...authHeader(), 'Content-Type':'application/json'};
-  const wd = $('#cwd').value.trim();
+  const wd = $('#cwd').disabled ? '' : $('#cwd').value.trim();
   if (wd) headers['X-Sophteam-Workdir'] = wd;
 
   let acc = '';

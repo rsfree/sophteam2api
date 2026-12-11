@@ -45,11 +45,11 @@ func (p *Pool) Load() error {
 		case a.APIKeyEnc != "":
 			// 密文优先：配置缺 key 时不能静默当成空池，否则会把号池「正常启动成空」。
 			if len(p.cfg.StateKey) == 0 {
-				return fmt.Errorf("状态文件已加密，但未配置 SOPHTEAM_STATE_KEY")
+				return fmt.Errorf("%w: %s", ErrStateKeyMissing, p.statePath)
 			}
 			plain, err := Open(p.cfg.StateKey, a.APIKeyEnc)
 			if err != nil {
-				return fmt.Errorf("账号 %s 解密失败: %w", a.ID, err)
+				return fmt.Errorf("%w: 账号 %s: %v", ErrStateDecrypt, a.ID, err)
 			}
 			a.APIKey = plain
 			a.APIKeyEnc = ""

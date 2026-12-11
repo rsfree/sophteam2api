@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -87,10 +88,11 @@ func TestSaveEncryptsAndReloads(t *testing.T) {
 		t.Fatalf("密钥未能还原: %+v", acc)
 	}
 
-	// 缺密钥：必须明确报错，不能静默启动成空池。
+	// 缺密钥：必须明确报错，不能静默启动成空池（空池的一次 Save 会覆盖密文文件）。
 	p3 := New(DefaultConfig(), path)
-	if err := p3.Load(); err == nil {
-		t.Fatal("密文文件在无密钥时必须报错")
+	err = p3.Load()
+	if !errors.Is(err, ErrStateKeyMissing) {
+		t.Fatalf("期望 ErrStateKeyMissing，实际 %v", err)
 	}
 }
 

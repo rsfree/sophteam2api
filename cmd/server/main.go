@@ -78,20 +78,45 @@ type config struct {
 	CodeModel      string
 	CodePermission string
 	CodeTimeout    time.Duration
+
+	// /code/v1 投影策略（安全与成本边界）
+	ChatWorkRoot   string
+	ChatPermission string
+	ChatMaxPrice   float64
+	ChatRPM        int
+
+	// StateKey 是 pool.json 里 api_key 的加密密钥（32 字节，base64 传入）。
+	// 为空时保持旧的明文落盘行为并告警，避免升级即断号。
+	StateKey []byte
 }
 
 func main() {
 	loadDotEnv(".env")
 	cfg := loadConfig()
+	if len(cfg.StateKey) == 0 {
+		log.Printf("[state] 未配置 SOPHTEAM_STATE_KEY：%s 仍以明文保存上游密钥", cfg.StateFile)
+	}
 
 	p := pool.New(cfg.PoolCfg, cfg.StateFile)
-	if err := p.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("[pool] 读取状态失败（忽略，从空池启动）: %v", err)
+	if err := p.Load(); err != nil {
+		// 密钥缺失/不匹配必须拒绝启动：空池跑起来后的一次 Save 会把密文文件
+		// 覆盖成空文件，账号不可恢复。其余错误（文件损坏、不存在）沿用旧行为。
+		if errors.Is(err, pool.ErrStateKeyMissing) || errors.Is(err, pool.ErrStateDecrypt) {
+			log.Fatalf("[pool] 拒绝启动: %v", err)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[pool] 读取状态失败（忽略，从空池启动）: %v", err)
+		}
 	}
 	if n := p.BootstrapFromCSV(cfg.APIKeys); n > 0 {
 		if err := p.Save(true); err != nil {
 			log.Printf("[pool] 初始落盘失败: %v", err)
 		}
+	}
+	// 配了 SOPHTEAM_STATE_KEY 且文件还是明文时，Load 会置 dirty；
+	// 这里立刻落盘完成迁移，不等到下一次账号状态变化。
+	if err := p.Save(false); err != nil {
+		log.Printf("[pool] 状态迁移落盘失败: %v", err)
 	}
 	if len(p.All()) == 0 {
 		log.Printf("[pool] 警告：账号池为空，请通过 /admin 或 SOPHTEAM_API_KEYS 添加账号")
@@ -99,6 +124,7 @@ func main() {
 
 	handler := proxy.New(p, cfg.Upstream, cfg.LocalKey, cfg.Allowlist, cfg.MaxRetry, cfg.Timeout)
 	handler.Aliases = cfg.Aliases
+	handler.SanitizeErrors = strings.EqualFold(envOr("SOPHTEAM_ERROR_FORMAT", "legacy"), "openai")
 	reqLog := reqlog.New(envInt("SOPHTEAM_REQLOG_SIZE", 2000))
 	handler.ReqLog = reqLog
 	handler.Cache = proxy.NewCache(
@@ -179,6 +205,12 @@ func main() {
 		SAT:        satSvc,
 		Code:       codeRunner,
 		ReqLog:     reqLog,
+		Chat: api.ChatPolicy{
+			WorkRoot:   cfg.ChatWorkRoot,
+			Permission: cfg.ChatPermission,
+			MaxPrice:   cfg.ChatMaxPrice,
+			RPM:        cfg.ChatRPM,
+		},
 	}
 
 	mux := http.NewServeMux()
@@ -193,7 +225,9 @@ func main() {
 			"sessions": sessionStats,
 			"cache":    handler.Cache.Stats(),
 			"reqlog":   reqLog.Stats(),
-			"uptime":   int(time.Since(apiSrv.StartedAt).Seconds()),
+			// 状态文件是否加密落盘：未配 SOPHTEAM_STATE_KEY 时为 false，面板可直接看到。
+			"state_encrypted": len(cfg.StateKey) > 0,
+			"uptime":          int(time.Since(apiSrv.StartedAt).Seconds()),
 			"counters": map[string]any{
 				"requests":        handler.Requests,
 				"retries":         handler.Retries,
@@ -307,6 +341,12 @@ func loadConfig() config {
 		CodeModel:      envOr("SOPHTEAM_CODE_MODEL", "auto"),
 		CodePermission: envOr("SOPHTEAM_CODE_PERMISSION", "dont_ask"),
 		CodeTimeout:    time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
+
+		// /code/v1 投影：默认不开放工作目录头、强制只读、不限价不限流。
+		ChatWorkRoot:   envOr("SOPHTEAM_CHAT_WORKROOT", ""),
+		ChatPermission: envOr("SOPHTEAM_CHAT_PERMISSION", "plan"),
+		ChatMaxPrice:   envFloat("SOPHTEAM_CHAT_MAX_PRICE", 0),
+		ChatRPM:        envInt("SOPHTEAM_CHAT_RPM", 0),
 	}
 	// 推理中继默认跟随主上游；两者是同一条链路的两个门牌。
 	c.SATRelay = upstream.Normalize(envOr("SOPHTEAM_SAT_RELAY_BASE", c.Upstream))
@@ -320,6 +360,17 @@ func loadConfig() config {
 	pc.ModelBlockTTL = time.Duration(envInt("SOPHTEAM_MODEL_BLOCK_TTL", int(pc.ModelBlockTTL.Seconds()))) * time.Second
 	pc.BalanceCooldown = time.Duration(envInt("SOPHTEAM_BALANCE_COOLDOWN", int(pc.BalanceCooldown.Seconds()))) * time.Second
 	c.PoolCfg = pc
+
+	// 状态文件加密密钥：32 字节 base64。缺失不是致命错误（保持旧的明文兼容），
+	// 但配了之后 Save 会自动把明文迁移成密文。
+	if raw := strings.TrimSpace(os.Getenv("SOPHTEAM_STATE_KEY")); raw != "" {
+		key, err := pool.ParseStateKey(raw)
+		if err != nil {
+			log.Fatalf("[state] SOPHTEAM_STATE_KEY 无效: %v", err)
+		}
+		c.StateKey = key
+		c.PoolCfg.StateKey = key
+	}
 	return c
 }
 
@@ -366,6 +417,15 @@ func envInt(key string, def int) int {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
+		}
+	}
+	return def
+}
+
+func envFloat(key string, def float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
 		}
 	}
 	return def

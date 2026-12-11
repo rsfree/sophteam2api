@@ -225,6 +225,23 @@ func RegisterChatCompat(mux *http.ServeMux, s *Server) {
 	mux.HandleFunc("POST /code/v1/chat/completions", s.chatCompletions)
 	mux.HandleFunc("POST /chat/completions", s.chatCompletions)
 	mux.HandleFunc("GET /code/v1/models", s.chatModels)
+	mux.HandleFunc("GET /code/v1/policy", s.chatPolicyInfo)
+}
+
+// chatPolicyInfo 把投影策略公开给客户端：页面据此决定是否显示工作目录输入框，
+// 调用方也能在发请求前知道哪些模型会被成本上限挡住。策略本身不可被客户端修改。
+func (s *Server) chatPolicyInfo(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writePublicError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", msgAuth)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"workdir_root": s.Chat.WorkRoot,
+		"permission":   s.Chat.permission(),
+		"max_price":    s.Chat.MaxPrice,
+		"rpm":          s.Chat.RPM,
+	})
 }
 
 // 目录缓存放包级，避免给 Server 增加字段（该结构有其他会话在改）。

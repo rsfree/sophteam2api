@@ -110,3 +110,49 @@ func TestSafeToolResult(t *testing.T) {
 		t.Fatalf("超长结果应截断，got runes=%d", len([]rune(got)))
 	}
 }
+
+func TestCollectCompletionCarriesEngineMeta(t *testing.T) {
+	events := make(chan []byte, 4)
+	errs := make(chan error, 1)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}`)
+	events <- []byte(`{"type":"result","subtype":"success","total_credits":0.2685,"duration_ms":776,"num_turns":1,"usage":{"context_usage_ratio":0.1065}}`)
+	close(events)
+	errs <- nil
+	close(errs)
+
+	out, err := collectCompletion(events, errs)
+	if err != nil {
+		t.Fatalf("聚合失败: %v", err)
+	}
+	if out.Content != "hi" {
+		t.Fatalf("正文应聚合，got=%q", out.Content)
+	}
+	if out.Engine.Credits != 0.2685 || out.Engine.DurationMS != 776 || out.Engine.NumTurns != 1 {
+		t.Fatalf("引擎元数据未透出: %+v", out.Engine)
+	}
+	if out.Engine.Ratio != 0.1065 {
+		t.Fatalf("上下文占比未透出: %v", out.Engine.Ratio)
+	}
+}
+
+func TestCollectCompletionSanitizesFailedToolResult(t *testing.T) {
+	events := make(chan []byte, 4)
+	errs := make(chan error, 1)
+	// 没有对应 tool_use 的结果会被折叠进正文，这正是错误文案最容易泄漏的路径。
+	events <- []byte(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":[{"type":"text","text":"Error: open /app/data/pool.json: permission denied"}]}]}}`)
+	events <- []byte(`{"type":"result","subtype":"success","num_turns":1}`)
+	close(events)
+	errs <- nil
+	close(errs)
+
+	out, err := collectCompletion(events, errs)
+	if err != nil {
+		t.Fatalf("聚合失败: %v", err)
+	}
+	if strings.Contains(out.Content, "/app/data") {
+		t.Fatalf("失败结果泄漏了容器路径: %q", out.Content)
+	}
+	if !strings.Contains(out.Content, toolResultErrText) {
+		t.Fatalf("失败结果应为固定文案，got=%q", out.Content)
+	}
+}

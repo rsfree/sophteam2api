@@ -6,8 +6,16 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+)
+
+// 状态文件与密钥不匹配属于「继续跑就会毁数据」的错误，调用方必须拒绝启动：
+// 空池启动后的一次 Save 就会把密文文件覆盖成空文件，账号不可恢复。
+var (
+	ErrStateKeyMissing = errors.New("状态文件已加密，但未配置 SOPHTEAM_STATE_KEY")
+	ErrStateDecrypt    = errors.New("状态文件解密失败（密钥不匹配或密文损坏）")
 )
 
 // stateKeySize 是 AES-256 的密钥长度。
