@@ -55,6 +55,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /panel/", s.panel)
 	mux.HandleFunc("GET "+adminAlias, s.panel)
 	mux.HandleFunc("GET "+adminAlias+"/", s.panel)
+	mux.HandleFunc("GET /code", s.codePanel)
+	mux.HandleFunc("GET /code/", s.codePanel)
 	// 未命中的接口给 JSON 404，别掉进页面处理器返回 HTML（前端 fetch 会解析失败）
 	mux.HandleFunc("GET "+PanelAPI+"/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})

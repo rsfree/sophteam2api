@@ -1,12 +1,22 @@
 package api
 
 import (
+	_ "embed"
 	"encoding/json"
 	"net/http"
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/code"
 )
+
+//go:embed code.html
+var codeHTML []byte
+
+// codePanel 只吐静态页面；鉴权在接口层（与 /panel 一致）。
+func (s *Server) codePanel(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(codeHTML)
+}
 
 // registerCode 挂载编码代理（Sophcode 通道）路由。
 //

@@ -273,6 +273,41 @@ POST .../runtime/leases/{id}/qoder-token            -> SAT（实测 10 分钟、
 结论：`SOPHTEAM_CODE` 的 100 元额度只能在官方客户端的 SophCode / Qoder Agent 里消耗，
 **不能转换成 OpenAI 兼容的 `/v1` 调用**。要 `/v1`，只能走 `stkp-` 套餐或按量充值。
 
+## 5.8 Sophcode 客户端（编码代理）
+
+把官方的 SophCode 引擎（`sophcode-engine`，本质是 qodercli）包成本地客户端：
+网页在 `/code`，接口在 `*/code/*`。**这条链路消耗 `SOPHTEAM_CODE` 额度（100 元赠金），
+不需要充值，也不需要 stkp 密钥**——与客户端「Sophcode」页签同源。
+
+**协议要点**（全部实测，非推测）
+
+| 环节 | 做法 |
+|---|---|
+| 凭证 | `sat.Service` 设备授权 → 租约 → SAT；引擎认的是服务账号 key |
+| 注入 | `QODER_SDK_AUTH_PAYLOAD_FILE` 指向 `{"type":"serviceAccount","serviceAccountTokenProvider":"host"}` |
+| 取 token | 引擎发 `control_request{subtype:"fetch_service_account_token"}`，本服务回 `control_response{token,expires_at}` |
+| 握手 | 必须先发 `control_request{request:"initialize"}`，成功后才能发用户消息，否则 `initialize_required` |
+| 收尾 | 收到 `result` 事件即关 stdin，引擎才会退出（否则会话挂起） |
+
+**接口**
+
+```bash
+# 状态 / 跑任务（SSE 逐行转发引擎事件）
+curl -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8788/panel/api/code/status
+curl -N -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+     -d '{"prompt":"只读：说明这个仓库做什么","permission_mode":"dont_ask"}' \
+     http://127.0.0.1:8788/panel/api/code/run
+
+# 网页客户端
+open http://127.0.0.1:8788/code
+```
+
+**实测**：2 轮任务 7.6 秒完成，消耗 0.29 credits；模型用 `auto`（Code 场景的目录里没有
+`GLM-5.2`，强行指定会 `500`）。
+
+**注意**：引擎带文件写入与命令执行工具，`permission_mode` 默认 `dont_ask`（自动放行）。
+只做问答时请在 prompt 里显式要求只读，或把权限模式改成更保守的值。
+
 ## 6. 行为约定
 
 - **错误透传**：上游非 2xx 原样返回（状态码、body、`request_id`），不改写。

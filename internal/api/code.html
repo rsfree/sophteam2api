@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sophcode · 本地客户端</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e6e9ef;--dim:#8b93a7;
+--ok:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#58a6ff}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);
+font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+header{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{font-weight:600;letter-spacing:.2px}
+.brand span{color:var(--accent)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--dim);display:inline-block;margin-right:5px}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}
+.meta{color:var(--dim);font-size:12px}
+input,select,button,textarea{background:#12151c;border:1px solid var(--line);color:var(--fg);
+border-radius:7px;padding:6px 10px;font:inherit;font-size:13px;outline:none}
+button{cursor:pointer}button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);color:#08111f;border-color:var(--accent);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+.spacer{flex:1}
+main{flex:1;overflow:auto;padding:18px 16px 8px}
+.wrap{max-width:880px;margin:0 auto}
+.msg{margin:0 0 14px}
+.msg .who{font-size:11px;color:var(--dim);margin-bottom:4px;text-transform:uppercase;letter-spacing:.6px}
+.bubble{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;
+white-space:pre-wrap;word-break:break-word}
+.msg.user .bubble{background:#152033;border-color:#1f3a5c}
+.tool{display:inline-flex;align-items:center;gap:6px;background:#12151c;border:1px solid var(--line);
+border-radius:7px;padding:3px 8px;font-size:12px;color:var(--dim);margin:2px 4px 2px 0;font-family:ui-monospace,Menlo,monospace}
+.tool b{color:var(--accent);font-weight:600}
+.sys{color:var(--dim);font-size:12px;margin:0 0 10px}
+.result{color:var(--dim);font-size:12px;border-top:1px dashed var(--line);margin-top:8px;padding-top:6px}
+.err{color:var(--bad);font-size:12px;margin-top:6px;white-space:pre-wrap}
+footer{border-top:1px solid var(--line);padding:12px 16px}
+.composer{max-width:880px;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;resize:none;min-height:44px;max-height:180px;line-height:1.5;padding:10px 12px}
+.auth{max-width:880px;margin:0 auto;background:#1b1f27;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.auth code{background:#0b0e13;padding:2px 6px;border-radius:5px;font-family:ui-monospace,Menlo,monospace}
+a{color:var(--accent)}
+kbd{background:#12151c;border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">Soph<span>code</span></div>
+  <div class="meta" id="state"><span class="dot"></span>检查中…</div>
+  <div class="spacer"></div>
+  <input id="model" list="models" value="auto" style="width:130px" title="模型">
+  <datalist id="models"><option value="auto"></datalist>
+  <input id="cwd" style="width:260px" title="工作目录">
+  <button id="key">密钥</button>
+</header>
+
+<main><div class="wrap" id="log"></div></main>
+
+<footer>
+  <div class="composer">
+    <textarea id="prompt" placeholder="描述任务，⌘/Ctrl + Enter 发送"></textarea>
+    <button class="primary" id="send">发送</button>
+  </div>
+</footer>
+
+<script>
+const $ = s => document.querySelector(s);
+const log = $('#log');
+let KEY = localStorage.getItem('sophteam_admin') || '';
+let busy = false;
+
+function authHeader(){ return KEY ? {'Authorization':'Bearer '+KEY} : {}; }
+
+async function ensureKey(){
+  if (KEY) return true;
+  const v = prompt('管理密钥（SOPHTEAM_ADMIN_KEY）');
+  if (!v) return false;
+  KEY = v.trim(); localStorage.setItem('sophteam_admin', KEY);
+  return true;
+}
+
+function el(tag, cls, text){ const n=document.createElement(tag); if(cls) n.className=cls; if(text!=null) n.textContent=text; return n; }
+function scroll(){ const m=document.querySelector('main'); m.scrollTop=m.scrollHeight; }
+
+function addUser(text){
+  const d=el('div','msg user'); d.append(el('div','who','你'));
+  d.append(el('div','bubble',text)); log.append(d); scroll();
+}
+function assistantBox(){
+  const d=el('div','msg'); d.append(el('div','who','sophcode'));
+  const b=el('div','bubble'); d.append(b); log.append(d); scroll(); return b;
+}
+function addSys(text){ const d=el('div','sys',text); log.append(d); scroll(); }
+function addTool(name, input){
+  const last = log.querySelector('.msg:last-child .bubble');
+  const chip = el('div','tool'); chip.innerHTML = '<b>'+name+'</b>';
+  const hint = input && (input.command || input.path || input.pattern || input.description || '');
+  if (hint) chip.append(document.createTextNode(String(hint).slice(0,120)));
+  (last||log).append(chip); scroll();
+}
+
+function setState(ok, text){
+  const s=$('#state'); s.innerHTML='';
+  const d=el('span','dot '+(ok?'ok':'bad')); s.append(d, document.createTextNode(text));
+}
+
+async function refresh(){
+  try{
+    const r = await fetch('/panel/api/code/status', {headers: authHeader()});
+    if (r.status===401){ setState(false,'需要密钥'); return; }
+    const d = await r.json();
+    const c = d.code || {};
+    if (!c.engine_ready) setState(false,'引擎缺失');
+    else if (!c.logged_in) { setState(false,'未登录'); showAuth(); }
+    else setState(true, '就绪 · '+(c.default_model||'auto'));
+    if (!$('#cwd').value && c.default_workdir) $('#cwd').value = c.default_workdir;
+  }catch(e){ setState(false,'状态不可用'); }
+}
+
+async function showAuth(){
+  if (document.querySelector('.auth')) return;
+  const box = el('div','auth');
+  box.innerHTML = '<div>尚未授权。点「开始授权」后在浏览器确认，完成即自动登录。</div>';
+  const b = el('button','primary','开始授权'); b.style.marginTop='8px';
+  box.append(b); $('#log').prepend(box);
+  b.onclick = async () => {
+    b.disabled = true;
+    const r = await fetch('/panel/api/sat/device', {method:'POST', headers: authHeader()});
+    const d = await r.json();
+    if (d.error){ box.innerHTML += '<div class="err">'+d.error+'</div>'; b.disabled=false; return; }
+    box.innerHTML = '<div>浏览器打开下面的链接并确认：</div><div style="margin:8px 0"><a target="_blank" href="'+d.verify_url+'">'+d.verify_url+'</a></div>'
+      + '<div class="meta">授权码 <code>'+d.user_code+'</code> · 有效期 '+Math.round(d.expires_in/60)+' 分钟</div>';
+    const t = setInterval(async () => {
+      const p = await fetch('/panel/api/sat/device/poll', {method:'POST', headers:{...authHeader(),'Content-Type':'application/json'}, body: JSON.stringify({device_code:d.device_code})});
+      const j = await p.json();
+      if (j.status === 'authorized'){ clearInterval(t); box.remove(); refresh(); }
+      else if (j.error){ clearInterval(t); box.innerHTML += '<div class="err">'+j.error+'</div>'; }
+    }, 3000);
+  };
+}
+
+function frameHandler(frame){
+  let ev='message', data=[];
+  for (const line of frame.split('\n')){
+    if (line.startsWith('event:')) ev = line.slice(6).trim();
+    else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+  }
+  if (!data.length) return;
+  const raw = data.join('\n');
+  if (ev==='error'){ const box = log.querySelector('.msg:last-child .bubble') || log; const e=el('div','err',JSON.parse(raw).error||raw); box.append(e); scroll(); return; }
+  if (ev==='done'){ return; }
+  let d; try{ d=JSON.parse(raw); }catch{ return; }
+  handle(d);
+}
+
+let current = null;
+function handle(d){
+  if (d.type==='system' && d.subtype==='init'){
+    if (d.model) addSys('模型 '+d.model+' · '+(d.cwd||''));
+    const dl = $('#models');
+    return;
+  }
+  if (d.type==='system' && d.subtype==='available_models_update'){
+    const dl = $('#models'); dl.innerHTML='';
+    (d.models||[]).forEach(m => { const o=document.createElement('option'); o.value=m.value||m.modelId; dl.append(o); });
+    return;
+  }
+  if (d.type==='assistant'){
+    const content = (d.message||{}).content || [];
+    let box = current || (current = assistantBox());
+    for (const c of content){
+      if (c.type==='text' && c.text){ box.append(document.createTextNode(c.text)); }
+      if (c.type==='tool_use'){ addTool(c.name, c.input||{}); current = box; }
+    }
+    scroll(); return;
+  }
+  if (d.type==='user'){
+    // 工具结果，收进折叠提示，避免刷屏
+    return;
+  }
+  if (d.type==='result'){
+    const box = current || log;
+    const r = el('div','result', 'turns '+(d.num_turns??'-')+' · credits '+(d.total_credits??0).toFixed?.(4) || '');
+    r.textContent = 'turns '+(d.num_turns??'-')+' · credits '+(typeof d.total_credits==='number'?d.total_credits.toFixed(4):'-');
+    if (d.is_error) { const e=el('div','err', (d.errors||[]).join('; ') || d.result || '执行失败'); box.append(r,e); }
+    else box.append(r);
+    current = null; scroll();
+  }
+}
+
+async function send(){
+  if (busy) return;
+  if (!await ensureKey()) return;
+  const text = $('#prompt').value.trim();
+  if (!text) return;
+  $('#prompt').value=''; busy=true; $('#send').disabled=true; current=null;
+  addUser(text);
+  const body = {prompt:text, model:$('#model').value.trim()||'auto', workdir:$('#cwd').value.trim()||undefined, permission_mode:'dont_ask'};
+  try{
+    const resp = await fetch('/panel/api/code/run', {method:'POST', headers:{...authHeader(),'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    if (!resp.ok || !resp.body){
+      let msg = 'HTTP '+resp.status;
+      try{ const j=await resp.json(); msg = j.error || msg; }catch{}
+      addSys('请求失败：'+msg); return;
+    }
+    const reader = resp.body.getReader(); const dec = new TextDecoder();
+    let buf='';
+    while(true){
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream:true});
+      let idx;
+      while((idx = buf.indexOf('\n\n')) >= 0){
+        const frame = buf.slice(0, idx); buf = buf.slice(idx+2);
+        if (frame.trim() && !frame.startsWith(':') && !frame.startsWith(':')) frameHandler(frame);
+      }
+    }
+    if (buf.trim()) frameHandler(buf);
+  }catch(e){ addSys('连接中断：'+e.message); }
+  finally{ busy=false; $('#send').disabled=false; }
+}
+
+$('#send').onclick = send;
+$('#prompt').addEventListener('keydown', e => {
+  if ((e.metaKey||e.ctrlKey) && e.key==='Enter'){ e.preventDefault(); send(); }
+});
+$('#key').onclick = async () => {
+  const v = prompt('管理密钥（SOPHTEAM_ADMIN_KEY）', KEY);
+  if (v!=null){ KEY=v.trim(); localStorage.setItem('sophteam_admin', KEY); refresh(); }
+};
+refresh();
+</script>
+</body>
+</html>
