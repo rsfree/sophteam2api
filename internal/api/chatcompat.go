@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -413,7 +415,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	runReq := code.Request{
 		Prompt:         prompt,
 		Model:          model,
-		Images:         extractImages(req.Messages),
+		Images:         resolveImageURLs(extractImages(req.Messages)),
 		PermissionMode: s.Chat.permission(),
 		WorkDir:        workdir,
 	}
@@ -1019,4 +1021,68 @@ func privateURL(raw string) bool {
 		return false // 域名交给引擎/上游解析，这里只拦字面 IP
 	}
 	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+}
+
+// imageHTTPClient 专用于拉取图片：独立超时，避免拖慢主请求。
+var imageHTTPClient = &http.Client{Timeout: 8 * time.Second}
+
+// resolveImageURLs 把 url 型图片块就地下载成 base64。
+//
+// 引擎收到 UrlImageSource 并不会自己去拉（实测回「无法加载」），所以统一由
+// 本服务取回再内联下发。下载失败的图片直接丢弃——宁可少识别一张，也不让
+// 整个请求因为一张挂掉的外链失败。
+func resolveImageURLs(imgs []code.ImageBlock) []code.ImageBlock {
+	if len(imgs) == 0 {
+		return imgs
+	}
+	out := make([]code.ImageBlock, 0, len(imgs))
+	for _, img := range imgs {
+		if img.Source.Type == "url" {
+			if b, ok := fetchImage(img.Source.URL); ok {
+				out = append(out, b)
+			}
+			continue
+		}
+		out = append(out, img)
+	}
+	return out
+}
+
+// fetchImage 下载远程图片并转成 base64 块。
+//
+// 只接受 Content-Type 为 image/* 的响应，且限制在 maxInlineImage 以内：
+// 不校验类型的话，调用方可以让服务把任意二进制（甚至内网服务的响应体）
+// 当作图片塞进上下文。
+func fetchImage(raw string) (code.ImageBlock, bool) {
+	req, err := http.NewRequest(http.MethodGet, raw, nil)
+	if err != nil {
+		return code.ImageBlock{}, false
+	}
+	resp, err := imageHTTPClient.Do(req)
+	if err != nil {
+		return code.ImageBlock{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return code.ImageBlock{}, false
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(ct, "image/") {
+		return code.ImageBlock{}, false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxInlineImage+1))
+	if err != nil || len(data) == 0 || len(data) > maxInlineImage {
+		return code.ImageBlock{}, false
+	}
+	if i := strings.IndexByte(ct, ';'); i >= 0 { // 去掉 charset 等参数
+		ct = strings.TrimSpace(ct[:i])
+	}
+	return code.ImageBlock{
+		Type: "image",
+		Source: code.ImageSource{
+			Type:      "base64",
+			MediaType: ct,
+			Data:      base64.StdEncoding.EncodeToString(data),
+		},
+	}, true
 }

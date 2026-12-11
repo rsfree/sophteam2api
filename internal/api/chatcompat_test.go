@@ -535,3 +535,47 @@ func TestExtractImagesIgnoresNonImage(t *testing.T) {
 		t.Fatalf("非 image_url 类型应忽略，实际 %+v", got)
 	}
 }
+
+// 远程图片必须由服务端下载后内联：引擎不会自己拉 url 型图片。
+func TestResolveImageURLsFetchesAndInlines(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n" + "fake-body")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/notimage" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>"))
+			return
+		}
+		w.Header().Set("Content-Type", "image/png; charset=binary")
+		_, _ = w.Write(png)
+	}))
+	defer srv.Close()
+
+	in := []code.ImageBlock{
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/a.png"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/notimage"}},
+		{Type: "image", Source: code.ImageSource{Type: "base64", MediaType: "image/png", Data: "AAA"}},
+	}
+	out := resolveImageURLs(in)
+	if len(out) != 2 {
+		t.Fatalf("结果 = %d，期望 2（非图片被丢弃，base64 保留）", len(out))
+	}
+	if out[0].Source.Type != "base64" || out[0].Source.MediaType != "image/png" || out[0].Source.Data == "" {
+		t.Fatalf("URL 未转 base64: %+v", out[0])
+	}
+	if out[0].Source.MediaType != "image/png" {
+		t.Fatalf("media_type 应去掉 charset 参数: %q", out[0].Source.MediaType)
+	}
+	if out[1].Source.Type != "base64" || out[1].Source.Data != "AAA" {
+		t.Fatalf("原有 base64 块应原样保留: %+v", out[1])
+	}
+}
+
+// 拉取失败不能拖垮整个请求。
+func TestResolveImageURLsDropsFailures(t *testing.T) {
+	in := []code.ImageBlock{
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: "http://127.0.0.1:1/nope.png"}},
+	}
+	if out := resolveImageURLs(in); len(out) != 0 {
+		t.Fatalf("失败应丢弃，实际 %d 条", len(out))
+	}
+}
