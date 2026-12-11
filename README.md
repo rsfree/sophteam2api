@@ -5,7 +5,7 @@
 
 - 上游：`https://www.sophnet.com/api/open-apis`
 - 下游：`http://127.0.0.1:8788/v1/*`
-- 管理面：`http://127.0.0.1:8788/admin`
+- 管理面：`http://127.0.0.1:8788/panel/`
 - 形态：单二进制，零第三方依赖（纯标准库）
 
 ## 0. 文档
@@ -80,24 +80,34 @@ print(client.chat.completions.create(
 | POST | `/v1/responses` | OpenAI Responses API |
 | GET | `/v1/models` | 模型目录；配置白名单时自动过滤，附 `_pool` 实测矩阵 |
 | * | `/v1/{path}` | 其余路径原样透传 |
-| GET | `/admin` | 号池管理面板（HTML） |
-| * | `/admin/*` | 号池管理 API（JSON） |
-| GET | `/admin/welfare` | 福利中心总览（签到状态 / 任务进度 / 交互会话 / 今日配额） |
-| POST | `/admin/welfare/checkin` \| `/claim` \| `/daily` | 签到、领取、一键日常（幂等） |
-| POST | `/admin/welfare/interact` | 启动 / 停止交互会话（真实调用，按墙钟上报） |
-| GET | `/admin/welfare/interact` \| `/invite` \| `/transactions` | 会话状态、邀请数据、token 流水 |
-| POST | `/admin/welfare/session` | 写入 Web 会话凭证并校验 |
-| POST | `/admin/welfare/invite/bind` | 绑定邀请码（不可逆，需 `confirm: true`） |
-| GET | `/admin/sessions` | 会话池列表（脱敏）+ 四态统计 |
-| POST | `/admin/sessions` | 导入会话（localStorage JSON / `k=v` / 裸 token），首次导入即探活 |
-| POST | `/admin/sessions/probe` | 全部探活（并发 4） |
-| POST | `/admin/sessions/{id}/probe` \| `/refresh` | 单会话探活 / 刷新（轮换后原子写回） |
-| DELETE | `/admin/sessions/{id}` | 删除会话（仅本地，上游无吊销接口） |
-| GET | `/admin/growth?session=` | 增长域档案：邀请码、四档金额、邀请明细、领取截止 |
-| POST | `/admin/growth/claim` | 领取邀请奖励（不可逆，需 `confirm: true`） |
+| GET | `/panel/` | 号池管理面板（HTML） |
+| * | `/panel/api/*` | 号池管理 API（JSON） |
+| GET | `/panel/api/welfare` | 福利中心总览（签到状态 / 任务进度 / 交互会话 / 今日配额） |
+| POST | `/panel/api/welfare/checkin` \| `/claim` \| `/daily` | 签到、领取、一键日常（幂等） |
+| POST | `/panel/api/welfare/interact` | 启动 / 停止交互会话（真实调用，按墙钟上报） |
+| GET | `/panel/api/welfare/interact` \| `/invite` \| `/transactions` | 会话状态、邀请数据、token 流水 |
+| POST | `/panel/api/welfare/session` | 写入 Web 会话凭证并校验 |
+| POST | `/panel/api/welfare/invite/bind` | 绑定邀请码（不可逆，需 `confirm: true`） |
+| GET | `/panel/api/sessions` | 会话池列表（脱敏）+ 四态统计 |
+| POST | `/panel/api/sessions` | 导入会话（localStorage JSON / `k=v` / 裸 token），首次导入即探活 |
+| POST | `/panel/api/sessions/probe` | 全部探活（并发 4） |
+| POST | `/panel/api/sessions/{id}/probe` \| `/refresh` | 单会话探活 / 刷新（轮换后原子写回） |
+| DELETE | `/panel/api/sessions/{id}` | 删除会话（仅本地，上游无吊销接口） |
+| GET | `/panel/api/growth?session=` | 增长域档案：邀请码、四档金额、邀请明细、领取截止 |
+| POST | `/panel/api/growth/claim` | 领取邀请奖励（不可逆，需 `confirm: true`） |
 
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
 `SOPHTEAM_LOCAL_KEY` 留空则不做本地校验（仅建议回环场景）。
+
+**面板与两个前缀**（与 workbuddy2api 对齐）
+
+| 路径 | 公网 | 说明 |
+|---|---|---|
+| `/panel/` | 放行 | 面板页面；页面本身不含密钥 |
+| `/panel/api/*` | 放行 | 每个接口各自校验 admin 密钥（`SOPHTEAM_ADMIN_KEY`，空则回落 LOCAL_KEY） |
+| `/admin/*` | **404** | 旧路径别名，只在 SSH 隧道（回环端口）里可用 |
+
+面板既然公网可达，`SOPHTEAM_ADMIN_KEY` **必须是随机值**，不能沿用 `sk-<二级域名>-admin` 这种可推算形态。
 
 上游入口与密钥类型见 [§9](#9-上游入口与密钥类型实测)：`api.sophnet.com/v1` 与
 `www.sophnet.com/api/open-apis/v1` 是同一链路的两个门牌，三类密钥协议一致、计费口径不同。
@@ -127,13 +137,13 @@ print(client.chat.completions.create(
 **策略**：`weighted_random`（默认，权重 = 1 + 闲置补偿 × 手动倍率）、`round_robin`、
 `sequential_exhaust`（用完一个再换下一个）。
 
-**管理面**：浏览器打开 `http://127.0.0.1:8788/admin`，可查看状态、增删账号、清冷却、
+**管理面**：浏览器打开 `http://127.0.0.1:8788/panel/`，可查看状态、增删账号、清冷却、
 按模型实测、切换策略。
 
 ```bash
-curl -H "Authorization: Bearer sk-sophteam" http://127.0.0.1:8788/admin/overview
+curl -H "Authorization: Bearer sk-sophteam" http://127.0.0.1:8788/panel/api/overview
 curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: application/json" \
-     -d '{"api_key":"stkp-...","label":"账号B"}' http://127.0.0.1:8788/admin/accounts
+     -d '{"api_key":"stkp-...","label":"账号B"}' http://127.0.0.1:8788/panel/api/accounts
 ```
 
 ## 5. 配置
@@ -167,7 +177,7 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 
 ## 5.5 福利中心
 
-`/admin` 面板第二个页签，覆盖 `sophnet.com/organization/welfare` 的全部能力。
+`/panel/` 面板第二个页签，覆盖 `sophnet.com/organization/welfare` 的全部能力。
 用的是 **Web 会话 JWT**（`/api/sys/*`），与推理用的 `stkp-` 密钥是两套凭证。
 
 **三块能力**

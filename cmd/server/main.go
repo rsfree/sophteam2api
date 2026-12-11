@@ -21,6 +21,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/proxy"
+	"github.com/rsfree/sophteam2api/internal/sat"
 	"github.com/rsfree/sophteam2api/internal/sessions"
 	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
@@ -58,6 +59,13 @@ type config struct {
 	// 会话池（团队域）
 	TeamBase     string
 	SessionsFile string
+
+	// SAT 设备授权 + 运行时租约（替代客户端取 stak- 的路径）
+	SATState   string
+	SATAPIBase string
+	SATRelay   string
+	SATWork    string
+	SATVersion string
 }
 
 func main() {
@@ -110,6 +118,23 @@ func main() {
 	}
 	teamClient := sessions.NewClient(cfg.TeamBase, &http.Client{Timeout: 25 * time.Second})
 
+	// SAT 通道：设备授权一次，之后按请求签发短期凭证调用推理。
+	// 与福利中心的 Web 会话完全独立（两套 refresh token，互不续期）。
+	satSvc := sat.New(sat.Config{
+		APIBase:       cfg.SATAPIBase,
+		RelayBase:     cfg.SATRelay,
+		StatePath:     cfg.SATState,
+		Workspace:     cfg.SATWork,
+		ClientVersion: cfg.SATVersion,
+		HTTP:          &http.Client{Timeout: 60 * time.Second},
+		Logf:          log.Printf,
+	})
+	if err := satSvc.Load(); err != nil {
+		log.Printf("[sat] 读取状态失败: %v", err)
+	}
+	satProxy := sat.NewProxy(satSvc, cfg.LocalKey, cfg.Allowlist, cfg.Timeout)
+	satProxy.Logf = log.Printf
+
 	apiSrv := &api.Server{
 		Pool:       p,
 		AdminKey:   cfg.AdminKey,
@@ -121,6 +146,7 @@ func main() {
 		Platform:   platformSrv,
 		Sessions:   sessionStore,
 		TeamClient: teamClient,
+		SAT:        satSvc,
 	}
 
 	mux := http.NewServeMux()
@@ -143,6 +169,9 @@ func main() {
 	})
 	mux.HandleFunc("GET /v1/models", handler.ServeModels)
 	mux.HandleFunc("/v1/", handler.ServeV1)
+	// SAT 通道：设备授权 + 租约的短期凭证，路径与号池链路并列。
+	mux.HandleFunc("GET /sat/v1/models", satProxy.ServeModels)
+	mux.HandleFunc("/sat/v1/", satProxy.ServeV1)
 	apiSrv.Register(mux)
 
 	addr := net_JoinHostPort(cfg.Host, cfg.Port)
@@ -224,7 +253,14 @@ func loadConfig() config {
 
 		TeamBase:     strings.TrimRight(envOr("SOPHTEAM_TEAM_BASE", sessions.DefaultTeamBase), "/"),
 		SessionsFile: envOr("SOPHTEAM_SESSIONS_FILE", "data/sessions.json"),
+
+		SATState:   envOr("SOPHTEAM_SAT_STATE", "data/sat.json"),
+		SATAPIBase: strings.TrimRight(envOr("SOPHTEAM_SAT_API_BASE", sat.DefaultAPIBase), "/"),
+		SATVersion: envOr("SOPHTEAM_SAT_CLIENT_VERSION", sat.DefaultClientVersion),
+		SATWork:    envOr("SOPHTEAM_SAT_WORKSPACE", cwdOr("/")),
 	}
+	// 推理中继默认跟随主上游；两者是同一条链路的两个门牌。
+	c.SATRelay = upstream.Normalize(envOr("SOPHTEAM_SAT_RELAY_BASE", c.Upstream))
 
 	pc := pool.DefaultConfig()
 	pc.Strategy = c.Strategy
@@ -261,6 +297,13 @@ func loadDotEnv(path string) {
 			_ = os.Setenv(k, v)
 		}
 	}
+}
+
+func cwdOr(def string) string {
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		return wd
+	}
+	return def
 }
 
 func envOr(key, def string) string {

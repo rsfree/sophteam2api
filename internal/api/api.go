@@ -11,6 +11,7 @@ import (
 
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
+	"github.com/rsfree/sophteam2api/internal/sat"
 	"github.com/rsfree/sophteam2api/internal/sessions"
 	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
@@ -31,26 +32,52 @@ type Server struct {
 	Sessions *sessions.Store
 	// TeamClient 团队域客户端（sophteam.sophnet.com）
 	TeamClient *sessions.Client
+	// SAT 设备授权 + 运行时租约（推理凭证由租约按需签发）
+	SAT *sat.Service
 }
+
+// 面板路径。与 workbuddy2api 对齐：页面在 /panel/，接口在 /panel/api/*。
+//
+// adminAlias 是旧路径别名，只为兼容既有脚本与隧道里的习惯用法保留；
+// 公网入口层对 /admin 一律 404（见 deploy/ai-prod/nginx），别名不会暴露出去。
+const (
+	PanelPage  = "/panel/"
+	PanelAPI   = "/panel/api"
+	adminAlias = "/admin"
+)
 
 // Register 挂载全部管理路由。
 func (s *Server) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /admin", s.panel)
-	mux.HandleFunc("GET /admin/", s.panel)
-	mux.HandleFunc("GET /admin/overview", s.overview)
-	mux.HandleFunc("GET /admin/accounts", s.listAccounts)
-	mux.HandleFunc("POST /admin/accounts", s.addAccount)
-	mux.HandleFunc("PATCH /admin/accounts/{id}", s.patchAccount)
-	mux.HandleFunc("DELETE /admin/accounts/{id}", s.deleteAccount)
-	mux.HandleFunc("POST /admin/accounts/{id}/reset", s.resetAccount)
-	mux.HandleFunc("POST /admin/accounts/{id}/test", s.testAccount)
-	mux.HandleFunc("POST /admin/strategy", s.setStrategy)
-	mux.HandleFunc("GET /admin/models", s.models)
-	mux.HandleFunc("GET /admin/billing", s.billing)
-	mux.HandleFunc("GET /admin/usage", s.usage)
-	mux.HandleFunc("GET /admin/plan", s.plan)
-	s.registerWelfare(mux)
-	s.registerSessions(mux)
+	mux.HandleFunc("GET /panel", s.panel)
+	mux.HandleFunc("GET /panel/", s.panel)
+	mux.HandleFunc("GET "+adminAlias, s.panel)
+	mux.HandleFunc("GET "+adminAlias+"/", s.panel)
+	// 未命中的接口给 JSON 404，别掉进页面处理器返回 HTML（前端 fetch 会解析失败）
+	mux.HandleFunc("GET "+PanelAPI+"/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	})
+	for _, p := range []string{PanelAPI, adminAlias} {
+		s.registerCore(mux, p)
+		s.registerWelfare(mux, p)
+		s.registerSessions(mux, p)
+		s.registerSAT(mux, p)
+	}
+}
+
+// registerCore 挂载号池 / 账单 / 套餐接口；p 为接口前缀。
+func (s *Server) registerCore(mux *http.ServeMux, p string) {
+	mux.HandleFunc("GET "+p+"/overview", s.overview)
+	mux.HandleFunc("GET "+p+"/accounts", s.listAccounts)
+	mux.HandleFunc("POST "+p+"/accounts", s.addAccount)
+	mux.HandleFunc("PATCH "+p+"/accounts/{id}", s.patchAccount)
+	mux.HandleFunc("DELETE "+p+"/accounts/{id}", s.deleteAccount)
+	mux.HandleFunc("POST "+p+"/accounts/{id}/reset", s.resetAccount)
+	mux.HandleFunc("POST "+p+"/accounts/{id}/test", s.testAccount)
+	mux.HandleFunc("POST "+p+"/strategy", s.setStrategy)
+	mux.HandleFunc("GET "+p+"/models", s.models)
+	mux.HandleFunc("GET "+p+"/billing", s.billing)
+	mux.HandleFunc("GET "+p+"/usage", s.usage)
+	mux.HandleFunc("GET "+p+"/plan", s.plan)
 }
 
 func (s *Server) authorized(r *http.Request) bool {

@@ -13,17 +13,17 @@ import (
 )
 
 // registerWelfare 挂载福利中心路由（签到 / 任务 / 邀请 / 交互会话）。
-func (s *Server) registerWelfare(mux *http.ServeMux) {
-	mux.HandleFunc("GET /admin/welfare", s.welfareStatus)
-	mux.HandleFunc("POST /admin/welfare/checkin", s.welfareCheckIn)
-	mux.HandleFunc("POST /admin/welfare/claim", s.welfareClaim)
-	mux.HandleFunc("POST /admin/welfare/daily", s.welfareDaily)
-	mux.HandleFunc("GET /admin/welfare/interact", s.welfareInteractStatus)
-	mux.HandleFunc("POST /admin/welfare/interact", s.welfareInteract)
-	mux.HandleFunc("GET /admin/welfare/invite", s.welfareInvite)
-	mux.HandleFunc("POST /admin/welfare/invite/bind", s.welfareBind)
-	mux.HandleFunc("POST /admin/welfare/session", s.welfareSession)
-	mux.HandleFunc("GET /admin/welfare/transactions", s.welfareTransactions)
+func (s *Server) registerWelfare(mux *http.ServeMux, p string) {
+	mux.HandleFunc("GET "+p+"/welfare", s.welfareStatus)
+	mux.HandleFunc("POST "+p+"/welfare/checkin", s.welfareCheckIn)
+	mux.HandleFunc("POST "+p+"/welfare/claim", s.welfareClaim)
+	mux.HandleFunc("POST "+p+"/welfare/daily", s.welfareDaily)
+	mux.HandleFunc("GET "+p+"/welfare/interact", s.welfareInteractStatus)
+	mux.HandleFunc("POST "+p+"/welfare/interact", s.welfareInteract)
+	mux.HandleFunc("GET "+p+"/welfare/invite", s.welfareInvite)
+	mux.HandleFunc("POST "+p+"/welfare/invite/bind", s.welfareBind)
+	mux.HandleFunc("POST "+p+"/welfare/session", s.welfareSession)
+	mux.HandleFunc("GET "+p+"/welfare/transactions", s.welfareTransactions)
 }
 
 // welfareGuard 统一处理「未配置」「未启用」两类前置错误。

@@ -88,7 +88,7 @@ func TestImportSessionProbesOnlyOnce(t *testing.T) {
 	h := newSessionHarness(t)
 	payload := `{"text":"{\"token\":\"` + testJWT + `\",\"refreshToken\":\"rf\"}","note":"主号"}`
 
-	first := h.do(t, http.MethodPost, "/admin/sessions", payload)
+	first := h.do(t, http.MethodPost, "/panel/api/sessions", payload)
 	if first.Code != http.StatusOK {
 		t.Fatalf("导入应成功：%d %s", first.Code, first.Body.String())
 	}
@@ -101,7 +101,7 @@ func TestImportSessionProbesOnlyOnce(t *testing.T) {
 		t.Fatalf("首次导入应探活一次，实际上游调用 %d", n)
 	}
 
-	second := h.do(t, http.MethodPost, "/admin/sessions", payload)
+	second := h.do(t, http.MethodPost, "/panel/api/sessions", payload)
 	if second.Code != http.StatusOK {
 		t.Fatalf("重复导入应成功：%d", second.Code)
 	}
@@ -132,7 +132,7 @@ func TestClaimRequiresConfirmAndValidCode(t *testing.T) {
 		{"会话不存在", `{"session":"nope","code":"0OZF0W","confirm":true}`, http.StatusNotFound},
 	}
 	for _, c := range cases {
-		w := h.do(t, http.MethodPost, "/admin/growth/claim", c.body)
+		w := h.do(t, http.MethodPost, "/panel/api/growth/claim", c.body)
 		if w.Code != c.want {
 			t.Fatalf("%s: 期望 %d，实际 %d（%s）", c.name, c.want, w.Code, w.Body.String())
 		}
@@ -145,7 +145,7 @@ func TestClaimRequiresConfirmAndValidCode(t *testing.T) {
 func TestClaimSuccessReturnsOutcome(t *testing.T) {
 	h := newSessionHarness(t)
 	id := h.seed(t, testJWT, "rf")
-	w := h.do(t, http.MethodPost, "/admin/growth/claim",
+	w := h.do(t, http.MethodPost, "/panel/api/growth/claim",
 		`{"session":"`+id+`","code":"0OZF0W","confirm":true}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("领取应成功：%d %s", w.Code, w.Body.String())
@@ -166,7 +166,7 @@ func TestRefreshRejectsWelfareOwnedSession(t *testing.T) {
 	id := h.seed(t, testJWT, "rf")
 	h.srv.Welfare.Client().SetTokens(testJWT, "welfare-rf", time.Time{})
 
-	w := h.do(t, http.MethodPost, "/admin/sessions/"+id+"/refresh", "")
+	w := h.do(t, http.MethodPost, "/panel/api/sessions/"+id+"/refresh", "")
 	if w.Code != http.StatusConflict {
 		t.Fatalf("共用会话应拒绝刷新（409），实际 %d %s", w.Code, w.Body.String())
 	}
@@ -181,7 +181,7 @@ func TestRefreshRejectsWelfareOwnedSession(t *testing.T) {
 func TestRefreshWithoutRefreshToken(t *testing.T) {
 	h := newSessionHarness(t)
 	item, _, _ := h.store.Import(testJWT, "")
-	w := h.do(t, http.MethodPost, "/admin/sessions/"+item.ID+"/refresh", "")
+	w := h.do(t, http.MethodPost, "/panel/api/sessions/"+item.ID+"/refresh", "")
 	if w.Code != http.StatusConflict {
 		t.Fatalf("无 refresh token 应 409，实际 %d", w.Code)
 	}
@@ -190,7 +190,7 @@ func TestRefreshWithoutRefreshToken(t *testing.T) {
 func TestRefreshRotatesStore(t *testing.T) {
 	h := newSessionHarness(t)
 	id := h.seed(t, testJWT, "rf")
-	w := h.do(t, http.MethodPost, "/admin/sessions/"+id+"/refresh", "")
+	w := h.do(t, http.MethodPost, "/panel/api/sessions/"+id+"/refresh", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("刷新应成功：%d %s", w.Code, w.Body.String())
 	}
@@ -203,23 +203,47 @@ func TestRefreshRotatesStore(t *testing.T) {
 func TestRemoveSession(t *testing.T) {
 	h := newSessionHarness(t)
 	id := h.seed(t, testJWT, "rf")
-	if w := h.do(t, http.MethodDelete, "/admin/sessions/"+id, ""); w.Code != http.StatusOK {
+	if w := h.do(t, http.MethodDelete, "/panel/api/sessions/"+id, ""); w.Code != http.StatusOK {
 		t.Fatalf("删除应成功：%d", w.Code)
 	}
 	if views, _ := h.store.List(); len(views) != 0 {
 		t.Fatalf("删除后应为空：%+v", views)
 	}
-	if w := h.do(t, http.MethodDelete, "/admin/sessions/"+id, ""); w.Code != http.StatusNotFound {
+	if w := h.do(t, http.MethodDelete, "/panel/api/sessions/"+id, ""); w.Code != http.StatusNotFound {
 		t.Fatalf("重复删除应 404，实际 %d", w.Code)
 	}
 }
 
 func TestSessionEndpointsRequireAdminKey(t *testing.T) {
 	h := newSessionHarness(t)
-	r := httptest.NewRequest(http.MethodGet, "/admin/sessions", nil)
+	r := httptest.NewRequest(http.MethodGet, "/panel/api/sessions", nil)
 	w := httptest.NewRecorder()
 	h.mux.ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("无密钥应 401，实际 %d", w.Code)
+	}
+}
+
+// 旧前缀 /admin 是隧道内别名，必须与新前缀行为一致，避免既有脚本静默 404。
+func TestAdminAliasStillServes(t *testing.T) {
+	h := newSessionHarness(t)
+	if w := h.do(t, http.MethodGet, "/admin/sessions", ""); w.Code != http.StatusOK {
+		t.Fatalf("别名 /admin/sessions 应 200，实际 %d", w.Code)
+	}
+	// 页面：/panel/ 与 /admin 都要吐出同一份 HTML
+	for _, p := range []string{"/panel/", "/admin"} {
+		r := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		h.mux.ServeHTTP(rec, r)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "page-sessions") {
+			t.Fatalf("%s 应返回面板 HTML，实际 %d", p, rec.Code)
+		}
+	}
+	// 未命中的接口必须是 JSON 404，不能回落到页面 HTML
+	r := httptest.NewRequest(http.MethodGet, "/panel/api/nope", nil)
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, r)
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "<html") {
+		t.Fatalf("未知接口应 JSON 404，实际 %d %s", rec.Code, rec.Body.String())
 	}
 }

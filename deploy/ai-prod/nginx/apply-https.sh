@@ -71,6 +71,8 @@ KEY=$(grep '^SOPHTEAM_LOCAL_KEY=' "$APP_DIR/.env" | cut -d= -f2-)
 C80=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" http://127.0.0.1/healthz)
 C443=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" --resolve "$HOST:443:127.0.0.1" -k "https://$HOST/healthz")
 CADMIN=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" --resolve "$HOST:443:127.0.0.1" -k "https://$HOST/admin")
+CPANEL=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" --resolve "$HOST:443:127.0.0.1" -k "https://$HOST/panel/")
+CPANELAPI=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" --resolve "$HOST:443:127.0.0.1" -k "https://$HOST/panel/api/sessions")
 CNOKEY=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Host: $HOST" --resolve "$HOST:443:127.0.0.1" -k \
          -H 'Content-Type: application/json' -d '{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"max_tokens":4}' \
          "https://$HOST/v1/chat/completions")
@@ -81,6 +83,8 @@ CBADHOST=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: nope.example.com' ht
 printf '%-28s %s\n' ":80 /healthz → 301"      "$C80"
 printf '%-28s %s\n' ":443 /healthz"           "$C443"
 printf '%-28s %s\n' ":443 /admin → 404"       "$CADMIN"
+printf '%-28s %s\n' ":443 /panel/ → 200"      "$CPANEL"
+printf '%-28s %s\n' "/panel/api 无 Key → 401" "$CPANELAPI"
 printf '%-28s %s\n' "无 Key → 401"            "$CNOKEY"
 printf '%-28s %s\n' "带 Key /v1/models"       "$CKEY"
 printf '%-28s %s\n' "未登记 Host → 404"       "$CBADHOST"
@@ -92,6 +96,8 @@ FAIL=0
 [ "$C80" = "301" ]      || { echo "❌ :80 未跳转（$C80）"; FAIL=1; }
 [ "$C443" = "200" ]     || { echo "❌ HTTPS /healthz 非 200（$C443）"; FAIL=1; }
 [ "$CADMIN" = "404" ]   || { echo "❌ /admin 未在入口层挡掉（$CADMIN）"; FAIL=1; }
+[ "$CPANEL" = "200" ]    || { echo "❌ /panel/ 公网不可达（$CPANEL）"; FAIL=1; }
+[ "$CPANELAPI" = "401" ] || { echo "❌ /panel/api 未鉴权（$CPANELAPI）"; FAIL=1; }
 [ "$CNOKEY" = "401" ]   || { echo "❌ 无 Key 未拒绝（$CNOKEY）"; FAIL=1; }
 [ "$CKEY" = "200" ]     || { echo "❌ 带 Key 取模型失败（$CKEY）"; FAIL=1; }
 [ "$CBADHOST" = "404" ] || { echo "❌ 未登记 Host 未拒绝（$CBADHOST）"; FAIL=1; }

@@ -4,8 +4,8 @@
 - 目录：`/opt/sophteam2api/`
 - 镜像：本地构建自 `artifacts/sophteam2api-linux-amd64`（GitHub Release v0.2.0）
 - 回环端口：`127.0.0.1:39430` → 容器 `8788`
-- 公网入口：`https://sophteam.1task.cn`（nginx，仅 `/v1/*` 与 `/healthz`）
-- 运维面：`/admin` 在 nginx 层 `return 404`，只走 SSH 隧道
+- 公网入口：`https://sophteam.1task.cn`（nginx：`/v1/*`、`/healthz`、`/panel/`）
+- 面板：`/panel/` 公网可达（与 workbuddy2api 对齐），接口要 Bearer 密钥；旧路径 `/admin` 仍 `return 404`
 
 ## 目录
 
@@ -18,7 +18,7 @@
 ├── data/                   # 号池状态（pool.json），属主 10001:10001
 └── nginx/
     ├── sophteam.1task.cn.conf        # :80 → 301
-    ├── sophteam.1task.cn-ssl.conf    # :443 → 反代，/admin 404
+    ├── sophteam.1task.cn-ssl.conf    # :443 → 反代，/panel/ 放行、/admin 404
     ├── sophteam-proxy.inc
     └── apply-https.sh                # DNS 预检 → ACME → 投 vhost → 断言
 ```
@@ -60,9 +60,10 @@ ssh ai-prod 'bash /opt/sophteam2api/nginx/apply-https.sh'
 ## 运维
 
 ```bash
-# 号池面板（SSH 隧道；入口层不可达）
+# 号池面板：公网直接开 https://sophteam.1task.cn/panel/（要 admin 密钥）
+# 需要走隧道时（例如入口层临时关闭）：
 ssh -L 8788:127.0.0.1:39430 ai-prod
-#   本地浏览器打开 http://127.0.0.1:8788/admin
+#   本地浏览器打开 http://127.0.0.1:8788/panel/
 
 # 日志
 ssh ai-prod 'docker logs -f sophteam2api-app-1'

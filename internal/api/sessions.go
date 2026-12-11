@@ -17,15 +17,15 @@ import (
 //
 // 边界：本模块只做「会话导入 / 探活 / 刷新 / 只读增长档案 / 单次显式领取」，
 // 不做批量注册、不代收验证码、不跨会话自动绑码。
-func (s *Server) registerSessions(mux *http.ServeMux) {
-	mux.HandleFunc("GET /admin/sessions", s.listSessions)
-	mux.HandleFunc("POST /admin/sessions", s.importSession)
-	mux.HandleFunc("POST /admin/sessions/probe", s.probeAllSessions)
-	mux.HandleFunc("DELETE /admin/sessions/{id}", s.removeSession)
-	mux.HandleFunc("POST /admin/sessions/{id}/probe", s.probeSession)
-	mux.HandleFunc("POST /admin/sessions/{id}/refresh", s.refreshSession)
-	mux.HandleFunc("GET /admin/growth", s.growthStatus)
-	mux.HandleFunc("POST /admin/growth/claim", s.growthClaim)
+func (s *Server) registerSessions(mux *http.ServeMux, p string) {
+	mux.HandleFunc("GET "+p+"/sessions", s.listSessions)
+	mux.HandleFunc("POST "+p+"/sessions", s.importSession)
+	mux.HandleFunc("POST "+p+"/sessions/probe", s.probeAllSessions)
+	mux.HandleFunc("DELETE "+p+"/sessions/{id}", s.removeSession)
+	mux.HandleFunc("POST "+p+"/sessions/{id}/probe", s.probeSession)
+	mux.HandleFunc("POST "+p+"/sessions/{id}/refresh", s.refreshSession)
+	mux.HandleFunc("GET "+p+"/growth", s.growthStatus)
+	mux.HandleFunc("POST "+p+"/growth/claim", s.growthClaim)
 }
 
 func (s *Server) sessionsGuard(w http.ResponseWriter, r *http.Request) (*sessions.Store, bool) {

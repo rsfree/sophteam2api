@@ -282,7 +282,7 @@ async function api(path, opts = {}) {
     opts.headers || {},
     {'Content-Type': 'application/json'}
   );
-  const r = await fetch('/admin' + path, opts);
+  const r = await fetch('/panel/api' + path, opts);
   if (r.status === 401) {
     ak = ''; sessionStorage.removeItem('ak'); ensureKey();
     return api(path, opts);
@@ -549,7 +549,7 @@ function wfMsg(text, ok) {
 async function wfApi(path, opts = {}) {
   opts.headers = Object.assign(
     {'Authorization': 'Bearer ' + ensureKey()}, opts.headers || {}, {'Content-Type': 'application/json'});
-  const r = await fetch('/admin' + path, opts);
+  const r = await fetch('/panel/api' + path, opts);
   let data = {};
   try { data = await r.json(); } catch (e) {}
   return {ok: r.ok, status: r.status, data};
