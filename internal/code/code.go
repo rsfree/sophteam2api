@@ -570,16 +570,23 @@ func (r *Runner) Catalog(ctx context.Context) ([]Model, error) {
 // 两者都未设置时不传参，保持引擎默认——默认行为不因这个开关改变。
 func systemPromptArgs(req Request, cfg Config) []string {
 	if req.ClearSystemPrompt {
-		return []string{"--system-prompt", ""}
+		return []string{"--system-prompt", neutralSystemPrompt}
 	}
 	if strings.TrimSpace(req.SystemPrompt) != "" {
 		return []string{"--system-prompt", req.SystemPrompt}
 	}
 	if cfg.ClearSystemPrompt {
-		return []string{"--system-prompt", ""}
+		return []string{"--system-prompt", neutralSystemPrompt}
 	}
 	if strings.TrimSpace(cfg.SystemPrompt) != "" {
 		return []string{"--system-prompt", cfg.SystemPrompt}
 	}
 	return nil
 }
+
+// neutralSystemPrompt 是「清空人设」时实际下发的文本。
+//
+// 不能传空串：实测 `--system-prompt ""` 会被引擎当成「未提供」而回退到内置的
+// Qoder 编码代理人设（问「你是谁」仍答「我是 Qoder 编程助手」）。传一句中性的
+// 通用助手即可覆盖，同时不引入新的角色设定。
+const neutralSystemPrompt = "You are a helpful assistant."
