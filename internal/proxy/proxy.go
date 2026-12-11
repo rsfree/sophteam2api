@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,9 +23,12 @@ type Handler struct {
 	Upstream  string // 例如 https://www.sophnet.com/api/open-apis
 	LocalKey  string // 为空表示不校验
 	Allowlist map[string]bool
-	MaxRetry  int
-	Timeout   time.Duration
-	Client    *http.Client
+	// Aliases 别名 → 上游真实模型名。别名让客户端可以用简短稳定的名字，
+	// 也让「换套餐/换模型」不必改客户端代码。
+	Aliases  map[string]string
+	MaxRetry int
+	Timeout  time.Duration
+	Client   *http.Client
 
 	Requests       int64
 	Retries        int64
@@ -125,18 +129,38 @@ func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 
 	var doc map[string]any
 	if err := json.Unmarshal(payload, &doc); err == nil {
-		if h.Allowlist != nil {
-			if data, ok := doc["data"].([]any); ok {
-				filtered := make([]any, 0, len(data))
-				for _, item := range data {
-					if m, ok := item.(map[string]any); ok {
-						if id, _ := m["id"].(string); h.Allowlist[id] {
-							filtered = append(filtered, item)
-						}
-					}
+		if data, ok := doc["data"].([]any); ok {
+			filtered := make([]any, 0, len(data))
+			for _, item := range data {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
 				}
-				doc["data"] = filtered
+				id, _ := m["id"].(string)
+				if h.Allowlist != nil && !h.Allowlist[id] {
+					continue
+				}
+				// 逐条标注实测状态。上游目录是平台全量（实测 78 个），而密钥套餐
+				// 往往只覆盖其中一两个；不标注的话客户端只能拿 403 去逐个试错。
+				m["_status"] = h.Pool.ModelStatus(id)
+				filtered = append(filtered, m)
 			}
+			doc["data"] = filtered
+		}
+		// 别名以虚拟模型的形式追加，让客户端能像发现普通模型一样发现它们。
+		if len(h.Aliases) > 0 {
+			data, _ := doc["data"].([]any)
+			for _, alias := range sortedKeys(h.Aliases) {
+				target := h.Aliases[alias]
+				data = append(data, map[string]any{
+					"id":        alias,
+					"object":    "model",
+					"owned_by":  "sophteam",
+					"_alias_of": target,
+					"_status":   h.Pool.ModelStatus(target),
+				})
+			}
+			doc["data"] = data
 		}
 		doc["_pool"] = h.Pool.ModelMatrix()
 		out, _ := json.Marshal(doc)
@@ -159,7 +183,8 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "读取请求体失败", "bad_request")
 		return
 	}
-	model := parseModel(body)
+	// 别名先解析成上游真实模型名：选号、白名单校验、上游请求都要用真名。
+	body, model := rewriteModel(body, h.Aliases)
 	if model != "" && h.Allowlist != nil && !h.Allowlist[model] {
 		writeError(w, http.StatusForbidden, fmt.Sprintf("模型 %q 不在白名单内", model), "model_not_allowed")
 		return
@@ -363,4 +388,62 @@ func writeError(w http.ResponseWriter, status int, msg, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]string{"message": msg, "type": code, "code": code},
 	})
+}
+
+// ParseAliases 解析 "gmodel=GLM-5.3,fast=GLM-5.2" 形式的别名配置。
+// 非法条目直接丢弃，不让一个写错的项把整份配置废掉。
+func ParseAliases(raw string) map[string]string {
+	out := map[string]string{}
+	for _, kv := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(kv), "=")
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if !ok || k == "" || v == "" {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// rewriteModel 把请求体里的别名换成上游真实模型名。
+// 只改 model 字段，其余原样保留；解析失败或不是别名时原样返回，绝不破坏请求。
+func rewriteModel(body []byte, aliases map[string]string) ([]byte, string) {
+	if len(aliases) == 0 || len(body) == 0 {
+		return body, parseModel(body)
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(body, &doc) != nil {
+		return body, parseModel(body)
+	}
+	raw, ok := doc["model"]
+	if !ok {
+		return body, ""
+	}
+	var name string
+	if json.Unmarshal(raw, &name) != nil {
+		return body, parseModel(body)
+	}
+	target, isAlias := aliases[name]
+	if !isAlias {
+		return body, name
+	}
+	b, err := json.Marshal(target)
+	if err != nil {
+		return body, name
+	}
+	doc["model"] = b
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return body, name
+	}
+	return out, target
+}
+
+func sortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

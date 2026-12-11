@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -127,5 +128,99 @@ func TestStreamingLargeBody(t *testing.T) {
 	}
 	if !strings.Contains(got, "data: [DONE]") {
 		t.Fatal("缺少 [DONE]")
+	}
+}
+
+// ── 别名 ────────────────────────────────
+
+func TestParseAliases(t *testing.T) {
+	got := ParseAliases(" gmodel=GLM-5.3 , fast=GLM-5.2 ,,broken,=x,y= ")
+	want := map[string]string{"gmodel": "GLM-5.3", "fast": "GLM-5.2"}
+	if len(got) != len(want) {
+		t.Fatalf("解析结果 = %v，期望 %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("%s = %q，期望 %q", k, got[k], v)
+		}
+	}
+}
+
+func TestRewriteModel(t *testing.T) {
+	aliases := map[string]string{"gmodel": "GLM-5.3"}
+	cases := []struct {
+		name      string
+		body      string
+		wantModel string
+		wantBody  string // 空表示「原样返回」
+	}{
+		{"别名替换", `{"model":"gmodel","stream":true}`, "GLM-5.3", `{"model":"GLM-5.3","stream":true}`},
+		{"非别名不动", `{"model":"GLM-5.2"}`, "GLM-5.2", ""},
+		{"无 model 字段", `{"stream":true}`, "", ""},
+		{"坏 JSON 不破坏", `not json`, "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body, model := rewriteModel([]byte(c.body), aliases)
+			if model != c.wantModel {
+				t.Fatalf("model = %q，期望 %q", model, c.wantModel)
+			}
+			if c.wantBody != "" && string(body) != c.wantBody {
+				t.Fatalf("body = %s，期望 %s", body, c.wantBody)
+			}
+			if c.wantBody == "" && string(body) != c.body {
+				t.Fatalf("应原样返回，实际 %s", body)
+			}
+		})
+	}
+	// 无别名配置时完全不碰请求体
+	body, model := rewriteModel([]byte(`{"model":"gmodel"}`), nil)
+	if string(body) != `{"model":"gmodel"}` || model != "gmodel" {
+		t.Fatalf("无别名时不应改写: %s / %s", body, model)
+	}
+}
+
+// /v1/models 必须逐条标注实测状态，并追加别名条目。
+func TestServeModelsAnnotatesStatusAndAliases(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"GLM-5.2","object":"model"},{"id":"Kimi-K3","object":"model"}]}`)
+	}))
+	defer up.Close()
+
+	h := newProxyForTest(t, up.URL)
+	// GLM-5.2 标记成功过；Kimi-K3 标记被 403 屏蔽
+	accts := h.Pool.All()
+	accts[0].ModelOK["GLM-5.2"] = time.Now()
+	accts[0].ModelBlocked["Kimi-K3"] = time.Now().Add(time.Hour)
+	h.Aliases = map[string]string{"fast": "GLM-5.2"}
+
+	rec := httptest.NewRecorder()
+	h.ServeModels(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var doc struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	byID := map[string]map[string]any{}
+	for _, m := range doc.Data {
+		byID[m["id"].(string)] = m
+	}
+	if byID["GLM-5.2"]["_status"] != "available" {
+		t.Fatalf("GLM-5.2 状态 = %v", byID["GLM-5.2"]["_status"])
+	}
+	if byID["Kimi-K3"]["_status"] != "blocked" {
+		t.Fatalf("Kimi-K3 状态 = %v", byID["Kimi-K3"]["_status"])
+	}
+	al, ok := byID["fast"]
+	if !ok {
+		t.Fatal("别名未出现在模型列表里")
+	}
+	if al["_alias_of"] != "GLM-5.2" || al["_status"] != "available" {
+		t.Fatalf("别名条目异常: %v", al)
 	}
 }

@@ -78,7 +78,7 @@ print(client.chat.completions.create(
 | POST | `/v1/chat/completions` | OpenAI Chat Completions，支持 `stream` |
 | POST | `/v1/messages` | Anthropic Messages（`anthropic-version` 头透传） |
 | POST | `/v1/responses` | OpenAI Responses API |
-| GET | `/v1/models` | 模型目录；配置白名单时自动过滤，附 `_pool` 实测矩阵 |
+| GET | `/v1/models` | 模型目录；逐条附 `_status` 实测状态，配置别名时追加别名条目 |
 | * | `/v1/{path}` | 其余路径原样透传 |
 | POST | `/sat/v1/chat/completions` | SAT 通道（设备授权 + 运行租约），与号池链路并行 |
 | GET | `/sat/v1/models` | SAT 通道的模型目录 |
@@ -207,6 +207,7 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_BALANCE_COOLDOWN` | `1800` | 按量密钥 402 后的冷却（秒）；订阅密钥仍对齐次日 04:00 |
 | `SOPHTEAM_MODEL_BLOCK_TTL` | `86400` | 模型未开通的跳过时长（秒） |
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
+| `SOPHTEAM_MODEL_ALIASES` | 空 | 别名映射，`gmodel=GLM-5.3,fast=GLM-5.2`；非法条目自动丢弃 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_TIMEOUT` | `600` | 上游超时（秒） |
 | `SOPHTEAM_SESSION_TOKEN` / `_REFRESH_TOKEN` | 空 | Web 会话凭证（福利 / 余额 / 用量共用）；也可在面板填写 |
@@ -217,6 +218,31 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_WELFARE_MODEL` | `GLM-5.2` | 交互会话使用的模型 |
 | `SOPHTEAM_TEAM_BASE` | `https://sophteam.sophnet.com` | 团队域（会话池 / 增长域）；与平台域解耦 |
 | `SOPHTEAM_SESSIONS_FILE` | `data/sessions.json` | 额外导入的会话落盘（0600），不含福利主会话 |
+
+### 5.4.1 模型状态与别名
+
+`/v1/models` 逐条标注实测状态，让客户端不必靠 403 试错：
+
+```json
+{"data":[
+  {"id":"GLM-5.2","object":"model","_status":"available"},
+  {"id":"Kimi-K3","object":"model","_status":"blocked"},
+  {"id":"qwen4-max","object":"model","_status":"unknown"},
+  {"id":"fast","object":"model","_alias_of":"GLM-5.2","_status":"available"}
+]}
+```
+
+| `_status` | 含义 |
+|---|---|
+| `available` | 至少一个启用账号成功调过，且不在屏蔽期 |
+| `blocked` | 见过的账号全部被 403 屏蔽（不在套餐内） |
+| `unknown` | 没有任何账号试过 |
+
+单账号同时有成功记录与未过期屏蔽时取 `blocked`，与选号逻辑一致；多账号时只要有一个可用即 `available`。
+
+**别名**：配 `SOPHTEAM_MODEL_ALIASES` 后，别名会作为虚拟模型出现在列表里（带 `_alias_of`），
+请求里的 `model` 会在转发前换成真实模型名——选号、白名单校验、上游请求都用真名。
+写坏的条目（缺 `=`、空键值）自动丢弃，不会让整份配置失效。
 
 ## 5.5 福利中心
 

@@ -698,3 +698,41 @@ func nextDayAt(now time.Time, hour int) time.Time {
 	}
 	return t
 }
+
+// 模型实测状态。区分三态是必要的：目录里有 78 个模型，但密钥套餐往往只覆盖
+// 其中一两个，客户端若分不清「不可用」和「没试过」，就会拿 403 去反复试错。
+const (
+	StatusAvailable = "available" // 至少一个启用账号成功调过，且未被屏蔽
+	StatusBlocked   = "blocked"   // 见过的账号全部被 403 屏蔽（不在套餐内）
+	StatusUnknown   = "unknown"   // 没有任何账号试过
+)
+
+// ModelStatus 返回某模型在池里的实测状态。
+//
+// 与 ModelMatrix 的区别：ModelMatrix 只给「现在能用的」，用于选号；
+// ModelStatus 还要能回答「为什么不能用」，用于对外标注。
+func (p *Pool) ModelStatus(model string) string {
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seen := false
+	for _, id := range p.order {
+		a := p.byID[id]
+		if !a.Enabled {
+			continue
+		}
+		if until, ok := a.ModelBlocked[model]; ok && now.Before(until) {
+			// 只有未过期的屏蔽才算「确认不可用」；过期的回到可试状态，
+			// 否则模型会永久停在 blocked，再也没机会恢复。
+			seen = true
+			continue
+		}
+		if _, ok := a.ModelOK[model]; ok {
+			return StatusAvailable
+		}
+	}
+	if seen {
+		return StatusBlocked
+	}
+	return StatusUnknown
+}

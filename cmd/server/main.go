@@ -42,10 +42,12 @@ type config struct {
 	MaxRetry     int
 	MaxInFlight  int
 	Allowlist    map[string]bool
-	Host         string
-	Port         int
-	Timeout      time.Duration
-	PoolCfg      pool.Config
+	// Aliases 别名 → 上游真实模型名，来自 SOPHTEAM_MODEL_ALIASES。
+	Aliases map[string]string
+	Host    string
+	Port    int
+	Timeout time.Duration
+	PoolCfg pool.Config
 
 	// 福利中心
 	SessionToken    string
@@ -95,6 +97,7 @@ func main() {
 	}
 
 	handler := proxy.New(p, cfg.Upstream, cfg.LocalKey, cfg.Allowlist, cfg.MaxRetry, cfg.Timeout)
+	handler.Aliases = cfg.Aliases
 
 	// 福利中心：签到 / 任务 / 邀请 / 交互会话。
 	// 交互会话执行器走号池真实调用，确保上报的每一秒都对应一次成功的模型请求。
@@ -269,6 +272,7 @@ func loadConfig() config {
 		Port:         envInt("SOPHTEAM_PORT", 8788),
 		Timeout:      time.Duration(envInt("SOPHTEAM_TIMEOUT", 600)) * time.Second,
 		Allowlist:    envSet("SOPHTEAM_MODEL_ALLOWLIST"),
+		Aliases:      proxy.ParseAliases(os.Getenv("SOPHTEAM_MODEL_ALIASES")),
 
 		SessionToken:    envOr("SOPHTEAM_SESSION_TOKEN", ""),
 		RefreshToken:    envOr("SOPHTEAM_REFRESH_TOKEN", ""),
