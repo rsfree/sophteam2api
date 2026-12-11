@@ -376,6 +376,7 @@ func (r *Runner) answerControl(ctx context.Context, line []byte) ([]byte, bool) 
 	if sub == "" {
 		sub = req.Request.Type
 	}
+	r.cfg.Logf("[code] control_request subtype=%s", sub)
 	if sub == "fetch_service_account_token" {
 		tok, exp, err := r.cfg.SAT.SATExpiring(ctx)
 		if err != nil {

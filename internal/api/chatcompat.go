@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -20,9 +21,10 @@ import (
 // 契约：公开错误体固定四键；不泄露上游 message / request id / URL / 异常字符串；
 // 流式缺终态不伪造 stop。
 //
-// 这不是「同构透传」：引擎是带工具的多轮 agent，这里只取最终的 assistant 文本。
-// 工具调用不向上游暴露（tools/tool_choice 一律 400 unsupported_parameter），
-// 以免给出一个语义不完整的 tool_calls。
+// 语义边界：引擎是自带工具的 agent，工具由它自己执行。因此
+//   - tool_calls 以「已执行」的形式返回（finish_reason 仍是 stop）；
+//   - 客户端无法代替执行工具，`tools` 参数不参与协商；
+//   - 工具结果通过扩展字段 delta.tool_result 下发，供本项目的页面渲染。
 
 type chatMessage struct {
 	Role       string          `json:"role"`
@@ -63,7 +65,6 @@ const (
 	msgUnsupported = "This capability is not supported by the current model."
 	msgNotFound    = "The requested model was not found."
 	msgAuth        = "Invalid or missing API key."
-	msgQuota       = "The account has insufficient quota."
 	msgFilter      = "The request was rejected by the content policy."
 	msgUnavailable = "The service is temporarily unavailable."
 	msgTimeout     = "The request timed out."
@@ -98,6 +99,20 @@ var (
 type catalogEntry struct {
 	models []code.Model
 	at     time.Time
+}
+
+func (s *Server) codeCatalog(ctx context.Context) ([]code.Model, error) {
+	catalogMu.Lock()
+	defer catalogMu.Unlock()
+	if e := catalogBySrv[s]; e != nil && time.Since(e.at) < 10*time.Minute {
+		return e.models, nil
+	}
+	models, err := s.Code.Catalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	catalogBySrv[s] = &catalogEntry{models: models, at: time.Now()}
+	return models, nil
 }
 
 func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
@@ -138,7 +153,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
 	}
-	// 未支持的能力显式拒绝，不静默丢参数。
+	// 引擎的工具有自己的执行语义，不支持客户端侧 function calling 协商。
 	if len(req.Tools) > 0 || len(req.ToolChoice) > 0 || len(req.Functions) > 0 {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_parameter", msgUnsupported)
 		return
@@ -184,8 +199,18 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if len(ignored) > 0 {
 		w.Header().Set("X-Sophteam-Ignored-Params", strings.Join(ignored, ","))
 	}
+	// usage 来源必须可判别：引擎只给 credits 与 context_usage_ratio。
+	w.Header().Set("X-Sophteam-Usage", "estimated")
 
-	runReq := code.Request{Prompt: prompt, Model: model, PermissionMode: "dont_ask"}
+	// 工作目录不是 Chat Completions 的标准参数，用显式头传递。
+	workdir := strings.TrimSpace(r.Header.Get("X-Sophteam-Workdir"))
+	if workdir != "" {
+		if st, statErr := os.Stat(workdir); statErr != nil || !st.IsDir() {
+			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+			return
+		}
+	}
+	runReq := code.Request{Prompt: prompt, Model: model, PermissionMode: "dont_ask", WorkDir: workdir}
 	events, errs, err := s.Code.Stream(r.Context(), runReq)
 	if err != nil {
 		s.chatMapEngineError(w, err)
@@ -193,14 +218,19 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Stream {
-		s.chatStream(w, r, model, events, errs)
+		s.chatStream(w, r, model, prompt, events, errs)
 		return
 	}
 
-	content, finish, err := collectCompletion(events, errs)
+	out, err := collectCompletion(prompt, events, errs)
 	if err != nil {
 		s.chatMapEngineError(w, err)
 		return
+	}
+	message := map[string]any{"role": "assistant", "content": out.Content}
+	if len(out.ToolCalls) > 0 {
+		message["tool_calls"] = out.ToolCalls
+		message["tool_results"] = out.ToolResults // 本项目扩展：已执行的工具结果
 	}
 	resp := map[string]any{
 		"id":      "chatcmpl-" + randToken(12),
@@ -209,18 +239,48 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		"model":   model,
 		"choices": []map[string]any{{
 			"index":         0,
-			"message":       map[string]any{"role": "assistant", "content": content},
-			"finish_reason": finish,
+			"message":       message,
+			"finish_reason": "stop",
 		}},
-		"usage": map[string]any{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+		"usage": usageBody(out.Usage),
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// chatStream 逐块发送 SSE。引擎按「整段 assistant 文本」给内容，
-// 因此每个文本块一条 delta；收到 result 才给 finish_reason。
-func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string, events <-chan []byte, errs <-chan error) {
+type toolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type toolResult struct {
+	ToolCallID string `json:"tool_call_id"`
+	Content    string `json:"content"`
+	IsError    bool   `json:"is_error,omitempty"`
+}
+
+type completionResult struct {
+	Content     string
+	ToolCalls   []toolCall
+	ToolResults []toolResult
+	Usage       engineUsage
+}
+
+func usageBody(u engineUsage) map[string]any {
+	return map[string]any{
+		"prompt_tokens":     u.PromptTokens,
+		"completion_tokens": u.CompletionTokens,
+		"total_tokens":      u.PromptTokens + u.CompletionTokens,
+	}
+}
+
+// chatStream 逐块发送 SSE。引擎按整段 assistant 文本给内容，因此每个文本块一条 delta；
+// 工具调用与结果分别是 tool_calls 与扩展的 tool_result，收到 result 才给 finish_reason。
+func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, prompt string, events <-chan []byte, errs <-chan error) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writePublicError(w, http.StatusInternalServerError, "server_error", "internal_error", msgInternal)
@@ -254,6 +314,8 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 		return
 	}
 
+	var content strings.Builder
+	toolIdx := 0
 	finished := false
 	for {
 		select {
@@ -261,12 +323,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 			return
 		case line, ok := <-events:
 			if !ok {
-				// 轮到 errs：有错就发 error 帧，不伪造 stop。
-				if err := <-errs; err != nil {
-					send(publicError{Error: publicErrorBody{
-						Message: msgUpstream, Type: "api_error", Param: nil, Code: "stream_interrupted",
-					}})
-				} else if !finished {
+				if err := <-errs; err != nil || !finished {
 					send(publicError{Error: publicErrorBody{
 						Message: msgUpstream, Type: "api_error", Param: nil, Code: "stream_interrupted",
 					}})
@@ -275,26 +332,50 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 				flusher.Flush()
 				return
 			}
-			ev, text := parseEngineEvent(line)
-			if ev == "assistant_text" && text != "" {
-				if !send(chunk(map[string]any{"content": text}, nil)) {
+			ev := parseEngine(line)
+			switch ev.Kind {
+			case "text":
+				content.WriteString(ev.Text)
+				if !send(chunk(map[string]any{"content": ev.Text}, nil)) {
 					return
 				}
-				continue
-			}
-			if ev == "result" {
-				finished = true
-				if !send(chunk(map[string]any{}, "stop")) {
+			case "tool_use":
+				delta := map[string]any{"tool_calls": []map[string]any{{
+					"index": toolIdx,
+					"id":    ev.ToolID,
+					"type":  "function",
+					"function": map[string]any{
+						"name":      ev.Tool,
+						"arguments": ev.Args,
+					},
+				}}}
+				toolIdx++
+				if !send(chunk(delta, nil)) {
 					return
 				}
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				flusher.Flush()
-				return
-			}
-			if ev == "refused" {
+			case "tool_result":
+				if !send(chunk(map[string]any{"tool_result": map[string]any{
+					"tool_call_id": ev.ToolID,
+					"content":      truncate(ev.Result, 2000),
+					"is_error":     ev.IsError,
+				}}, nil)) {
+					return
+				}
+			case "refused":
 				send(publicError{Error: publicErrorBody{
 					Message: msgFilter, Type: "invalid_request_error", Param: nil, Code: "content_filter",
 				}})
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				flusher.Flush()
+				return
+			case "result":
+				finished = true
+				usage := tokenEstimate(prompt, content.String(), ev.Ratio)
+				final := chunk(map[string]any{}, "stop")
+				final["usage"] = usageBody(usage)
+				if !send(final) {
+					return
+				}
 				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 				flusher.Flush()
 				return
@@ -303,30 +384,53 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string
 	}
 }
 
-// collectCompletion 非流式：聚合 assistant 文本，等 result 取终态。
-func collectCompletion(events <-chan []byte, errs <-chan error) (string, string, error) {
+// collectCompletion 非流式：聚合正文、工具调用与结果，等 result 取终态。
+func collectCompletion(prompt string, events <-chan []byte, errs <-chan error) (completionResult, error) {
+	var out completionResult
 	var b strings.Builder
-	finish := ""
+	var ratio float64
+	finished := false
+	seen := map[string]bool{}
 	for line := range events {
-		ev, text := parseEngineEvent(line)
-		switch ev {
-		case "assistant_text":
-			b.WriteString(text)
-		case "result":
-			finish = "stop"
+		ev := parseEngine(line)
+		switch ev.Kind {
+		case "text":
+			b.WriteString(ev.Text)
+		case "tool_use":
+			if seen[ev.ToolID] {
+				continue
+			}
+			seen[ev.ToolID] = true
+			var tc toolCall
+			tc.ID = ev.ToolID
+			tc.Type = "function"
+			tc.Function.Name = ev.Tool
+			tc.Function.Arguments = ev.Args
+			out.ToolCalls = append(out.ToolCalls, tc)
+		case "tool_result":
+			out.ToolResults = append(out.ToolResults, toolResult{
+				ToolCallID: ev.ToolID,
+				Content:    truncate(ev.Result, 4000),
+				IsError:    ev.IsError,
+			})
 		case "refused":
-			return "", "", errRefused
+			return out, errRefused
 		case "error":
-			return "", "", errEngine
+			return out, errEngine
+		case "result":
+			finished = true
+			ratio = ev.Ratio
 		}
 	}
 	if err := <-errs; err != nil {
-		return "", "", err
+		return out, err
 	}
-	if finish == "" {
-		return "", "", errInterrupted
+	if !finished {
+		return out, errInterrupted
 	}
-	return b.String(), finish, nil
+	out.Content = b.String()
+	out.Usage = tokenEstimate(prompt, out.Content, ratio)
+	return out, nil
 }
 
 var (
@@ -334,47 +438,6 @@ var (
 	errEngine      = fmt.Errorf("engine error")
 	errInterrupted = fmt.Errorf("stream interrupted")
 )
-
-// parseEngineEvent 从引擎 JSON 行里抽事实：assistant 文本 / result / 拒答。
-func parseEngineEvent(line []byte) (kind, text string) {
-	var probe struct {
-		Type      string `json:"type"`
-		Subtype   string `json:"subtype"`
-		IsError   bool   `json:"is_error"`
-		ErrorCode int    `json:"error_code"`
-		Message   struct {
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"message"`
-	}
-	if json.Unmarshal(line, &probe) != nil {
-		return "", ""
-	}
-	switch probe.Type {
-	case "assistant":
-		var b strings.Builder
-		for _, c := range probe.Message.Content {
-			if c.Type == "text" {
-				b.WriteString(c.Text)
-			}
-		}
-		if b.Len() > 0 {
-			return "assistant_text", b.String()
-		}
-		return "assistant", ""
-	case "result":
-		if probe.IsError && probe.ErrorCode == 406 {
-			return "refused", ""
-		}
-		if probe.IsError {
-			return "error", ""
-		}
-		return "result", ""
-	}
-	return "", ""
-}
 
 func (s *Server) chatMapEngineError(w http.ResponseWriter, err error) {
 	switch {
@@ -468,17 +531,9 @@ func randToken(n int) string {
 	return hex.EncodeToString(buf)
 }
 
-// codeCatalog 缓存模型目录：Catalog 要拉起引擎做一次握手，不能每个请求都跑。
-func (s *Server) codeCatalog(ctx context.Context) ([]code.Model, error) {
-	catalogMu.Lock()
-	defer catalogMu.Unlock()
-	if e := catalogBySrv[s]; e != nil && time.Since(e.at) < 10*time.Minute {
-		return e.models, nil
+func truncate(s string, n int) string {
+	if len([]rune(s)) <= n {
+		return s
 	}
-	models, err := s.Code.Catalog(ctx)
-	if err != nil {
-		return nil, err
-	}
-	catalogBySrv[s] = &catalogEntry{models: models, at: time.Now()}
-	return models, nil
+	return string([]rune(s)[:n]) + "…"
 }

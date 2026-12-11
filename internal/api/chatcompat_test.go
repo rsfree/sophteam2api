@@ -42,17 +42,17 @@ func TestParseEngineEvent(t *testing.T) {
 		kind string
 		text string
 	}{
-		{"assistant 文本", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"答案"}]}}`, "assistant_text", "答案"},
-		{"只有思考", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}`, "assistant", ""},
+		{"assistant 文本", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"答案"}]}}`, "text", "答案"},
+		{"只有思考", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}`, "", ""},
 		{"成功终态", `{"type":"result","subtype":"success","is_error":false}`, "result", ""},
 		{"拒答 406", `{"type":"result","is_error":true,"error_code":406}`, "refused", ""},
 		{"其他错误", `{"type":"result","is_error":true,"error_code":500}`, "error", ""},
 		{"非 JSON", `oops`, "", ""},
 	}
 	for _, c := range cases {
-		k, txt := parseEngineEvent([]byte(c.in))
-		if k != c.kind || txt != c.text {
-			t.Errorf("%s: got (%q,%q)，期望 (%q,%q)", c.name, k, txt, c.kind, c.text)
+		ev := parseEngine([]byte(c.in))
+		if ev.Kind != c.kind || ev.Text != c.text {
+			t.Errorf("%s: got (%q,%q)，期望 (%q,%q)", c.name, ev.Kind, ev.Text, c.kind, c.text)
 		}
 	}
 }
@@ -95,7 +95,7 @@ func TestCollectCompletionRequiresTerminal(t *testing.T) {
 	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"半句"}]}}`)
 	close(events)
 	errs <- nil
-	if _, _, err := collectCompletion(events, errs); err != errInterrupted {
+	if _, err := collectCompletion("p", events, errs); err != errInterrupted {
 		t.Fatalf("期望 errInterrupted，实际 %v", err)
 	}
 }
@@ -108,8 +108,11 @@ func TestCollectCompletionSuccess(t *testing.T) {
 	events <- []byte(`{"type":"result","is_error":false}`)
 	close(events)
 	errs <- nil
-	text, finish, err := collectCompletion(events, errs)
-	if err != nil || finish != "stop" || text != "1+1=2" {
-		t.Fatalf("got (%q,%q,%v)", text, finish, err)
+	out, err := collectCompletion("p", events, errs)
+	if err != nil || out.Content != "1+1=2" {
+		t.Fatalf("got (%q,%v)", out.Content, err)
+	}
+	if out.Usage.PromptTokens == 0 || out.Usage.CompletionTokens == 0 {
+		t.Fatalf("usage 应有估算值: %+v", out.Usage)
 	}
 }

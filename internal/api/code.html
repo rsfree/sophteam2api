@@ -29,19 +29,20 @@ main{flex:1;overflow:auto;padding:18px 16px 8px}
 .bubble{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;
 white-space:pre-wrap;word-break:break-word}
 .msg.user .bubble{background:#152033;border-color:#1f3a5c}
-.tool{display:inline-flex;align-items:center;gap:6px;background:#12151c;border:1px solid var(--line);
-border-radius:7px;padding:3px 8px;font-size:12px;color:var(--dim);margin:2px 4px 2px 0;font-family:ui-monospace,Menlo,monospace}
+.tool{display:flex;align-items:center;gap:6px;background:#12151c;border:1px solid var(--line);
+border-radius:7px;padding:4px 8px;font-size:12px;color:var(--dim);margin:3px 0;
+font-family:ui-monospace,Menlo,monospace;flex-wrap:wrap}
 .tool b{color:var(--accent);font-weight:600}
+.tool .res{color:#9aa4b8;white-space:pre-wrap;word-break:break-all}
+.tool.bad{border-color:var(--bad)}
 .sys{color:var(--dim);font-size:12px;margin:0 0 10px}
-.result{color:var(--dim);font-size:12px;border-top:1px dashed var(--line);margin-top:8px;padding-top:6px}
+.foot{color:var(--dim);font-size:11px;margin-top:6px}
 .err{color:var(--bad);font-size:12px;margin-top:6px;white-space:pre-wrap}
 footer{border-top:1px solid var(--line);padding:12px 16px}
 .composer{max-width:880px;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
 textarea{flex:1;resize:none;min-height:44px;max-height:180px;line-height:1.5;padding:10px 12px}
 .auth{max-width:880px;margin:0 auto;background:#1b1f27;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.auth code{background:#0b0e13;padding:2px 6px;border-radius:5px;font-family:ui-monospace,Menlo,monospace}
 a{color:var(--accent)}
-kbd{background:#12151c;border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
 </style>
 </head>
 <body>
@@ -49,8 +50,8 @@ kbd{background:#12151c;border:1px solid var(--line);border-radius:4px;padding:0 
   <div class="brand">Soph<span>code</span></div>
   <div class="meta" id="state"><span class="dot"></span>检查中…</div>
   <div class="spacer"></div>
-  <input id="model" list="models" value="auto" style="width:130px" title="模型">
-  <datalist id="models"><option value="auto"></datalist>
+  <select id="model" style="width:210px" title="模型"></select>
+  <button id="reload" title="重新读取模型目录">↻</button>
   <input id="cwd" style="width:260px" title="工作目录">
   <button id="key">密钥</button>
 </header>
@@ -69,6 +70,8 @@ const $ = s => document.querySelector(s);
 const log = $('#log');
 let KEY = localStorage.getItem('sophteam_admin') || '';
 let busy = false;
+let history = [];    // 多轮上下文
+let current = null;  // 当前 assistant 气泡
 
 function authHeader(){ return KEY ? {'Authorization':'Bearer '+KEY} : {}; }
 
@@ -91,18 +94,30 @@ function assistantBox(){
   const d=el('div','msg'); d.append(el('div','who','sophcode'));
   const b=el('div','bubble'); d.append(b); log.append(d); scroll(); return b;
 }
-function addSys(text){ const d=el('div','sys',text); log.append(d); scroll(); }
-function addTool(name, input){
-  const last = log.querySelector('.msg:last-child .bubble');
-  const chip = el('div','tool'); chip.innerHTML = '<b>'+name+'</b>';
-  const hint = input && (input.command || input.path || input.pattern || input.description || '');
-  if (hint) chip.append(document.createTextNode(String(hint).slice(0,120)));
-  (last||log).append(chip); scroll();
-}
+function addSys(text){ log.append(el('div','sys',text)); scroll(); }
 
 function setState(ok, text){
   const s=$('#state'); s.innerHTML='';
-  const d=el('span','dot '+(ok?'ok':'bad')); s.append(d, document.createTextNode(text));
+  s.append(el('span','dot '+(ok?'ok':'bad')), document.createTextNode(text));
+}
+
+async function loadModels(){
+  const sel = $('#model');
+  try{
+    const r = await fetch('/code/v1/models', {headers: authHeader()});
+    if (r.status===401) return;
+    const d = await r.json();
+    if (!d.data) return;
+    const cur = sel.value;
+    sel.innerHTML = '';
+    for (const m of d.data){
+      const o = document.createElement('option');
+      o.value = m.id; o.textContent = m.id;
+      if (m.id === 'auto') o.selected = true;
+      sel.append(o);
+    }
+    if (cur) sel.value = cur;
+  }catch(e){}
 }
 
 async function refresh(){
@@ -113,7 +128,7 @@ async function refresh(){
     const c = d.code || {};
     if (!c.engine_ready) setState(false,'引擎缺失');
     else if (!c.logged_in) { setState(false,'未登录'); showAuth(); }
-    else setState(true, '就绪 · '+(c.default_model||'auto'));
+    else setState(true, '就绪');
     if (!$('#cwd').value && c.default_workdir) $('#cwd').value = c.default_workdir;
   }catch(e){ setState(false,'状态不可用'); }
 }
@@ -134,76 +149,54 @@ async function showAuth(){
     const t = setInterval(async () => {
       const p = await fetch('/panel/api/sat/device/poll', {method:'POST', headers:{...authHeader(),'Content-Type':'application/json'}, body: JSON.stringify({device_code:d.device_code})});
       const j = await p.json();
-      if (j.status === 'authorized'){ clearInterval(t); box.remove(); refresh(); }
+      if (j.status === 'authorized'){ clearInterval(t); box.remove(); refresh().then(loadModels); }
       else if (j.error){ clearInterval(t); box.innerHTML += '<div class="err">'+j.error+'</div>'; }
     }, 3000);
   };
 }
 
-function frameHandler(frame){
-  let ev='message', data=[];
-  for (const line of frame.split('\n')){
-    if (line.startsWith('event:')) ev = line.slice(6).trim();
-    else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-  }
-  if (!data.length) return;
-  const raw = data.join('\n');
-  if (ev==='error'){ const box = log.querySelector('.msg:last-child .bubble') || log; const e=el('div','err',JSON.parse(raw).error||raw); box.append(e); scroll(); return; }
-  if (ev==='done'){ return; }
-  let d; try{ d=JSON.parse(raw); }catch{ return; }
-  handle(d);
+function toolChip(name, args){
+  const chip = el('div','tool');
+  chip.append(el('b', null, name || 'tool'));
+  const a = String(args||'').replace(/\s+/g,' ').slice(0,140);
+  if (a) chip.append(document.createTextNode(a));
+  (current || log).append(chip); scroll();
 }
 
-async function loadModels(){
-  const sel = $('#model');
-  try{
-    const r = await fetch('/panel/api/code/models', {headers: authHeader()});
-    if (r.status===401) return;
-    const d = await r.json();
-    if (!d.models){ return; }
-    const cur = sel.value;
-    sel.innerHTML = '';
-    for (const m of d.models){
-      const o = document.createElement('option');
-      o.value = m.value;
-      o.textContent = (m.displayName||m.value) + (m.priceFactor!=null ? '  ×'+m.priceFactor : '');
-      if (m.isDefault) o.selected = true;
-      sel.append(o);
-    }
-    if (cur) sel.value = cur;
-  }catch(e){}
+function toolResultChip(content, isError){
+  const chip = el('div','tool' + (isError ? ' bad' : ''));
+  chip.append(el('span','res', '↳ ' + String(content||'').replace(/\s+/g,' ').slice(0,180)));
+  (current || log).append(chip); scroll();
 }
 
-let current = null;
-function handle(d){
-  if (d.type==='system' && d.subtype==='init'){
-    if (d.model) addSys('模型 '+d.model+' · '+(d.cwd||''));
-    const dl = $('#models');
-    return;
-  }
-  if (d.type==='system' && d.subtype==='available_models_update'){
-    return;
-  }
-  if (d.type==='assistant'){
-    const content = (d.message||{}).content || [];
-    let box = current || (current = assistantBox());
-    for (const c of content){
-      if (c.type==='text' && c.text){ box.append(document.createTextNode(c.text)); }
-      if (c.type==='tool_use'){ addTool(c.name, c.input||{}); current = box; }
-    }
-    scroll(); return;
-  }
-  if (d.type==='user'){
-    // 工具结果，收进折叠提示，避免刷屏
-    return;
-  }
-  if (d.type==='result'){
+function sendFrame(obj){
+  if (obj.error){
     const box = current || log;
-    const r = el('div','result', 'turns '+(d.num_turns??'-')+' · credits '+(d.total_credits??0).toFixed?.(4) || '');
-    r.textContent = 'turns '+(d.num_turns??'-')+' · credits '+(typeof d.total_credits==='number'?d.total_credits.toFixed(4):'-');
-    if (d.is_error) { const e=el('div','err', (d.errors||[]).join('; ') || d.result || '执行失败'); box.append(r,e); }
-    else box.append(r);
-    current = null; scroll();
+    box.append(el('div','err', obj.error.message || '请求失败'));
+    current = null;
+    return;
+  }
+  const ch = (obj.choices||[])[0]; if (!ch) return;
+  const d = ch.delta || {};
+  if (typeof d.content === 'string' && d.content !== ''){
+    if (!current) current = assistantBox();
+    current.append(document.createTextNode(d.content));
+    scroll();
+  }
+  if (Array.isArray(d.tool_calls)){
+    for (const tc of d.tool_calls){
+      const fn = tc.function || {};
+      toolChip(fn.name, fn.arguments);
+    }
+  }
+  if (d.tool_result){ toolResultChip(d.tool_result.content, d.tool_result.is_error); }
+  if (ch.finish_reason === 'stop'){
+    const box = current || log;
+    if (obj.usage){
+      const u = obj.usage;
+      box.append(el('div','foot','tokens '+(u.prompt_tokens||0)+'/'+(u.completion_tokens||0)+'（估算）'));
+    }
+    current = null;
   }
 }
 
@@ -214,13 +207,20 @@ async function send(){
   if (!text) return;
   $('#prompt').value=''; busy=true; $('#send').disabled=true; current=null;
   addUser(text);
-  const body = {prompt:text, model:$('#model').value.trim()||'auto', workdir:$('#cwd').value.trim()||undefined, permission_mode:'dont_ask'};
+  history.push({role:'user', content:text});
+
+  const body = {model: $('#model').value || 'auto', messages: history, stream: true};
+  const headers = {...authHeader(), 'Content-Type':'application/json'};
+  const wd = $('#cwd').value.trim();
+  if (wd) headers['X-Sophteam-Workdir'] = wd;
+
+  let acc = '';
   try{
-    const resp = await fetch('/panel/api/code/run', {method:'POST', headers:{...authHeader(),'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const resp = await fetch('/code/v1/chat/completions', {method:'POST', headers, body:JSON.stringify(body)});
     if (!resp.ok || !resp.body){
       let msg = 'HTTP '+resp.status;
-      try{ const j=await resp.json(); msg = j.error || msg; }catch{}
-      addSys('请求失败：'+msg); return;
+      try{ const j = await resp.json(); msg = (j.error && j.error.message) || msg; }catch{}
+      addSys('请求失败：'+msg); history.pop(); return;
     }
     const reader = resp.body.getReader(); const dec = new TextDecoder();
     let buf='';
@@ -231,10 +231,19 @@ async function send(){
       let idx;
       while((idx = buf.indexOf('\n\n')) >= 0){
         const frame = buf.slice(0, idx); buf = buf.slice(idx+2);
-        if (frame.trim() && !frame.startsWith(':') && !frame.startsWith(':')) frameHandler(frame);
+        for (const line of frame.split('\n')){
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let obj; try{ obj = JSON.parse(payload); }catch{ continue; }
+          if (obj.choices && obj.choices[0] && typeof obj.choices[0].delta?.content === 'string'){
+            acc += obj.choices[0].delta.content;
+          }
+          sendFrame(obj);
+        }
       }
     }
-    if (buf.trim()) frameHandler(buf);
+    if (acc) history.push({role:'assistant', content:acc});
   }catch(e){ addSys('连接中断：'+e.message); }
   finally{ busy=false; $('#send').disabled=false; }
 }
@@ -245,10 +254,10 @@ $('#prompt').addEventListener('keydown', e => {
 });
 $('#key').onclick = async () => {
   const v = prompt('管理密钥（SOPHTEAM_ADMIN_KEY）', KEY);
-  if (v!=null){ KEY=v.trim(); localStorage.setItem('sophteam_admin', KEY); refresh(); }
+  if (v!=null){ KEY=v.trim(); localStorage.setItem('sophteam_admin', KEY); refresh().then(loadModels); }
 };
 $('#reload').onclick = loadModels;
-refresh().then(()=>loadModels());
+refresh().then(loadModels);
 </script>
 </body>
 </html>
