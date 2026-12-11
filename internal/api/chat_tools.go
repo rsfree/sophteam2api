@@ -101,6 +101,26 @@ func firstNonEmptyRaw(vals ...json.RawMessage) json.RawMessage {
 	return nil
 }
 
+// prepareToolTurn 决定本轮按哪条路径处理，并生成新会话所需的 prompt。
+//
+// 顺序是硬约束：脏历史折叠必须在生成 prompt 之前，否则孤儿工具结果进不了
+// 引擎（实测表现为模型对折叠内容一无所知，回一句「Ready — what would you
+// like me to work on」）。回填轮不需要 prompt，直接返回空串。
+func prepareToolTurn(req *chatRequest) (string, []chatMessage, error) {
+	if msgs, folded := foldOrphanToolResults(req.Messages); folded > 0 {
+		req.Messages = msgs
+	}
+	backfill := lastToolMessages(req.Messages)
+	if len(backfill) > 0 {
+		return "", backfill, nil
+	}
+	prompt, err := flattenMessages(req.Messages)
+	if err != nil {
+		return "", nil, err
+	}
+	return prompt, nil, nil
+}
+
 // lastToolMessages 取出最后一段连续的 role:tool 消息（一次回填可能多个）。
 func lastToolMessages(msgs []chatMessage) []chatMessage {
 	var out []chatMessage
@@ -353,12 +373,6 @@ func applyEvents(line []byte, emit func(string)) (turnEnd, error) {
 // chatWithTools 处理带工具声明或工具回填的请求。
 func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatRequest, model, prompt string, tools []mcp.Tool) {
 	ctx := r.Context()
-
-	// 先把找不到挂起会话的工具结果折叠成文本：脏历史（上下文压缩、工具中断）
-	// 直接回 404 会让用户只能弃会话，折叠不丢语义。
-	if msgs, folded := foldOrphanToolResults(req.Messages); folded > 0 {
-		req.Messages = msgs
-	}
 
 	// 回填轮：按 tool_call_id 找回会话并写入结果。
 	if backfill := lastToolMessages(req.Messages); len(backfill) > 0 {

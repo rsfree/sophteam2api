@@ -399,3 +399,53 @@ func TestFlattenMessagesRecordsUnclosedToolCalls(t *testing.T) {
 		t.Fatalf("应标明结果缺失: %s", out)
 	}
 }
+
+// 折叠必须先于 prompt 生成：顺序错了，孤儿结果进了折叠却没进引擎
+// （实测表现为模型对折叠内容完全无知）。
+func TestPrepareToolTurnFoldsBeforePrompt(t *testing.T) {
+	req := &chatRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"还记得温度吗"`)},
+		{Role: "tool", ToolCallID: "dead-id", Content: json.RawMessage(`"北京晴 25 度"`)},
+	}}
+	prompt, backfill, err := prepareToolTurn(req)
+	if err != nil {
+		t.Fatalf("prepareToolTurn: %v", err)
+	}
+	if len(backfill) != 0 {
+		t.Fatalf("孤儿结果不应产生回填: %+v", backfill)
+	}
+	if !strings.Contains(prompt, "25 度") {
+		t.Fatalf("折叠内容未进入 prompt: %q", prompt)
+	}
+	// 且入参被就地修正，后续路径判定看到的是修复后的历史
+	if req.Messages[1].Role != "user" {
+		t.Fatalf("req.Messages 未被修正: %s", req.Messages[1].Role)
+	}
+}
+
+// 回填轮不需要 prompt，但必须返回 backfill。
+func TestPrepareToolTurnReturnsBackfillWithoutPrompt(t *testing.T) {
+	toolsPool.mu.Lock()
+	toolsPool.byID["live"] = &toolSession{}
+	toolsPool.mu.Unlock()
+	t.Cleanup(func() {
+		toolsPool.mu.Lock()
+		delete(toolsPool.byID, "live")
+		toolsPool.mu.Unlock()
+	})
+
+	req := &chatRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "tool", ToolCallID: "live", Content: json.RawMessage(`"ok"`)},
+	}}
+	prompt, backfill, err := prepareToolTurn(req)
+	if err != nil {
+		t.Fatalf("prepareToolTurn: %v", err)
+	}
+	if prompt != "" {
+		t.Fatalf("回填轮不应生成 prompt: %q", prompt)
+	}
+	if len(backfill) != 1 || backfill[0].ToolCallID != "live" {
+		t.Fatalf("回填识别失败: %+v", backfill)
+	}
+}

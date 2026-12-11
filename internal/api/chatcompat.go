@@ -192,25 +192,15 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 带工具声明、或本轮是工具回填时，走 MCP 协商路径。
-	backfill := lastToolMessages(req.Messages)
-	if len(tools) > 0 || len(backfill) > 0 {
-		prompt := ""
-		if len(backfill) == 0 {
-			var ferr error
-			prompt, ferr = flattenMessages(req.Messages)
-			if ferr != nil {
-				writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
-				return
-			}
-		}
-		s.chatWithTools(w, r, req, model, prompt, tools)
+	prompt, backfill, err := prepareToolTurn(&req)
+	if err != nil {
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
 	}
 
-	prompt, err := flattenMessages(req.Messages)
-	if err != nil {
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+	// 带工具声明、或本轮是工具回填时，走 MCP 协商路径。
+	if len(tools) > 0 || len(backfill) > 0 {
+		s.chatWithTools(w, r, req, model, prompt, tools)
 		return
 	}
 
