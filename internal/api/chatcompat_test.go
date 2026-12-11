@@ -390,9 +390,9 @@ func TestDisplayOrValue(t *testing.T) {
 
 func TestEstimateTokens(t *testing.T) {
 	// ratio 0.001114 → 约 1114 token（含固定系统开销）
-	p, c, tt := estimateTokens(0.001114, "你好世界")
-	if p != 1114 {
-		t.Fatalf("prompt = %d，期望 1114", p)
+	p, c, tt := estimateTokens(0.001114, "你好世界", "gmodel")
+	if p != 223 {
+		t.Fatalf("prompt = %d，期望 223（A 簇 ratio×200000）", p)
 	}
 	// 4 个 CJK 字符 → 2 token
 	if c != 2 {
@@ -403,35 +403,67 @@ func TestEstimateTokens(t *testing.T) {
 	}
 
 	// ASCII 4 字符/token
-	_, c2, _ := estimateTokens(0, "abcdefgh")
+	_, c2, _ := estimateTokens(0, "abcdefgh", "gmodel")
 	if c2 != 2 {
 		t.Fatalf("ASCII completion = %d，期望 2", c2)
 	}
 
 	// 混合：4 CJK + 8 ASCII → 2 + 2 = 4
-	_, c3, _ := estimateTokens(0, "你好世界abcdefgh")
+	_, c3, _ := estimateTokens(0, "你好世界abcdefgh", "gmodel")
 	if c3 != 4 {
 		t.Fatalf("混合 completion = %d，期望 4", c3)
 	}
 
 	// 非空但极短时至少 1，避免显示 0
-	_, c4, _ := estimateTokens(0, "a")
+	_, c4, _ := estimateTokens(0, "a", "gmodel")
 	if c4 != 1 {
 		t.Fatalf("极短 completion = %d，期望 1", c4)
 	}
 
 	// 空响应
-	p5, c5, t5 := estimateTokens(0, "")
+	p5, c5, t5 := estimateTokens(0, "", "gmodel")
 	if p5 != 0 || c5 != 0 || t5 != 0 {
 		t.Fatalf("空响应应全 0，实际 %d/%d/%d", p5, c5, t5)
 	}
 }
 
 func TestUsageMapShape(t *testing.T) {
-	m := usageMap(0.002, "你好")
+	m := usageMap(0.002, "你好", "gmodel")
 	for _, k := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
 		if _, ok := m[k]; !ok {
 			t.Fatalf("缺少字段 %s", k)
 		}
+	}
+}
+
+// 两簇系数：A 簇 ×200K、B 簇 ×1M，未列出的走默认。
+func TestUsageScale(t *testing.T) {
+	cases := map[string]float64{
+		"auto":          200_000,
+		"gmodel":        200_000,
+		"qmodel_38max":  200_000,
+		"qfmodel":       200_000,
+		"kmodel_latest": 200_000,
+		"mmodel":        200_000,
+		"gfmodel":       1_000_000, // GLM-5.3-Flash 在 B 簇
+		"dmodel":        1_000_000,
+		"qmodel_latest": 1_000_000,
+		"xmodel":        1_000_000,
+		"ultimate":      1_000_000, // 未列入，走默认
+		"":              1_000_000,
+	}
+	for alias, want := range cases {
+		if got := usageScale(alias); got != want {
+			t.Errorf("usageScale(%q) = %v，期望 %v", alias, got, want)
+		}
+	}
+}
+
+// 同比例下 B 簇的估算值应是 A 簇的 5 倍。
+func TestEstimateTokensClusterDifference(t *testing.T) {
+	pa, _, _ := estimateTokens(0.01, "", "gmodel")
+	pb, _, _ := estimateTokens(0.01, "", "qmodel_latest")
+	if pa != 2000 || pb != 10000 {
+		t.Fatalf("A=%d B=%d，期望 2000 / 10000", pa, pb)
 	}
 }

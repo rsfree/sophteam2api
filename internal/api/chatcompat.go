@@ -447,7 +447,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"message":       message,
 			"finish_reason": "stop",
 		}},
-		"usage": usageMap(out.Engine.Ratio, out.Content),
+		"usage": usageMap(out.Engine.Ratio, out.Content, model),
 	}
 	w.Header().Set("X-Sophteam-Permission-Mode", s.Chat.permission())
 	if out.Engine.Credits > 0 {
@@ -542,7 +542,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		// OpenAI 流式的约定：finish 之后补一个只带 usage 的 chunk。
 		// 引擎不回报 token，这里给估算值并明确标注。
 		if content.Len() > 0 || ratio > 0 {
-			pt, ct, tt := estimateTokens(ratio, content.String())
+			pt, ct, tt := estimateTokens(ratio, content.String(), alias)
 			if !send(map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created,
 				"model":   displayModel,
@@ -905,9 +905,9 @@ func matchModel(models []code.Model, name string) string {
 // completion 按字符折算：CJK 与全角符号 2 字符/token，其余 4 字符/token。
 // 这是估算，误差可达 ±30%（代码、数字的 token 密度与自然语言不同），
 // 计费请以响应头 X-Sophteam-Credits 为准（body 内不注入扩展字段）。
-func estimateTokens(ratio float64, completion string) (prompt, comp, total int) {
+func estimateTokens(ratio float64, completion, alias string) (prompt, comp, total int) {
 	if ratio > 0 {
-		prompt = int(math.Round(ratio * 1e6))
+		prompt = int(math.Round(ratio * usageScale(alias)))
 	}
 	var cjk, other int
 	for _, r := range completion {
@@ -926,8 +926,8 @@ func estimateTokens(ratio float64, completion string) (prompt, comp, total int) 
 }
 
 // usageMap 构造 OpenAI 风格的 usage 对象。
-func usageMap(ratio float64, completion string) map[string]any {
-	p, c, t := estimateTokens(ratio, completion)
+func usageMap(ratio float64, completion, alias string) map[string]any {
+	p, c, t := estimateTokens(ratio, completion, alias)
 	return map[string]any{
 		"prompt_tokens":     p,
 		"completion_tokens": c,
