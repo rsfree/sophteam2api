@@ -61,15 +61,17 @@ type publicErrorBody struct {
 
 // 固定文案表：绝不拼接上游文本。
 const (
-	msgInvalid     = "The request is invalid. Check the request parameters."
-	msgUnsupported = "This capability is not supported by the current model."
-	msgNotFound    = "The requested model was not found."
-	msgAuth        = "Invalid or missing API key."
-	msgFilter      = "The request was rejected by the content policy."
-	msgUnavailable = "The service is temporarily unavailable."
-	msgTimeout     = "The request timed out."
-	msgUpstream    = "The upstream returned an invalid response."
-	msgInternal    = "An internal error occurred."
+	msgInvalid           = "The request is invalid. Check the request parameters."
+	msgUnsupported       = "This capability is not supported by the current model."
+	msgNotFound          = "The requested model was not found."
+	msgAuth              = "Invalid or missing API key."
+	msgFilter            = "The request was rejected by the content policy."
+	msgUnavailable       = "The service is temporarily unavailable."
+	msgTimeout           = "The request timed out."
+	msgUpstream          = "The upstream returned an invalid response."
+	msgInternal          = "An internal error occurred."
+	toolResultTextPrefix = "（工具返回："
+	toolResultTextSuffix = "）"
 )
 
 func writePublicError(w http.ResponseWriter, status int, typ, code, message string) {
@@ -310,6 +312,32 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 		}
 	}
 
+	errorSent := false
+	sendError := func(v any) bool {
+		if errorSent {
+			return true
+		}
+		errorSent = true
+		return send(v)
+	}
+	sendUpstreamError := func() bool {
+		return sendError(publicError{Error: publicErrorBody{
+			Message: msgUpstream, Type: "api_error", Param: nil, Code: "stream_interrupted",
+		}})
+	}
+	doneSent := false
+	sendDone := func() bool {
+		if doneSent {
+			return true
+		}
+		doneSent = true
+		if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
 	if !send(chunk(map[string]any{"role": "assistant"}, nil)) {
 		return
 	}
@@ -317,22 +345,33 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 	var content strings.Builder
 	toolIdx := 0
 	finished := false
+	seenToolCalls := map[string]bool{}
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case line, ok := <-events:
 			if !ok {
-				if err := <-errs; err != nil || !finished {
-					send(publicError{Error: publicErrorBody{
-						Message: msgUpstream, Type: "api_error", Param: nil, Code: "stream_interrupted",
-					}})
+				// 已经给出 finish_reason 的流不再补错误帧：终态之后追加 error
+				// 会让客户端把成功响应判成失败。
+				_ = <-errs
+				if !finished {
+					if !sendUpstreamError() {
+						return
+					}
 				}
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				flusher.Flush()
+				if !sendDone() {
+					return
+				}
 				return
 			}
 			ev := parseEngine(line)
+			if finished {
+				if ev.Kind == "error" && !sendUpstreamError() {
+					return
+				}
+				continue
+			}
 			switch ev.Kind {
 			case "text":
 				content.WriteString(ev.Text)
@@ -340,6 +379,10 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 					return
 				}
 			case "tool_use":
+				if seenToolCalls[ev.ToolID] {
+					continue
+				}
+				seenToolCalls[ev.ToolID] = true
 				delta := map[string]any{"tool_calls": []map[string]any{{
 					"index": toolIdx,
 					"id":    ev.ToolID,
@@ -354,6 +397,14 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 					return
 				}
 			case "tool_result":
+				if !seenToolCalls[ev.ToolID] {
+					folded := foldedToolResultText(truncate(ev.Result, 2000))
+					content.WriteString(folded)
+					if !send(chunk(map[string]any{"content": folded}, nil)) {
+						return
+					}
+					continue
+				}
 				if !send(chunk(map[string]any{"tool_result": map[string]any{
 					"tool_call_id": ev.ToolID,
 					"content":      truncate(ev.Result, 2000),
@@ -362,12 +413,20 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 					return
 				}
 			case "refused":
-				send(publicError{Error: publicErrorBody{
+				if !sendError(publicError{Error: publicErrorBody{
 					Message: msgFilter, Type: "invalid_request_error", Param: nil, Code: "content_filter",
-				}})
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				flusher.Flush()
+				}}) {
+					return
+				}
+				if !sendDone() {
+					return
+				}
 				return
+			case "error":
+				finished = true
+				if !sendUpstreamError() {
+					return
+				}
 			case "result":
 				finished = true
 				usage := tokenEstimate(prompt, content.String(), ev.Ratio)
@@ -376,9 +435,6 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 				if !send(final) {
 					return
 				}
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				flusher.Flush()
-				return
 			}
 		}
 	}
@@ -408,6 +464,10 @@ func collectCompletion(prompt string, events <-chan []byte, errs <-chan error) (
 			tc.Function.Arguments = ev.Args
 			out.ToolCalls = append(out.ToolCalls, tc)
 		case "tool_result":
+			if !seen[ev.ToolID] {
+				b.WriteString(foldedToolResultText(truncate(ev.Result, 4000)))
+				continue
+			}
 			out.ToolResults = append(out.ToolResults, toolResult{
 				ToolCallID: ev.ToolID,
 				Content:    truncate(ev.Result, 4000),
@@ -523,6 +583,10 @@ func contentText(raw json.RawMessage) string {
 		return b.String()
 	}
 	return ""
+}
+
+func foldedToolResultText(result string) string {
+	return toolResultTextPrefix + result + toolResultTextSuffix
 }
 
 func randToken(n int) string {
