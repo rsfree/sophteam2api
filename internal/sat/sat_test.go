@@ -3,6 +3,7 @@ package sat
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ type fakeControl struct {
 	leaseCalls   atomic.Int32
 	satCalls     atomic.Int32
 	refreshCalls atomic.Int32
+	activeRT     atomic.Value // 当前有效的 refresh_token；轮换后旧值作废
 	lastAuth     atomic.Value
 	lastEpoch    atomic.Value
 	lastWSHash   atomic.Value
@@ -46,17 +48,28 @@ func (f *fakeControl) handler() http.Handler {
 		writeJSON(w, map[string]any{"access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600})
 	})
 	mux.HandleFunc("/api/open-apis/sophcode-cli/auth/refresh", func(w http.ResponseWriter, r *http.Request) {
-		f.refreshCalls.Add(1)
 		var body struct {
 			RefreshToken string `json:"refreshToken"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.RefreshToken != "rt-1" {
-			w.WriteHeader(http.StatusUnauthorized)
-			writeJSON(w, map[string]any{"error": "invalid_grant"})
+		want := "rt-1"
+		if v, _ := f.activeRT.Load().(string); v != "" {
+			want = v
+		}
+		// 真实语义：轮换后旧 refresh_token 立即作废，重放得到 expired_token。
+		if body.RefreshToken != want {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]any{"error": "expired_token"})
 			return
 		}
-		writeJSON(w, map[string]any{"access_token": "at-2", "refresh_token": "rt-2", "expires_in": 3600})
+		n := f.refreshCalls.Add(1) + 1 // 首次轮换得到 rt-2
+		next := fmt.Sprintf("rt-%d", n)
+		f.activeRT.Store(next)
+		writeJSON(w, map[string]any{
+			"access_token":  fmt.Sprintf("at-%d", n),
+			"refresh_token": next,
+			"expires_in":    3600,
+		})
 	})
 	mux.HandleFunc("/api/open-apis/sophcode-cli/runtime/leases", func(w http.ResponseWriter, r *http.Request) {
 		f.leaseCalls.Add(1)
@@ -212,6 +225,59 @@ func TestRefreshRotatesAndRejectsOldToken(t *testing.T) {
 	}
 	if f.refreshCalls.Load() != 1 {
 		t.Fatalf("刷新应调用一次，实际 %d", f.refreshCalls.Load())
+	}
+}
+
+// refresh_token 一次性轮换：新值必须立刻落盘。
+// 否则进程重启后磁盘上仍是已被服务端作废的旧 token，表现为「一重启就要重新授权」。
+func TestRefreshPersistsRotatedToken(t *testing.T) {
+	f := &fakeControl{}
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := Config{
+		APIBase:   srv.URL,
+		RelayBase: srv.URL,
+		StatePath: filepath.Join(dir, "sat.json"),
+		Workspace: "/tmp/ws",
+		HTTP:      &http.Client{Timeout: 5 * time.Second},
+	}
+	svc := New(cfg)
+	if err := svc.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := svc.PollDevice(context.Background(), "dev-1"); !IsPending(err) {
+		t.Fatalf("首次轮询应 pending: %v", err)
+	}
+	if err := svc.PollDevice(context.Background(), "dev-1"); err != nil {
+		t.Fatalf("设备授权: %v", err)
+	}
+
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if got := svc.st.RefreshToken; got != "rt-2" {
+		t.Fatalf("内存中应轮换为 rt-2，实际 %q", got)
+	}
+
+	// 模拟进程重启：从同一路径重建实例。
+	restarted := New(cfg)
+	if err := restarted.Load(); err != nil {
+		t.Fatalf("重载: %v", err)
+	}
+	if got := restarted.st.RefreshToken; got != "rt-2" {
+		t.Fatalf("磁盘未持久化轮换结果：重载得到 %q，期望 rt-2", got)
+	}
+
+	// 旧 token 已被服务端作废；重载后的实例必须还能继续刷新。
+	restarted.st.AccessToken = "at-2"
+	restarted.st.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli()
+	if _, err := restarted.accessToken(context.Background()); err != nil {
+		t.Fatalf("重载后刷新失败: %v", err)
+	}
+	if got := restarted.st.RefreshToken; got != "rt-3" {
+		t.Fatalf("第二次轮换应得到 rt-3，实际 %q", got)
 	}
 }
 

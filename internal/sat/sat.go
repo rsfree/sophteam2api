@@ -190,9 +190,14 @@ func (s *Service) Load() error {
 // Save 原子落盘（0600）。
 func (s *Service) Save() error {
 	s.mu.Lock()
-	st := s.st
-	s.mu.Unlock()
-	return writeState(s.cfg.StatePath, st)
+	defer s.mu.Unlock()
+	return s.saveLocked()
+}
+
+// saveLocked 在已持有 s.mu 时落盘。
+// Save() 会重新加锁，锁内调用它会死锁（sync.Mutex 不可重入）。
+func (s *Service) saveLocked() error {
+	return writeState(s.cfg.StatePath, s.st)
 }
 
 func writeState(path string, st state) error {
@@ -338,6 +343,13 @@ func (s *Service) refreshLocked(ctx context.Context) error {
 	s.st.RefreshToken = out.RefreshToken
 	s.st.ExpiresAt = s.nowMs() + secondsToMs(flexSeconds(out.ExpiresIn))
 	s.ensureDeviceLocked()
+	// refresh_token 一次性轮换：服务端在返回新 token 的同时作废旧值。
+	// 必须立刻落盘，否则进程重启后磁盘上仍是已作废的旧 token，
+	// 表现为「重新授权后一切正常，一重启就要再授权一次」。
+	// 落盘失败不阻断本次调用：内存里的新凭证仍然有效，代价是重启会丢。
+	if err := s.saveLocked(); err != nil {
+		s.cfg.Logf("[sat] 刷新后落盘失败: %v", err)
+	}
 	return nil
 }
 
