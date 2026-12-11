@@ -2,7 +2,7 @@
 
 - 主机：`ai-prod`（`154.40.45.22`，经 jump 堡垒机 `ssh ai-prod`）
 - 目录：`/opt/sophteam2api/`
-- 镜像：本地构建自 `artifacts/sophteam2api-linux-amd64`（GitHub Release v0.1.0）
+- 镜像：本地构建自 `artifacts/sophteam2api-linux-amd64`（GitHub Release v0.2.0）
 - 回环端口：`127.0.0.1:39430` → 容器 `8788`
 - 公网入口：`https://sophteam.1task.cn`（nginx，仅 `/v1/*` 与 `/healthz`）
 - 运维面：`/admin` 在 nginx 层 `return 404`，只走 SSH 隧道

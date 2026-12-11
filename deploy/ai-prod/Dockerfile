@@ -3,7 +3,7 @@
 # 单二进制（Go，静态链接，CGO_ENABLED=0），alpine 即可运行。
 # 构建上下文只含 artifacts/ 下的 linux-amd64 制品，不拉源码、不联网构建。
 #
-# 钉版本：artifacts/sophteam2api-linux-amd64 来自 GitHub Release v0.1.0，
+# 钉版本：artifacts/sophteam2api-linux-amd64 来自 GitHub Release v0.2.0，
 # 换版本时替换该文件并重建镜像，不在容器内 resolve "latest"。
 
 FROM alpine:3.20
