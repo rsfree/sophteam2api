@@ -8,6 +8,13 @@
 - 管理面：`http://127.0.0.1:8788/admin`
 - 形态：单二进制，零第三方依赖（纯标准库）
 
+## 0. 文档
+
+| 文档 | 内容 |
+|---|---|
+| [`recon/REVERSE-ENGINEERING.md`](recon/REVERSE-ENGINEERING.md) | 客户端逆向：网关地址、双通道配置、三套凭证体系、租约协议、错误口径、实测结论 |
+| [`recon/POOL-DESIGN.md`](recon/POOL-DESIGN.md) | 号池设计：选号链路、错误处置映射、关键不变式、未移植项 |
+
 ## 1. 快速开始
 
 ```bash
