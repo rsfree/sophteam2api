@@ -490,13 +490,16 @@ commit message 含 `[skip release]` 时分支推送跳过发版；tag 推送不�
 
 ## 8. 已知限制
 
-- **`/code` 通道只能在 macOS 宿主上跑。** SophCode 引擎是 `Sophteam.app` 内置的
-  darwin 二进制（`Contents/Resources/engine/sophcode-engine`），Linux 上没有对应产物。
-  Linux 部署（如 ai-prod）上 `engine_ready=false`，`/code/v1/*` 一律返回
-  `503 service_unavailable`；`/v1/*` 推理代理不受影响。
-  需要编码代理时把服务跑在 macOS 上（本地或一台 Mac 宿主）。
+- **`/code` 通道依赖 qodercli 引擎。** macOS 走 `Sophteam.app` 内置二进制；Linux 需用官方
+  分发的 musl 版（`https://download.qoder.com/qodercli/channels/<ver>/manifest.json`，
+  11 个平台包，含 `linux-amd64-musl`）。在 alpine 容器里还要补两处：
+  `apk add libstdc++`（否则报 `Error loading shared library libstdc++.so.6`），
+  以及 `HOME=/tmp`（容器 `read_only: true`，引擎要建 `~/.qoder`，否则报 `EROFS`）。
+  完整示例见 `deploy/ai-prod/Dockerfile` 与 `docker-compose.yml`。
 - 上游 `stkp-` 密钥的可用模型由 **Token Plan（Coding Plan）套餐**决定。未纳入套餐的模型返回
   `403 MODEL_NOT_IN_TOKEN_PLAN`，属于账号授权范围，与本服务无关。
+  实测本项目当前密钥在 `/v1` 下**只有 `GLM-5.2` 可用**（78 个目录项中 77 个 403）；
+  `/code` 走 SAT 通道，有 22 个模型可选。
 - `/v1/models` 返回的是平台全量目录，与「该密钥实际可调用」的集合不一致。
   号池在响应里附 `_pool` 字段给出实测矩阵，以实际调用结果为准。
 - 未实现出口隔离与会话粘性（当前按请求轮换）。

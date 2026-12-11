@@ -6,14 +6,14 @@
 #   · 公网入口 = nginx + https://sophteam.1task.cn
 #   · 运维面 /admin 在 nginx 层 return 404；管号池走 SSH 隧道：
 #       ssh -L 8788:127.0.0.1:39430 jump → 本地开 http://127.0.0.1:8788/admin
-#   · 镜像钉版本（本地构建自 artifacts/，当前内容 = 0.3.3-dev（chat 适配层修复 + 面板七视图））
+#   · 镜像钉版本（本地构建自 artifacts/，当前内容 = 0.3.4：客户端工具调用 / MCP 协商 / 脏历史自愈 / 引擎缺失归因 503）
 
 name: sophteam2api
 
 services:
   app:
     build: .
-    image: sophteam2api:0.3.3-dev
+    image: sophteam2api:0.3.4
     restart: unless-stopped
     env_file: .env
     environment:
@@ -22,6 +22,9 @@ services:
       SOPHTEAM_HOST: "0.0.0.0"
       SOPHTEAM_PORT: "8788"
       SOPHTEAM_STATE_FILE: /app/data/pool.json
+      # qodercli 启动时要建 ~/.qoder；容器是 read_only，只有 tmpfs 可写。
+      # 不设会在引擎启动时报 EROFS: read-only file system, mkdir '/home/app/.qoder'。
+      HOME: /tmp
     ports:
       - "127.0.0.1:39430:8788"
     volumes:
