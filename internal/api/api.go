@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/sat"
@@ -34,6 +35,8 @@ type Server struct {
 	TeamClient *sessions.Client
 	// SAT 设备授权 + 运行时租约（推理凭证由租约按需签发）
 	SAT *sat.Service
+	// Code 编码代理（官方 SophCode 引擎）
+	Code *code.Runner
 }
 
 // 面板路径。与 workbuddy2api 对齐：页面在 /panel/，接口在 /panel/api/*。
@@ -61,6 +64,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerWelfare(mux, p)
 		s.registerSessions(mux, p)
 		s.registerSAT(mux, p)
+		s.registerCode(mux, p)
 	}
 }
 

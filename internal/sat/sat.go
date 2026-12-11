@@ -746,3 +746,18 @@ func withUserCode(raw, code string) string {
 	}
 	return u.String()
 }
+
+// SATExpiring 返回凭证与其到期时间（unix 毫秒），供需要协商有效期的调用方使用
+// （例如 SophCode 引擎的 host 回调协议要求 expires_at）。
+func (s *Service) SATExpiring(ctx context.Context) (string, int64, error) {
+	tok, err := s.sat(ctx, false)
+	if err != nil {
+		return "", 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.st.Credential != nil {
+		return tok, s.st.Credential.ExpiresAt, nil
+	}
+	return tok, 0, nil
+}

@@ -1,0 +1,443 @@
+// Package code 把官方的 SophCode 引擎（qodercli）包装成本地 HTTP 可驱动的编码代理。
+//
+// 引擎本身是 Qoder CLI，接受 stream-json 输入输出；凭证走「服务账号」载荷文件：
+//
+//	{"type":"serviceAccount","serviceAccountKey":"<SAT>"}
+//
+// 其中 SAT 由 sat.Service 从 SophNet 租约签发。这条链路与客户端 Sophcode 页签
+// 完全一致，消耗的是 SOPHTEAM_CODE 额度（100 元赠金），不需要充值、也不需要 stkp。
+package code
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rsfree/sophteam2api/internal/sat"
+)
+
+// Config 引擎运行参数。
+type Config struct {
+	EnginePath     string
+	DefaultWorkDir string
+	DefaultModel   string
+	PermissionMode string
+	Timeout        time.Duration
+	SAT            *sat.Service
+	Logf           func(string, ...any)
+}
+
+// Runner 负责拉起引擎并转发事件流。
+type Runner struct {
+	cfg Config
+}
+
+// New 构造 Runner。
+func New(cfg Config) *Runner {
+	if cfg.PermissionMode == "" {
+		cfg.PermissionMode = "dont_ask"
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 30 * time.Minute
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	return &Runner{cfg: cfg}
+}
+
+// Request 一次编码任务。
+type Request struct {
+	Prompt         string `json:"prompt"`
+	Model          string `json:"model,omitempty"`
+	WorkDir        string `json:"workdir,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	Resume         bool   `json:"resume,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+}
+
+// Stream 启动一次任务，返回引擎逐行 JSON 事件。
+// 调用方从 ch 读取，errCh 只会收到一个终态错误（正常结束时为 nil）。
+func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan error, error) {
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, nil, fmt.Errorf("prompt 不能为空")
+	}
+	if r.cfg.EnginePath == "" {
+		return nil, nil, fmt.Errorf("未配置引擎路径")
+	}
+	if _, err := os.Stat(r.cfg.EnginePath); err != nil {
+		return nil, nil, fmt.Errorf("引擎不可用: %w", err)
+	}
+	if r.cfg.SAT == nil || !r.cfg.SAT.LoggedIn() {
+		return nil, nil, fmt.Errorf("未登录：需先完成设备授权")
+	}
+
+	timeoutCtx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
+
+	if _, _, err := r.cfg.SAT.SATExpiring(timeoutCtx); err != nil {
+		cancel()
+		return nil, nil, fmt.Errorf("签发 SAT 失败: %w", err)
+	}
+
+	payloadDir, err := os.MkdirTemp("", "sophteam-code-*")
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	payloadPath := filepath.Join(payloadDir, "payload.json")
+	// host 回调模式：引擎在运行中通过 control_request 向本进程索要短期凭证，
+	// 这样 SAT 可以按需续签，不需要把长效密钥写进文件。
+	payload := []byte(`{"type":"serviceAccount","serviceAccountTokenProvider":"host"}`)
+	if err := os.WriteFile(payloadPath, payload, 0o600); err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, nil, err
+	}
+
+	model := firstNonEmpty(req.Model, r.cfg.DefaultModel)
+	workDir := firstNonEmpty(req.WorkDir, r.cfg.DefaultWorkDir, "/tmp")
+	mode := firstNonEmpty(req.PermissionMode, r.cfg.PermissionMode)
+
+	args := []string{
+		"--print",
+		"--output-format", "stream-json",
+		"--input-format", "stream-json",
+		"--cwd", workDir,
+		"--config-dir", filepath.Join(payloadDir, "config"),
+		"--permission-mode", mode,
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	if req.SessionID != "" {
+		if req.Resume {
+			args = append(args, "--resume", req.SessionID)
+		} else {
+			args = append(args, "--session-id", req.SessionID)
+		}
+	}
+
+	cmd := exec.CommandContext(timeoutCtx, r.cfg.EnginePath, args...)
+	cmd.Dir = workDir
+	cmd.Env = engineEnv(payloadPath, os.Environ())
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, nil, err
+	}
+
+	var stdinMu sync.Mutex
+	writeStdin := func(line []byte) {
+		stdinMu.Lock()
+		defer stdinMu.Unlock()
+		_, _ = stdin.Write(append(line, '\n'))
+	}
+	closeStdin := func() {
+		stdinMu.Lock()
+		defer stdinMu.Unlock()
+		_ = stdin.Close()
+	}
+
+	// 协议要求先 initialize，收到成功响应后才能发用户消息。
+	initID := "init-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	initReq, _ := json.Marshal(map[string]any{
+		"type":       "control_request",
+		"request_id": initID,
+		"request": map[string]any{
+			"type":                           "initialize",
+			"modelPolicyProvider":            false,
+			"supportsCatalogReadyInitialize": true,
+			"supportsAvailableModelsUpdate":  true,
+			"supportsCommandsChanged":        true,
+			"initializeTimeoutMs":            15000,
+		},
+	})
+	writeStdin(initReq)
+
+	var initOnce sync.Once
+	sendPrompt := func() {
+		msg, _ := json.Marshal(map[string]any{
+			"type":               "user",
+			"parent_tool_use_id": nil,
+			"message": map[string]any{
+				"role":    "user",
+				"content": []map[string]string{{"type": "text", "text": req.Prompt}},
+			},
+		})
+		writeStdin(msg)
+	}
+	initFail := time.AfterFunc(25*time.Second, func() {
+		initOnce.Do(func() {
+			r.cfg.Logf("[code] initialize 超时，终止引擎")
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+	})
+	defer initFail.Stop()
+
+	events := make(chan []byte, 64)
+	errs := make(chan error, 1)
+
+	var stderrBuf strings.Builder
+	var mu sync.Mutex
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		for sc.Scan() {
+			mu.Lock()
+			if stderrBuf.Len() < 8<<10 {
+				stderrBuf.WriteString(sc.Text())
+				stderrBuf.WriteByte('\n')
+			}
+			mu.Unlock()
+		}
+	}()
+
+	go func() {
+		defer close(events)
+		defer os.RemoveAll(payloadDir)
+		defer cancel()
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 256<<10), 8<<20)
+		for sc.Scan() {
+			line := append([]byte(nil), sc.Bytes()...)
+			if reply, ok := r.answerControl(timeoutCtx, line); ok {
+				writeStdin(reply)
+				continue
+			}
+			if done, ok := handledInit(line, initID); ok {
+				if done {
+					initOnce.Do(sendPrompt)
+					continue
+				}
+				continue
+			}
+			// 单轮任务拿到 result 就收尾：关掉输入流，引擎才会退出，
+			// 否则 --print 会话会一直挂着等下一轮输入。
+			if isResult(line) {
+				closeStdin()
+			}
+			select {
+			case events <- line:
+			case <-timeoutCtx.Done():
+				_ = cmd.Process.Kill()
+				errs <- timeoutCtx.Err()
+				return
+			}
+		}
+		closeStdin()
+		werr := cmd.Wait()
+		mu.Lock()
+		tail := strings.TrimSpace(stderrBuf.String())
+		mu.Unlock()
+		if werr != nil {
+			if tail != "" {
+				errs <- fmt.Errorf("引擎退出: %w; stderr: %s", werr, truncate(tail, 600))
+			} else {
+				errs <- fmt.Errorf("引擎退出: %w", werr)
+			}
+			return
+		}
+		errs <- nil
+	}()
+
+	return events, errs, nil
+}
+
+// ListModels 用当前凭证问引擎要可用模型。
+func (r *Runner) ListModels(ctx context.Context) ([]byte, error) {
+	if r.cfg.SAT == nil || !r.cfg.SAT.LoggedIn() {
+		return nil, fmt.Errorf("未登录：需先完成设备授权")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	token, err := r.cfg.SAT.SAT(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "sophteam-code-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	payloadPath := filepath.Join(dir, "payload.json")
+	payload, _ := json.Marshal(map[string]string{"type": "serviceAccount", "serviceAccountKey": token})
+	if err := os.WriteFile(payloadPath, payload, 0o600); err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, r.cfg.EnginePath, "--list-models", "--config-dir", filepath.Join(dir, "config"))
+	cmd.Env = engineEnv(payloadPath, os.Environ())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("列出模型失败: %w; %s", err, truncate(string(out), 400))
+	}
+	return out, nil
+}
+
+// Status 供管理面展示。
+func (r *Runner) Status() map[string]any {
+	_, statErr := os.Stat(r.cfg.EnginePath)
+	ok := statErr == nil
+	loggedIn := r.cfg.SAT != nil && r.cfg.SAT.LoggedIn()
+	return map[string]any{
+		"engine":          r.cfg.EnginePath,
+		"engine_ready":    ok,
+		"logged_in":       loggedIn,
+		"default_model":   r.cfg.DefaultModel,
+		"default_workdir": r.cfg.DefaultWorkDir,
+		"permission_mode": r.cfg.PermissionMode,
+	}
+}
+
+// engineEnv 组装引擎环境变量：注入载荷文件，清掉可能泄漏的凭证变量。
+func engineEnv(payloadPath string, base []string) []string {
+	drop := map[string]bool{
+		"QODER_SERVICE_ACCOUNT_KEY":     true,
+		"QODERCN_SERVICE_ACCOUNT_KEY":   true,
+		"QODER_PERSONAL_ACCESS_TOKEN":   true,
+		"QODERCN_PERSONAL_ACCESS_TOKEN": true,
+		"QODER_SDK_AUTH_PAYLOAD_FILE":   true,
+	}
+	out := make([]string, 0, len(base)+3)
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if drop[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"QODER_SDK_AUTH_PAYLOAD_FILE="+payloadPath,
+		"QODER_AGENT_SDK_ENTRYPOINT=sdk-ts",
+		"QODER_AGENT_SDK_VERSION=1.1.5",
+	)
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+// answerControl 处理引擎的控制请求：目前只需要回 fetch_service_account_token。
+// 其余请求统一回错误，避免引擎一直等待。
+func (r *Runner) answerControl(ctx context.Context, line []byte) ([]byte, bool) {
+	var req struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Request   struct {
+			Subtype string `json:"subtype"`
+			Type    string `json:"type"`
+		} `json:"request"`
+	}
+	if json.Unmarshal(line, &req) != nil || req.Type != "control_request" {
+		return nil, false
+	}
+	sub := req.Request.Subtype
+	if sub == "" {
+		sub = req.Request.Type
+	}
+	if sub == "fetch_service_account_token" {
+		tok, exp, err := r.cfg.SAT.SATExpiring(ctx)
+		if err != nil {
+			return controlError(req.RequestID, "service_account_token_unavailable", err.Error()), true
+		}
+		body := map[string]any{"token": tok}
+		if exp > 0 {
+			body["expires_at"] = exp
+		}
+		return controlSuccess(req.RequestID, body), true
+	}
+	return controlError(req.RequestID, "unsupported_control_request", "host 不支持 "+sub), true
+}
+
+func controlSuccess(id string, payload any) []byte {
+	out, _ := json.Marshal(map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "success",
+			"request_id": id,
+			"response":   payload,
+		},
+	})
+	return out
+}
+
+func controlError(id, code, msg string) []byte {
+	out, _ := json.Marshal(map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "error",
+			"request_id": id,
+			"error":      msg,
+			"code":       code,
+		},
+	})
+	return out
+}
+
+// handledInit 识别 initialize 的响应：ok 表示这是控制响应（不透传给客户端），
+// done 表示初始化成功、可以发用户消息。
+func handledInit(line []byte, initID string) (done bool, ok bool) {
+	var msg struct {
+		Type     string `json:"type"`
+		Response struct {
+			Subtype   string `json:"subtype"`
+			RequestID string `json:"request_id"`
+			Error     string `json:"error"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(line, &msg) != nil || msg.Type != "control_response" {
+		return false, false
+	}
+	if msg.Response.RequestID != initID {
+		return false, true
+	}
+	return msg.Response.Subtype == "success", true
+}
+
+func isResult(line []byte) bool {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(line, &probe) == nil && probe.Type == "result"
+}

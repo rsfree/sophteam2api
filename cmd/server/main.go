@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/api"
+	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/proxy"
@@ -67,6 +68,13 @@ type config struct {
 	SATWork       string
 	SATVersion    string
 	SATRelayProxy bool
+
+	// SophCode 编码代理
+	CodeEngine     string
+	CodeWorkDir    string
+	CodeModel      string
+	CodePermission string
+	CodeTimeout    time.Duration
 }
 
 func main() {
@@ -136,6 +144,17 @@ func main() {
 	satProxy := sat.NewProxy(satSvc, cfg.LocalKey, cfg.Allowlist, cfg.Timeout)
 	satProxy.Logf = log.Printf
 
+	// 编码代理：官方 SophCode 引擎 + 服务账号凭证（= Sophcode 页签同一条链路）。
+	codeRunner := code.New(code.Config{
+		EnginePath:     cfg.CodeEngine,
+		DefaultWorkDir: cfg.CodeWorkDir,
+		DefaultModel:   cfg.CodeModel,
+		PermissionMode: cfg.CodePermission,
+		Timeout:        cfg.CodeTimeout,
+		SAT:            satSvc,
+		Logf:           log.Printf,
+	})
+
 	apiSrv := &api.Server{
 		Pool:       p,
 		AdminKey:   cfg.AdminKey,
@@ -148,6 +167,7 @@ func main() {
 		Sessions:   sessionStore,
 		TeamClient: teamClient,
 		SAT:        satSvc,
+		Code:       codeRunner,
 	}
 
 	mux := http.NewServeMux()
@@ -266,6 +286,12 @@ func loadConfig() config {
 		SATVersion:    envOr("SOPHTEAM_SAT_CLIENT_VERSION", sat.DefaultClientVersion),
 		SATWork:       envOr("SOPHTEAM_SAT_WORKSPACE", cwdOr("/")),
 		SATRelayProxy: envBool("SOPHTEAM_SAT_RELAY_PROXY", false),
+
+		CodeEngine:     envOr("SOPHTEAM_CODE_ENGINE", "/Applications/Sophteam.app/Contents/Resources/engine/sophcode-engine"),
+		CodeWorkDir:    envOr("SOPHTEAM_CODE_WORKDIR", cwdOr("/tmp")),
+		CodeModel:      envOr("SOPHTEAM_CODE_MODEL", "auto"),
+		CodePermission: envOr("SOPHTEAM_CODE_PERMISSION", "dont_ask"),
+		CodeTimeout:    time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
 	}
 	// 推理中继默认跟随主上游；两者是同一条链路的两个门牌。
 	c.SATRelay = upstream.Normalize(envOr("SOPHTEAM_SAT_RELAY_BASE", c.Upstream))

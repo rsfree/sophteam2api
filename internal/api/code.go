@@ -1,0 +1,114 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/rsfree/sophteam2api/internal/code"
+)
+
+// registerCode 挂载编码代理（Sophcode 通道）路由。
+//
+// 边界：这是「官方引擎 + 服务账号凭证」的本地封装，不做多账号调度、
+// 不改写引擎行为；权限模式由调用方显式指定，默认 dont_ask。
+func (s *Server) registerCode(mux *http.ServeMux, p string) {
+	mux.HandleFunc("POST "+p+"/code/run", s.codeRun)
+	mux.HandleFunc("GET "+p+"/code/status", s.codeStatus)
+	mux.HandleFunc("GET "+p+"/code/models", s.codeModels)
+}
+
+func (s *Server) codeGuard(w http.ResponseWriter, r *http.Request) bool {
+	if s.Code == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "编码通道未启用"})
+		return false
+	}
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) codeStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.codeGuard(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code": s.Code.Status(),
+		"sat":  s.SAT.Status(),
+	})
+}
+
+func (s *Server) codeModels(w http.ResponseWriter, r *http.Request) {
+	if !s.codeGuard(w, r) {
+		return
+	}
+	out, err := s.Code.ListModels(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+// codeRun 以 SSE 逐行转发引擎事件；每条事件的 data 是引擎原始 JSON。
+func (s *Server) codeRun(w http.ResponseWriter, r *http.Request) {
+	if !s.codeGuard(w, r) {
+		return
+	}
+	var req code.Request
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	events, errs, err := s.Code.Stream(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	flush := func() {
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	flush()
+	hb := time.NewTicker(30 * time.Second)
+	defer hb.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case line, ok := <-events:
+			if !ok {
+				if err := <-errs; err != nil {
+					payload, _ := json.Marshal(map[string]string{"error": err.Error()})
+					_, _ = w.Write([]byte("event: error\ndata: " + string(payload) + "\n\n"))
+					flush()
+				}
+				_, _ = w.Write([]byte("event: done\ndata: {}\n\n"))
+				flush()
+				return
+			}
+			if _, werr := w.Write([]byte("data: " + string(line) + "\n\n")); werr != nil {
+				return
+			}
+			flush()
+		case <-hb.C:
+			// 心跳，避免中间层把长任务判死
+			if _, werr := w.Write([]byte(": ping\n\n")); werr != nil {
+				return
+			}
+			flush()
+		}
+	}
+}
