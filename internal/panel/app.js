@@ -1163,7 +1163,11 @@ async function boot() {
   try {
     const h = await fetch('/healthz').then(r => r.json()).catch(() => null);
     if (h) {
-      $('navVer').textContent = h.version || 'v-';
+      // 侧栏 176px 可用宽：完整版本号（0.3.2-dev-<sha>）会折成三行，
+      // 只显示主版本，完整值进 title / 悬停可见。
+      const fullVer = h.version || 'v-';
+      $('navVer').textContent = String(fullVer).split('-')[0];
+      $('navVer').title = fullVer;
       let host = '-';
       try { host = h.upstream ? new URL(h.upstream).host : '-'; } catch (e) { host = h.upstream || '-'; }
       $('navUp').textContent = host;
