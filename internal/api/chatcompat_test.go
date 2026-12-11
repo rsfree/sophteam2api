@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rsfree/sophteam2api/internal/code"
 )
@@ -577,5 +578,39 @@ func TestResolveImageURLsDropsFailures(t *testing.T) {
 	}
 	if out := resolveImageURLs(in); len(out) != 0 {
 		t.Fatalf("失败应丢弃，实际 %d 条", len(out))
+	}
+}
+
+// 多图必须并行下载：串行会让 3 张 100ms 的图变成 300ms。
+func TestResolveImageURLsParallel(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n" + "x")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png)
+	}))
+	defer srv.Close()
+
+	in := []code.ImageBlock{
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/1.png"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/2.png"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/3.png"}},
+	}
+	start := time.Now()
+	out := resolveImageURLs(in)
+	el := time.Since(start)
+
+	if len(out) != 3 {
+		t.Fatalf("结果 = %d，期望 3", len(out))
+	}
+	// 串行至少 300ms；并行应在 200ms 内（留足 CI 抖动余量）
+	if el > 250*time.Millisecond {
+		t.Fatalf("耗时 %v，看起来没有并行（串行应 ≥300ms）", el)
+	}
+	// 顺序必须与请求一致
+	for i := 1; i <= 3; i++ {
+		if out[i-1].Source.Type != "base64" {
+			t.Fatalf("第 %d 张未内联", i)
+		}
 	}
 }

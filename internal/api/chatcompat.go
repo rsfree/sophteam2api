@@ -1024,7 +1024,7 @@ func privateURL(raw string) bool {
 }
 
 // imageHTTPClient 专用于拉取图片：独立超时，避免拖慢主请求。
-var imageHTTPClient = &http.Client{Timeout: 8 * time.Second}
+var imageHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 // resolveImageURLs 把 url 型图片块就地下载成 base64。
 //
@@ -1035,17 +1035,36 @@ func resolveImageURLs(imgs []code.ImageBlock) []code.ImageBlock {
 	if len(imgs) == 0 {
 		return imgs
 	}
-	out := make([]code.ImageBlock, 0, len(imgs))
-	for _, img := range imgs {
-		if img.Source.Type == "url" {
-			if b, ok := fetchImage(img.Source.URL); ok {
-				out = append(out, b)
-			}
+	// 按下标写入以保证顺序与请求一致；失败的留空，最后统一过滤。
+	out := make([]code.ImageBlock, len(imgs))
+	var wg sync.WaitGroup
+	// 并发上限 4：多图请求不该把出口带宽和上游压满，但要并行到能摊薄
+	// 单张 30 秒的下载耗时。
+	limit := make(chan struct{}, 4)
+	for i, img := range imgs {
+		if img.Source.Type != "url" {
+			out[i] = img
 			continue
 		}
-		out = append(out, img)
+		wg.Add(1)
+		go func(i int, url string) {
+			defer wg.Done()
+			limit <- struct{}{}
+			defer func() { <-limit }()
+			if b, ok := fetchImage(url); ok {
+				out[i] = b
+			}
+		}(i, img.Source.URL)
 	}
-	return out
+	wg.Wait()
+
+	res := make([]code.ImageBlock, 0, len(out))
+	for _, b := range out {
+		if b.Type != "" {
+			res = append(res, b)
+		}
+	}
+	return res
 }
 
 // fetchImage 下载远程图片并转成 base64 块。
