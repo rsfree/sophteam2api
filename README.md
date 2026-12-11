@@ -15,6 +15,7 @@
 | [`recon/REVERSE-ENGINEERING.md`](recon/REVERSE-ENGINEERING.md) | 客户端逆向：网关地址、双通道配置、三套凭证体系、租约协议、错误口径、实测结论 |
 | [`recon/POOL-DESIGN.md`](recon/POOL-DESIGN.md) | 号池设计：选号链路、错误处置映射、关键不变式、未移植项 |
 | [`recon/WELFARE-API.md`](recon/WELFARE-API.md) | 福利中心接口实测：签到 / 任务 / 交互上报 / 邀请 / 刷新，含频率限制与自动到账结论 |
+| [`recon/GROWTH-INVITE.md`](recon/GROWTH-INVITE.md) | 链式邀请（增长域）实测：`growth/claim`、四档金额、九个拒绝码、与福利码的区别 |
 
 ## 1. 快速开始
 
@@ -87,6 +88,13 @@ print(client.chat.completions.create(
 | GET | `/admin/welfare/interact` \| `/invite` \| `/transactions` | 会话状态、邀请数据、token 流水 |
 | POST | `/admin/welfare/session` | 写入 Web 会话凭证并校验 |
 | POST | `/admin/welfare/invite/bind` | 绑定邀请码（不可逆，需 `confirm: true`） |
+| GET | `/admin/sessions` | 会话池列表（脱敏）+ 四态统计 |
+| POST | `/admin/sessions` | 导入会话（localStorage JSON / `k=v` / 裸 token），首次导入即探活 |
+| POST | `/admin/sessions/probe` | 全部探活（并发 4） |
+| POST | `/admin/sessions/{id}/probe` \| `/refresh` | 单会话探活 / 刷新（轮换后原子写回） |
+| DELETE | `/admin/sessions/{id}` | 删除会话（仅本地，上游无吊销接口） |
+| GET | `/admin/growth?session=` | 增长域档案：邀请码、四档金额、邀请明细、领取截止 |
+| POST | `/admin/growth/claim` | 领取邀请奖励（不可逆，需 `confirm: true`） |
 
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
 `SOPHTEAM_LOCAL_KEY` 留空则不做本地校验（仅建议回环场景）。
@@ -154,6 +162,8 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_WELFARE_CHECKIN_HOUR` | `9` | 每日例行整点（本地时区，0-23） |
 | `SOPHTEAM_WELFARE_CLAIM_MINUTES` | `30` | 自动领取间隔（分钟） |
 | `SOPHTEAM_WELFARE_MODEL` | `GLM-5.2` | 交互会话使用的模型 |
+| `SOPHTEAM_TEAM_BASE` | `https://sophteam.sophnet.com` | 团队域（会话池 / 增长域）；与平台域解耦 |
+| `SOPHTEAM_SESSIONS_FILE` | `data/sessions.json` | 额外导入的会话落盘（0600），不含福利主会话 |
 
 ## 5.5 福利中心
 
@@ -180,6 +190,40 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 
 **不做的事**（边界）：不伪造上报秒数、不伪造充值（充值任务只负责检测完成并领取）、
 不跨账号绑码或刷邀请。
+
+## 5.6 会话池与增长域
+
+面板第四个页签「会话」。它管的是**额外导入的 Web 会话**，与福利中心的主会话并行但**不共享续期**。
+
+**四态判活**（`GET /api/user`，零成本）
+
+| 态 | 判据 | 处置 |
+|---|---|---|
+| `valid` | `status=ok` 且 `user_id` 存在 | 正常 |
+| `invalid` | 401 / `auth_required` | 摘号或重登 |
+| `blocked` | 403 / 412 / 429 | **只退避，不许摘号**（风控不是失效） |
+| `error` | 网络错误、5xx、断言未命中 | 重试；断言未命中可能是协议变了 |
+
+**两条硬约束**
+
+1. **refresh token 一次性轮换**：若会话池里的 token 与福利中心主会话相同，`/refresh` 直接 409。
+   两边各自续期会互相作废——这不是保守，是唯一正确的做法。
+2. **导入幂等**：按 `sha256(token)[:12]` 指纹去重，重复导入不产生任何上游调用。
+
+**增长域（链式邀请）的实测口径**
+
+| 项 | 值 |
+|---|---|
+| 邀请人 / 被邀请人 | 各 30 元赠送金 |
+| 老用户欢迎金 | 20 元（一生一次） |
+| KOL 渠道被邀请人 | 50 元 |
+| 领取窗口 | `claim_until`（实测 7 天） |
+| 防刷闸门 | 手机号摘要去重（`phone_reused`）、不能邀自己（`self_invite`）、邮箱账号不发（`email_account`）、虚拟号段拒（20123） |
+
+两套邀请码**不互通**：福利域（`/api/sys/user/invite/code`）与增长域（`/growth/me`）各发各的码，
+把福利码拼进 `?invite=` 链接会被判 `growth_code_not_found`。详见 [`recon/GROWTH-INVITE.md`](recon/GROWTH-INVITE.md)。
+
+**不做的事**：批量注册、代收验证码、跨会话自动绑码。链的长度只能等于真实手机号数量。
 
 ## 6. 行为约定
 

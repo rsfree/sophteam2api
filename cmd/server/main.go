@@ -21,6 +21,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/proxy"
+	"github.com/rsfree/sophteam2api/internal/sessions"
 	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
 )
@@ -53,6 +54,10 @@ type config struct {
 	WelfareClaimMin int
 	WelfareModel    string
 	OrgID           string
+
+	// 会话池（团队域）
+	TeamBase     string
+	SessionsFile string
 }
 
 func main() {
@@ -97,25 +102,37 @@ func main() {
 	// refresh token 一次性轮换，两处独立续期会互相作废。
 	platformSrv := &platform.Client{OrgID: cfg.OrgID, Fetch: welfareSvc.Client().GetRaw}
 
+	// 会话池：额外导入的 Web 会话，用于多账号探活与增长域档案。
+	// 福利主会话不在此列（它由 welfareSvc 独占续期）。
+	sessionStore := sessions.New(cfg.SessionsFile)
+	if err := sessionStore.Load(); err != nil {
+		log.Printf("[sessions] 读取状态失败: %v", err)
+	}
+	teamClient := sessions.NewClient(cfg.TeamBase, &http.Client{Timeout: 25 * time.Second})
+
 	apiSrv := &api.Server{
-		Pool:      p,
-		AdminKey:  cfg.AdminKey,
-		LocalKey:  cfg.LocalKey,
-		Upstream:  cfg.Upstream,
-		Client:    &http.Client{Timeout: 60 * time.Second},
-		StartedAt: time.Now(),
-		Welfare:   welfareSvc,
-		Platform:  platformSrv,
+		Pool:       p,
+		AdminKey:   cfg.AdminKey,
+		LocalKey:   cfg.LocalKey,
+		Upstream:   cfg.Upstream,
+		Client:     &http.Client{Timeout: 60 * time.Second},
+		StartedAt:  time.Now(),
+		Welfare:    welfareSvc,
+		Platform:   platformSrv,
+		Sessions:   sessionStore,
+		TeamClient: teamClient,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, sessionStats := sessionStore.List()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":       true,
 			"version":  version,
 			"upstream": cfg.Upstream,
 			"pool":     p.Stats(),
+			"sessions": sessionStats,
 			"uptime":   int(time.Since(apiSrv.StartedAt).Seconds()),
 			"counters": map[string]any{
 				"requests":        handler.Requests,
@@ -174,6 +191,9 @@ func main() {
 	if err := p.Save(true); err != nil {
 		log.Printf("[pool] 退出前落盘失败: %v", err)
 	}
+	if err := sessionStore.Save(); err != nil {
+		log.Printf("[sessions] 退出前落盘失败: %v", err)
+	}
 	log.Printf("已退出")
 }
 
@@ -201,6 +221,9 @@ func loadConfig() config {
 		WelfareClaimMin: envInt("SOPHTEAM_WELFARE_CLAIM_MINUTES", 30),
 		WelfareModel:    envOr("SOPHTEAM_WELFARE_MODEL", "GLM-5.2"),
 		OrgID:           envOr("SOPHTEAM_ORG_ID", ""),
+
+		TeamBase:     strings.TrimRight(envOr("SOPHTEAM_TEAM_BASE", sessions.DefaultTeamBase), "/"),
+		SessionsFile: envOr("SOPHTEAM_SESSIONS_FILE", "data/sessions.json"),
 	}
 
 	pc := pool.DefaultConfig()

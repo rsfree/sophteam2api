@@ -11,6 +11,7 @@ import (
 
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
+	"github.com/rsfree/sophteam2api/internal/sessions"
 	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
 )
@@ -26,6 +27,10 @@ type Server struct {
 	Welfare   *welfare.Service
 	// Platform 平台侧只读客户端（余额 / 用量），会话凭证复用 Welfare
 	Platform *platform.Client
+	// Sessions 额外导入的 Web 会话池（探活 / 刷新 / 增长域）
+	Sessions *sessions.Store
+	// TeamClient 团队域客户端（sophteam.sophnet.com）
+	TeamClient *sessions.Client
 }
 
 // Register 挂载全部管理路由。
@@ -45,6 +50,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/usage", s.usage)
 	mux.HandleFunc("GET /admin/plan", s.plan)
 	s.registerWelfare(mux)
+	s.registerSessions(mux)
 }
 
 func (s *Server) authorized(r *http.Request) bool {
