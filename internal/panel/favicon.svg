@@ -1,0 +1,12 @@
+<svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="g" x1="20" y1="0" x2="20" y2="40" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6C8CFF"/>
+      <stop offset="1" stop-color="#3D5FE0"/>
+    </linearGradient>
+  </defs>
+  <rect width="40" height="40" rx="10" fill="url(#g)"/>
+  <!-- 双向调度箭头：上行右、下行左，寓意号池换号与请求转发 -->
+  <path d="M9.5 14.5h17.2l-3.4-3.4 2.1-2.1 7 7-7 7-2.1-2.1 3.4-3.4H9.5z" fill="white" fill-opacity=".95"/>
+  <path d="M30.5 25.5H13.3l3.4 3.4-2.1 2.1-7-7 7-7 2.1 2.1-3.4 3.4h17.2z" fill="white" fill-opacity=".55"/>
+</svg>

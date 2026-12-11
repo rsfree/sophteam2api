@@ -230,12 +230,15 @@ func TestAdminAliasStillServes(t *testing.T) {
 	if w := h.do(t, http.MethodGet, "/admin/sessions", ""); w.Code != http.StatusOK {
 		t.Fatalf("别名 /admin/sessions 应 200，实际 %d", w.Code)
 	}
-	// 页面：/panel/ 与 /admin 都要吐出同一份 HTML
+	// 页面：/panel/ 与 /admin 都要吐出同一份 HTML。
+	// 特征串用「引用了面板主脚本」+「会话视图存在」：面板已从单文件 page-* 布局
+	// 迁到 workbuddy2api 同构的 view-* 布局，page-sessions 这个 id 不再存在。
 	for _, p := range []string{"/panel/", "/admin"} {
 		r := httptest.NewRequest(http.MethodGet, p, nil)
 		rec := httptest.NewRecorder()
 		h.mux.ServeHTTP(rec, r)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "page-sessions") {
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, "/panel/app.js") || !strings.Contains(body, `id="view-sessions"`) {
 			t.Fatalf("%s 应返回面板 HTML，实际 %d", p, rec.Code)
 		}
 	}

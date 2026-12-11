@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOPHTEAM2API · 控制台</title>
+<!-- 站点图标：与侧栏品牌标记同一张 SVG，由 /panel/favicon.svg 提供 -->
+<link rel="icon" type="image/svg+xml" href="/panel/favicon.svg">
+<style>
+/* ── 设计令牌 ─────────────────────────────────────────────────────────
+   与 workbuddy2api 同一套：冷石墨基调 + 单一靛蓝强调（仅交互），
+   语义色只给状态；等宽数字承载所有观测值（tabular-nums 对齐）。
+   明暗两套独立色板，不靠 filter 反色。 */
+:root {
+  --bg: #0c0e14; --surface: #14171f; --surface-2: #1a1e28; --raise: #202531;
+  --line: #262c3a; --line-soft: #1e232e;
+  --ink: #e8ebf2; --ink-2: #a8b0c2; --ink-3: #7c8599;
+  --accent: #5b7cfa;
+  --accent-solid: #4a6ae8;
+  --accent-ink: #ffffff; --accent-soft: rgba(91,124,250,.13);
+  --ok: #3ddc97; --ok-soft: rgba(61,220,151,.12);
+  --warn: #f5b544; --warn-soft: rgba(245,181,68,.12);
+  --bad: #f0655f; --bad-soft: rgba(240,101,95,.12);
+  --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px -12px rgba(0,0,0,.5);
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+[data-theme="light"] {
+  --bg: #f4f5f8; --surface: #ffffff; --surface-2: #f8f9fb; --raise: #ffffff;
+  --line: #e2e5ec; --line-soft: #eceef3;
+  --ink: #14171f; --ink-2: #545c6e; --ink-3: #666E7F;
+  --accent: #3d5fe0;
+  --accent-solid: #3d5fe0;
+  --accent-ink: #ffffff; --accent-soft: rgba(61,95,224,.09);
+  --ok: #0a7a4c; --ok-soft: rgba(10,122,76,.1);
+  --warn: #b47611; --warn-soft: rgba(180,118,17,.11);
+  --bad: #cf3b34; --bad-soft: rgba(207,59,52,.09);
+  --shadow: 0 1px 2px rgba(16,20,32,.06), 0 8px 24px -14px rgba(16,20,32,.14);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  background: var(--bg); color: var(--ink); font: 14px/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--accent-soft); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* ── 壳层：左侧导航 + 主区 ─────────────────────────────────────────── */
+.shell { display: grid; grid-template-columns: 208px 1fr; min-height: 100vh; }
+.nav {
+  background: var(--surface); border-right: 1px solid var(--line);
+  display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh;
+}
+.brand { padding: 20px 18px 16px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; gap: 10px; }
+.brand .mark { width: 26px; height: 26px; flex: none; display: block; }
+.brand .name { font-weight: 650; letter-spacing: -.01em; font-size: 15px; }
+.brand .sub { color: var(--ink-3); font-size: 11.5px; font-family: var(--mono); margin-top: 3px; }
+.nav ul { list-style: none; padding: 10px 8px; flex: 1; overflow-y: auto; }
+.nav .nav-h { padding: 12px 11px 5px; font-size: 10.5px; font-weight: 650; letter-spacing: .09em; color: var(--ink-3); text-transform: uppercase; }
+.nav .nav-h.first { padding-top: 2px; }
+.nav a {
+  display: flex; align-items: center; gap: 10px; padding: 8px 11px; margin-bottom: 2px;
+  color: var(--ink-2); text-decoration: none; border-radius: 7px; font-size: 13.5px;
+}
+.nav a:hover { background: var(--surface-2); color: var(--ink); }
+.nav a.on { background: var(--accent-soft); color: var(--accent); font-weight: 550; }
+.nav a svg { width: 15px; height: 15px; flex: none; opacity: .85; }
+.nav .sig { padding: 12px 16px; border-top: 1px solid var(--line-soft); font-size: 11.5px; color: var(--ink-3); }
+.nav .sig .row { display: flex; align-items: center; gap: 7px; }
+.pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
+.pulse.bad { background: var(--bad); } .pulse.warn { background: var(--warn); }
+
+.main { min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+  display: flex; align-items: center; gap: 12px; padding: 14px 24px;
+  border-bottom: 1px solid var(--line); background: var(--surface); position: sticky; top: 0; z-index: 20;
+}
+.topbar h2 { font-size: 15.5px; font-weight: 620; letter-spacing: -.01em; white-space: nowrap; }
+.topbar .sep { color: var(--ink-3); }
+.topbar .meta { color: var(--ink-3); font-size: 12px; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar .grow { flex: 1; }
+.view { padding: 22px 24px 60px; max-width: 1560px; margin: 0 auto; width: 100%; }
+.view[hidden] { display: none; }
+
+/* ── 控件 ─────────────────────────────────────────────────────────── */
+button {
+  font: inherit; color: var(--ink); background: var(--surface-2);
+  border: 1px solid var(--line); border-radius: 7px; padding: 7px 13px; cursor: pointer;
+  transition: border-color .12s, background .12s;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--accent-ink); font-weight: 550; }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+button.ghost { background: transparent; }
+button.danger { color: var(--bad); }
+button.danger:hover:not(:disabled) { border-color: var(--bad); }
+button.xs { padding: 3.5px 9px; font-size: 12.5px; border-radius: 6px; white-space: nowrap; }
+button.icon { padding: 7px 9px; }
+select.xs { width: auto; padding: 3.5px 9px; font-size: 12.5px; border-radius: 6px; }
+input, select, textarea {
+  font: inherit; color: var(--ink); background: var(--surface-2);
+  border: 1px solid var(--line); border-radius: 7px; padding: 7px 11px; width: 100%;
+}
+textarea { resize: vertical; min-height: 92px; font: 12px/1.55 var(--mono); }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+input[type=checkbox] { width: auto; accent-color: var(--accent); }
+label.fld { display: block; margin-bottom: 14px; }
+label.fld > .lb { display: block; font-size: 12.5px; color: var(--ink-2); margin-bottom: 5px; }
+label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 4px; }
+.inline { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.inline > .grow, .grow { flex: 1; }
+.sub { color: var(--ink-3); font-size: 12px; }
+.mono { font-family: var(--mono); }
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.muted { color: var(--ink-3); }
+
+/* ── 统计条 ───────────────────────────────────────────────────────── */
+.stats {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  border: 1px solid var(--line); border-radius: 11px; background: var(--surface);
+  overflow: hidden; margin-bottom: 20px; box-shadow: var(--shadow);
+}
+@media (max-width: 1280px) { .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.stat { padding: 14px 17px; border-right: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
+.stat .v { font: 600 26px/1.15 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat .k { color: var(--ink-3); font-size: 11.5px; margin-top: 5px; }
+.stat.good .v { color: var(--ok); } .stat.warn .v { color: var(--warn); } .stat.bad .v { color: var(--bad); }
+.stats.s3 { grid-template-columns: repeat(3, minmax(0,1fr)); }
+/* 数据未就绪时容器里没有子项：空盒子会留下一条带边框的横条，直接脱离 flow */
+.stats:empty { display: none; }
+
+/* ── 面板块 ───────────────────────────────────────────────────────── */
+.box { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); margin-bottom: 20px; overflow: hidden; }
+.box > header { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line-soft); flex-wrap: wrap; }
+.box > header h3 { font-size: 13.5px; font-weight: 600; white-space: nowrap; }
+.box > header h3 .hint { font-size: 11.5px; font-weight: 400; color: var(--ink-3); margin-left: 6px; }
+.box > header .note { color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.box > header select, .box > header input { width: auto; }
+.box .pad { padding: 14px; }
+.box .pad.tight { padding: 10px 14px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
+.grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 16px; }
+@media (max-width: 860px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+.hr { height: 1px; background: var(--line-soft); margin: 2px 0 14px; }
+
+/* ── 表格 ─────────────────────────────────────────────────────────── */
+.tbl-wrap { overflow-x: auto; }
+table.acc { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 720px; }
+table.acc th {
+  text-align: left; font-weight: 500; font-size: 11.5px; color: var(--ink-3);
+  padding: 9px 11px; border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+table.acc td { padding: 10px 11px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+table.acc tr:last-child td { border-bottom: none; }
+table.acc tbody tr:hover { background: var(--surface-2); }
+table.acc .mark { width: 3px; min-width: 3px; padding: 0; }
+table.acc .mark i { display: block; width: 3px; height: 100%; min-height: 34px; background: transparent; }
+table.acc tbody tr.cool .mark i { background: var(--warn); }
+table.acc tbody tr.off .mark i { background: var(--bad); }
+table.acc .c-acts { width: 1px; white-space: nowrap; }
+.who { min-width: 130px; max-width: 230px; }
+.who .nm { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who .id { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acts { display: flex; gap: 5px; justify-content: flex-end; white-space: nowrap; }
+.acts button { padding: 3.5px 8px; font-size: 12.5px; flex: none; }
+.tag { display: inline-flex; align-items: center; gap: 5px; padding: 1px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.tag.ok { background: var(--ok-soft); color: var(--ok); }
+.tag.warn { background: var(--warn-soft); color: var(--warn); }
+.tag.bad { background: var(--bad-soft); color: var(--bad); }
+.tag.mute { background: var(--surface-2); color: var(--ink-3); border: 1px solid var(--line); }
+.cred { min-width: 84px; }
+.cred .n { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13px; white-space: nowrap; }
+.cred .n .of { color: var(--ink-3); font-size: 11px; }
+.bar { height: 3px; background: var(--line); border-radius: 2px; margin-top: 5px; overflow: hidden; max-width: 110px; }
+.bar i { display: block; height: 100%; background: var(--accent); border-radius: 2px; transition: width .35s; }
+.bar i.ok { background: var(--ok); } .bar i.warn { background: var(--warn); } .bar i.bad { background: var(--bad); }
+.empty { padding: 36px 20px; text-align: center; color: var(--ink-3); }
+.empty .big { font-size: 14px; color: var(--ink-2); margin-bottom: 6px; }
+.chips { display: inline-flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2);
+  font-size: 12px; cursor: pointer; white-space: nowrap; line-height: 1.35;
+}
+.chip:hover { border-color: var(--accent); color: var(--ink); }
+.chip.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 550; }
+.chip .n { font-family: var(--mono); font-weight: 600; }
+.chip.static { cursor: default; }
+.chip.static:hover { border-color: var(--line); color: var(--ink-2); }
+.matrix { display: flex; flex-wrap: wrap; gap: 8px; }
+.matrix .chip { font-size: 12px; }
+.matrix .chip b { color: var(--accent); font-weight: 600; }
+
+/* ── 任务行（福利中心）────────────────────────────────────────────── */
+.taskrow {
+  display: grid; grid-template-columns: minmax(180px, 1fr) minmax(120px, 220px) 64px 96px;
+  gap: 12px; align-items: center; padding: 11px 14px; border-bottom: 1px solid var(--line-soft); font-size: 13px;
+}
+.taskrow:last-child { border-bottom: none; }
+.taskrow .name { font-weight: 550; }
+.taskrow .meta { color: var(--ink-3); font-size: 11.5px; margin-top: 2px; }
+
+/* ── 步骤（设备授权）──────────────────────────────────────────────── */
+.steps { display: flex; flex-direction: column; gap: 0; }
+.step { display: flex; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line-soft); }
+.step:last-child { border-bottom: none; }
+.step .n {
+  flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--surface-2);
+  border: 1px solid var(--line); display: flex; align-items: center; justify-content: center;
+  font: 600 11.5px var(--mono); color: var(--ink-2);
+}
+.step.done .n { background: var(--ok-soft); border-color: transparent; color: var(--ok); }
+.step .t { font-size: 13px; font-weight: 550; }
+.step .d { font-size: 12px; color: var(--ink-3); margin-top: 2px; }
+.code {
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 9px 12px; font: 600 15px/1.3 var(--mono); letter-spacing: .08em;
+  user-select: all; word-break: break-all; display: inline-block; margin-top: 6px;
+}
+.url {
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; font: 12px var(--mono); word-break: break-all; color: var(--accent);
+  margin: 6px 0; user-select: all;
+}
+.logbox {
+  max-height: 260px; overflow: auto; padding: 12px 14px; white-space: pre-wrap; word-break: break-all;
+  font: 12px/1.7 var(--mono); color: var(--ink-2); background: var(--surface-2);
+  border-top: 1px solid var(--line-soft);
+}
+.logbox .e { color: var(--bad); } .logbox .w { color: var(--warn); } .logbox .o { color: var(--ok); }
+
+/* ── 弹层 ─────────────────────────────────────────────────────────── */
+.veil { position: fixed; inset: 0; background: rgba(6,8,13,.62); backdrop-filter: blur(2px); display: none; z-index: 60; }
+.veil.on { display: flex; align-items: center; justify-content: center; padding: 20px; }
+.dlg {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 13px;
+  width: 600px; max-width: 100%; max-height: 86vh; display: flex; flex-direction: column;
+  box-shadow: 0 24px 64px -24px rgba(0,0,0,.6);
+}
+.dlg.wide { width: 780px; }
+.dlg header { padding: 17px 20px 13px; border-bottom: 1px solid var(--line-soft); }
+.dlg header h3 { font-size: 15px; font-weight: 620; }
+.dlg header .hint { color: var(--ink-3); font-size: 12.5px; margin-top: 5px; }
+.dlg .body { padding: 18px 20px; overflow: auto; }
+.dlg footer { padding: 13px 20px; border-top: 1px solid var(--line-soft); display: flex; gap: 10px; align-items: center; }
+.dlg footer .grow { flex: 1; }
+.state { font-size: 13px; color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
+.state.ok { color: var(--ok); } .state.err { color: var(--bad); }
+
+/* ── Toast ───────────────────────────────────────────────────────── */
+#toasts { position: fixed; right: 20px; bottom: 20px; z-index: 90; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
+.tst {
+  background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--ink-3);
+  border-radius: 8px; padding: 10px 15px; font-size: 13px; box-shadow: var(--shadow); max-width: 380px;
+}
+.tst.ok { border-left-color: var(--ok); } .tst.err { border-left-color: var(--bad); } .tst.warn { border-left-color: var(--warn); }
+</style>
+<!-- 移动端适配：独立文件，必须在主 <style> 之后（@media 覆盖依赖层叠顺序） -->
+<link rel="stylesheet" href="/panel/mobile.css">
+</head>
+<body>
+<div class="shell">
+  <nav class="nav" id="navDrawer">
+    <div class="brand">
+      <img class="mark" src="/panel/favicon.svg" alt="" width="26" height="26" aria-hidden="true">
+      <div>
+        <div class="name">SOPHTEAM2API</div>
+        <div class="sub" id="navSub">号池控制台</div>
+      </div>
+    </div>
+    <ul>
+      <li class="nav-h first">运营</li>
+      <li class="nav-i"><a href="#accounts" data-view="accounts" class="on">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.3c.7-2.6 2.7-3.9 5-3.9s4.3 1.3 5 3.9"/></svg>
+        账号池</a></li>
+      <li class="nav-i"><a href="#welfare" data-view="welfare">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13.6S2.4 10.4 2.4 6.4a3 3 0 0 1 5.6-1.5A3 3 0 0 1 13.6 6.4c0 4-5.6 7.2-5.6 7.2z"/></svg>
+        福利中心</a></li>
+      <li class="nav-i"><a href="#sessions" data-view="sessions">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.6" cy="6" r="2.2"/><path d="M1.8 13c.5-2.1 2-3.2 3.8-3.2s3.3 1.1 3.8 3.2"/><circle cx="11.4" cy="5" r="1.8"/><path d="M9.6 9.4c.4-.1.9-.2 1.8-.2 1.6 0 2.9 1 3.3 2.8"/></svg>
+        会话池</a></li>
+      <li class="nav-h">观测</li>
+      <li class="nav-i"><a href="#billing" data-view="billing">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="4.2" width="11.6" height="8.2" rx="1.6"/><path d="M2.2 6.8h11.6M5 9.9h3"/></svg>
+        账单与用量</a></li>
+      <li class="nav-i"><a href="#plan" data-view="plan">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="8" cy="5" rx="4.7" ry="2.1"/><path d="M3.3 5v3.3c0 1.2 2.1 2.1 4.7 2.1s4.7-.9 4.7-2.1V5"/><path d="M3.3 8.3v3.3c0 1.2 2.1 2.1 4.7 2.1s4.7-.9 4.7-2.1V8.3"/></svg>
+        套餐</a></li>
+      <li class="nav-h">工具</li>
+      <li class="nav-i"><a href="#sat" data-view="sat">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.9l5.2 2.9v6.3L8 14.1 2.8 11.1V4.8z"/><path d="M2.8 4.8L8 7.7l5.2-2.9M8 7.7v6.4"/></svg>
+        SAT 通道</a></li>
+      <li class="nav-i"><a href="#code" data-view="code">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.6 4.2L2.2 8l3.4 3.8M10.4 4.2L13.8 8l-3.4 3.8"/></svg>
+        SophCode</a></li>
+    </ul>
+    <div class="sig">
+      <div class="row"><span class="pulse" id="navPulse"></span><span id="navState">连接中</span></div>
+      <div class="row" style="margin-top:5px"><span id="navVer">v-</span> · <span id="navUp">-</span></div>
+    </div>
+  </nav>
+
+  <div class="main">
+    <div class="topbar">
+      <button class="icon ghost nav-btn" id="navBtn" aria-label="打开导航" aria-controls="navDrawer" aria-expanded="false">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>
+      </button>
+      <h2 id="ttl">账号池</h2>
+      <span class="sep">/</span>
+      <span class="meta" id="subMeta">-</span>
+      <div class="grow"></div>
+      <button class="icon ghost" id="btnTheme" title="切换明暗" aria-label="切换主题">
+        <svg id="icoTheme" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
+      </button>
+      <button id="btnRefresh">刷新</button>
+      <button class="primary" id="btnAction">添加账号</button>
+    </div>
+
+    <!-- ── 账号池 ─────────────────────────────────────────────────── -->
+    <section class="view" id="view-accounts">
+      <div class="stats" id="accStats"></div>
+      <div class="box">
+        <header>
+          <h3>账号池 <span class="hint" id="accHint">改动即时落盘</span></h3>
+          <div class="grow"></div>
+          <div class="chips" id="accChips"></div>
+          <input id="accQ" placeholder="搜索标签 / 密钥 / 入口" style="width:190px">
+          <select class="xs" id="strategySel" aria-label="选号策略">
+            <option value="weighted_random">weighted_random</option>
+            <option value="round_robin">round_robin</option>
+            <option value="sequential_exhaust">sequential_exhaust</option>
+          </select>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th class="mark" aria-label="状态"></th><th>账号</th><th>类型 / 入口</th><th>状态</th>
+              <th>在途</th><th>请求</th><th>错误</th><th>Token</th><th>最近错误</th><th class="c-acts">操作</th>
+            </tr></thead>
+            <tbody id="accRows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="box">
+        <header>
+          <h3>模型授权矩阵 <span class="hint">仅统计成功调用过的模型；403 标记已剔除</span></h3>
+          <div class="grow"></div>
+          <span class="note" id="matrixNote"></span>
+        </header>
+        <div class="pad matrix" id="matrix"></div>
+      </div>
+    </section>
+
+    <!-- ── 福利中心 ───────────────────────────────────────────────── -->
+    <section class="view" id="view-welfare" hidden>
+      <div class="stats" id="wfStats"></div>
+      <div class="box" id="wfSessionBox">
+        <header>
+          <h3>会话凭证 <span class="hint">Web 会话 JWT，签到 / 任务 / 邀请共用</span></h3>
+          <div class="grow"></div>
+          <span class="note" id="wfSessionNote">-</span>
+          <button class="xs" id="wfBtnSession">填入凭证</button>
+        </header>
+      </div>
+      <div class="box">
+        <header>
+          <h3>每日任务 <span class="hint" id="wfQuotaHint"></span></h3>
+          <div class="grow"></div>
+          <button class="xs" id="wfBtnCheckIn">签到</button>
+          <button class="xs" id="wfBtnClaimAll">领取全部</button>
+          <button class="xs primary" id="wfBtnDaily">一键日常</button>
+        </header>
+        <div id="wfTasks"></div>
+      </div>
+      <div class="box">
+        <header>
+          <h3>交互会话 <span class="hint">每拍先真实调用一次模型，成功才计入可上报时长</span></h3>
+          <div class="grow"></div>
+          <span class="note" id="wfInteractNote">未开始</span>
+        </header>
+        <div class="pad">
+          <div class="inline">
+            <select id="wfMinutes" style="width:auto">
+              <option value="3">3 分钟（+30K）</option>
+              <option value="10">10 分钟（+150K）</option>
+              <option value="30">30 分钟（+600K）</option>
+            </select>
+            <input id="wfModel" placeholder="模型" style="width:180px">
+            <button class="primary" id="wfBtnInteractStart">开始</button>
+            <button id="wfBtnInteractStop">停止</button>
+          </div>
+          <div class="sub" style="margin-top:10px">
+            已上报时长永不超过启动至今的真实秒数；调用失败区间永久作废，不补记。
+          </div>
+        </div>
+      </div>
+      <div class="box">
+        <header><h3>邀请 <span class="hint">福利域邀请码，与增长域（链式邀请）不互通</span></h3></header>
+        <div class="stats" id="wfInviteStats" style="margin:0;border:none;border-radius:0;box-shadow:none"></div>
+        <div class="pad tight" id="wfInviteMeta"></div>
+        <div class="pad" style="border-top:1px solid var(--line-soft)">
+          <div class="inline">
+            <input id="wfBindCode" placeholder="邀请码（绑定不可逆）" style="width:220px">
+            <button id="wfBtnBind">绑定</button>
+            <span class="sub" id="wfBindNote"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── 会话池 ─────────────────────────────────────────────────── -->
+    <section class="view" id="view-sessions" hidden>
+      <div class="stats" id="ssStats"></div>
+      <div class="box">
+        <header>
+          <h3>导入会话 <span class="hint">localStorage 里的整段 JSON，或 token=…;refreshToken=…</span></h3>
+          <div class="grow"></div>
+          <button class="xs" id="ssBtnProbeAll">全部探活</button>
+        </header>
+        <div class="pad">
+          <textarea id="ssText" placeholder='{"token":"eyJhbGciOi…","refreshToken":"…"}'></textarea>
+          <div class="inline" style="margin-top:10px">
+            <input id="ssNote" placeholder="备注（可选）" style="width:200px">
+            <button class="primary" id="ssBtnImport">导入并探活</button>
+            <span class="sub">同一 token 重复导入不会重复探活（按指纹幂等）</span>
+          </div>
+        </div>
+      </div>
+      <div class="box">
+        <header><h3>会话列表 <span class="hint">refresh token 一次性轮换：与福利主会话相同则拒绝刷新</span></h3></header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr><th>账号</th><th>组织</th><th>邀请码</th><th>凭据</th><th>到期</th><th>状态</th><th>备注</th><th class="c-acts">操作</th></tr></thead>
+            <tbody id="ssRows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="box">
+        <header>
+          <h3>增长档案 <span class="hint">链式邀请：邀请人 / 被邀请人各 30 元</span></h3>
+          <div class="grow"></div>
+          <select class="xs" id="ssGrowthSel"></select>
+          <button class="xs" id="ssBtnGrowth">读取</button>
+        </header>
+        <div class="stats" id="ssGrowthStats" style="margin:0;border:none;border-radius:0;box-shadow:none"></div>
+        <div class="pad tight sub" id="ssGrowthMeta"></div>
+        <div class="pad" style="border-top:1px solid var(--line-soft)">
+          <div class="inline">
+            <input id="ssClaimCode" placeholder="邀请码（4-64 位）" style="width:200px">
+            <select id="ssClaimKind" class="xs">
+              <option value="invite">invite（普通）</option>
+              <option value="kol">kol（渠道）</option>
+            </select>
+            <button class="danger" id="ssBtnClaim">领取（不可逆）</button>
+            <span class="sub" id="ssClaimNote"></span>
+          </div>
+          <div class="sub" style="margin-top:8px">
+            平台按手机号判重：同号只能领一次、不能邀请自己、邮箱注册不发奖励。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── 账单与用量 ─────────────────────────────────────────────── -->
+    <section class="view" id="view-billing" hidden>
+      <div class="stats" id="blStats"></div>
+      <div class="box">
+        <header>
+          <h3>组织余额 <span class="hint">数据来自 SophNet 平台侧接口（只读）</span></h3>
+          <div class="grow"></div>
+          <span class="note" id="blSession"></span>
+        </header>
+        <div class="pad" id="blNote"></div>
+      </div>
+      <div class="box">
+        <header>
+          <h3>用量统计</h3>
+          <div class="grow"></div>
+          <select class="xs" id="blKind">
+            <option value="stats">汇总 stats</option>
+            <option value="models">按模型 models</option>
+            <option value="apikeys">按密钥 apikeys</option>
+            <option value="members">按成员 members</option>
+            <option value="detail">明细 detail</option>
+          </select>
+          <input id="blPageSize" value="20" style="width:76px" aria-label="每页条数">
+          <button class="xs" id="blBtnQuery">查询</button>
+        </header>
+        <div class="pad tight sub" id="blUsageMeta"></div>
+        <div id="blUsage"></div>
+      </div>
+    </section>
+
+    <!-- ── 套餐 ───────────────────────────────────────────────────── -->
+    <section class="view" id="view-plan" hidden>
+      <div class="stats" id="plStats"></div>
+      <div class="box">
+        <header><h3>套餐账户 <span class="hint">credits 口径，与账户余额（人民币）是两套账</span></h3><div class="grow"></div><span class="note" id="plMeta"></span></header>
+        <div class="pad" id="plNote"></div>
+      </div>
+      <div class="box" id="plRewardBox">
+        <header><h3>新用户奖励</h3></header>
+        <div class="stats" id="plRewardStats" style="margin:0;border:none;border-radius:0;box-shadow:none"></div>
+        <div class="pad tight sub" id="plRewardMeta"></div>
+      </div>
+      <div class="box" id="plUsageBox">
+        <header><h3>每日用量</h3><div class="grow"></div><span class="note" id="plUsageNote"></span></header>
+        <div id="plUsage"></div>
+      </div>
+      <div class="box" id="plKeysBox">
+        <header><h3>套餐密钥 <span class="hint">仅显示掩码；明文需控制台验证身份后查看</span></h3></header>
+        <div id="plKeys"></div>
+      </div>
+      <div class="box" id="plPacksBox">
+        <header><h3>套餐与流量包</h3></header>
+        <div id="plPacks"></div>
+      </div>
+    </section>
+
+    <!-- ── SAT 通道 ───────────────────────────────────────────────── -->
+    <section class="view" id="view-sat" hidden>
+      <div class="stats" id="satStats"></div>
+      <div class="box">
+        <header><h3>设备授权 <span class="hint">唯一人工步骤：账号本人打开链接确认</span></h3><div class="grow"></div><span class="note" id="satAuthNote"></span></header>
+        <div class="pad">
+          <div class="steps" id="satSteps"></div>
+        </div>
+      </div>
+      <div class="box">
+        <header><h3>凭证与租约</h3><div class="grow"></div></header>
+        <div class="pad">
+          <div class="inline">
+            <button id="satBtnRefresh">续期登录</button>
+            <button id="satBtnLease">取租约</button>
+            <button id="satBtnToken">取 SAT</button>
+            <button class="danger" id="satBtnRelease">释放租约</button>
+          </div>
+          <div class="sub" style="margin-top:10px">
+            实测边界：SAT 只对 Qoder Agent 有效，不是 SophNet 网关 Bearer；/sat/v1/* 默认回绝。
+          </div>
+        </div>
+        <div class="logbox" id="satOut">（未执行操作）</div>
+      </div>
+    </section>
+
+    <!-- ── SophCode ───────────────────────────────────────────────── -->
+    <section class="view" id="view-code" hidden>
+      <div class="stats" id="cdStats"></div>
+      <div class="box">
+        <header>
+          <h3>编码代理 <span class="hint">官方 SophCode 引擎 + 服务账号凭证</span></h3>
+          <div class="grow"></div>
+          <a href="/code" target="_blank" rel="noopener"><button class="xs primary">打开网页客户端</button></a>
+        </header>
+        <div class="pad" id="cdInfo"></div>
+      </div>
+      <div class="box">
+        <header><h3>模型目录 <span class="hint">initialize 握手取目录，零额度消耗</span></h3><div class="grow"></div><span class="note" id="cdModelsNote"></span><button class="xs" id="cdBtnModels">加载模型</button></header>
+        <div class="pad matrix" id="cdModels"></div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<div class="veil" id="veil">
+  <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+    <header><h3 id="dlgTitle">标题</h3><div class="hint" id="dlgHint"></div></header>
+    <div class="body" id="dlgBody"></div>
+    <footer id="dlgFoot"></footer>
+  </div>
+</div>
+
+<script src="/panel/app.js"></script>
+<script src="/panel/mobile.js"></script>
+</body>
+</html>

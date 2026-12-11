@@ -1,0 +1,79 @@
+/* ── 移动端适配（≤900px）─────────────────────────────────────────────
+   只在窄屏生效；主样式在 index.html 的 <style> 里，本文件靠层叠顺序覆盖。
+   设计目标：单列内容、抽屉导航、表格保留关键列（不横向挤压操作区）。 */
+
+@media (min-width: 901px) {
+  .nav-btn { display: none; }
+}
+
+@media (max-width: 900px) {
+  body { padding: 0; }
+  .shell { grid-template-columns: 1fr; }
+
+  /* 导航改为抽屉：默认移出视口，body.nav-open 时滑入 */
+  .nav {
+    position: fixed; left: 0; top: 0; bottom: 0; width: 236px; height: auto;
+    z-index: 70; transform: translateX(-100%); transition: transform .2s ease;
+    border-right: 1px solid var(--line);
+  }
+  body.nav-open .nav { transform: none; box-shadow: 18px 0 48px -24px rgba(0,0,0,.65); }
+  body.nav-open::after {
+    content: ''; position: fixed; inset: 0; background: rgba(4,6,10,.52); z-index: 65;
+  }
+  .nav .sig { margin-top: auto; }
+
+  .topbar { padding: 11px 14px; gap: 9px; }
+  .topbar h2 { font-size: 14.5px; }
+  .topbar .sep, .topbar .meta { display: none; }
+  .topbar button:not(.icon) { padding: 6px 10px; font-size: 12.5px; }
+  .view { padding: 16px 14px 48px; }
+
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat { padding: 11px 13px; }
+  .stat .v { font-size: 21px; }
+
+  .box > header { gap: 8px; }
+  /* 长 hint（如会话列表的轮换约束）在 390 宽下会顶出 header，改为标题下独立一行 */
+  .box > header h3 { white-space: normal; }
+  .box > header h3 .hint { display: block; margin-left: 0; margin-top: 2px; line-height: 1.4; }
+  .box > header input, .box > header select { width: 100%; }
+  .box > header .grow { display: none; }
+  #accQ { width: 100% !important; order: 10; }
+
+  /* 表格：隐藏次要列，保留 标记 / 账号 / 状态 / 操作 */
+  table.acc { min-width: 0; }
+  table.acc th:nth-child(3), table.acc td:nth-child(3),
+  table.acc th:nth-child(5), table.acc td:nth-child(5),
+  table.acc th:nth-child(6), table.acc td:nth-child(6),
+  table.acc th:nth-child(7), table.acc td:nth-child(7),
+  table.acc th:nth-child(8), table.acc td:nth-child(8),
+  table.acc th:nth-child(9), table.acc td:nth-child(9) { display: none; }
+  .who { min-width: 0; max-width: 120px; }
+  /* 操作列：桌面端的 width:1px + 横排会在 390 视口把按钮压成半字。
+     这里放开列宽，按钮按内容取宽，2×2 排列（最宽一行 = 清冷却 + 删除 ≈ 112px）。 */
+  table.acc .c-acts { width: auto; }
+  .acts { display: grid; grid-template-columns: repeat(2, max-content); gap: 4px; justify-content: end; }
+  .acts button { padding: 3px 6px; font-size: 11.5px; width: auto; white-space: nowrap; }
+
+  /* 任务行：名称 / 百分比 / 进度条（整行）/ 操作，四块重排为三行 */
+  .taskrow {
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "name pct" "bar bar" "btn btn";
+    row-gap: 6px;
+  }
+  .taskrow > :nth-child(1) { grid-area: name; }
+  .taskrow > :nth-child(2) { grid-area: bar; }
+  .taskrow > :nth-child(3) { grid-area: pct; text-align: right; }
+  .taskrow > :nth-child(4) { grid-area: btn; text-align: right; }
+  .taskrow .bar { max-width: none; }
+
+  .dlg { width: 100%; max-height: 92vh; }
+  .dlg .body { padding: 14px 15px; }
+  .dlg footer { padding: 11px 15px; flex-wrap: wrap; }
+
+  #toasts { left: 12px; right: 12px; bottom: 12px; align-items: stretch; }
+  .tst { max-width: none; }
+
+  .grid2, .grid3 { grid-template-columns: 1fr; }
+  .matrix .chip { white-space: normal; }
+}

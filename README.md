@@ -88,7 +88,8 @@ print(client.chat.completions.create(
 | POST | `*/sat/login` | 阻塞式兑换（内部轮询，`wait_seconds` 默认 120） |
 | POST | `*/sat/refresh` \| `/sat/lease` \| `/sat/token` | 手动续期 / 取租约 / 取当前 SAT |
 | DELETE | `*/sat/lease` | 释放租约 |
-| GET | `/panel/` | 号池管理面板（HTML） |
+| GET | `/panel/` | 面板页面（HTML） |
+| GET | `/panel/app.js` \| `/panel/mobile.css` \| `/panel/mobile.js` \| `/panel/favicon.svg` | 面板静态资源（`go:embed`，随二进制分发） |
 | * | `/panel/api/*` | 号池管理 API（JSON） |
 | GET | `/panel/api/welfare` | 福利中心总览（签到状态 / 任务进度 / 交互会话 / 今日配额） |
 | POST | `/panel/api/welfare/checkin` \| `/claim` \| `/daily` | 签到、领取、一键日常（幂等） |
@@ -116,6 +117,39 @@ print(client.chat.completions.create(
 | `/admin/*` | **404** | 旧路径别名，只在 SSH 隧道（回环端口）里可用 |
 
 面板既然公网可达，`SOPHTEAM_ADMIN_KEY` **必须是随机值**，不能沿用 `sk-<二级域名>-admin` 这种可推算形态。
+
+### 3.1 面板实现（与 workbuddy2api 对齐）
+
+页面不是单文件，而是与 `workbuddy2api/internal/panel` 同构的一套资源：
+
+```
+internal/panel/
+  index.go        embed + 静态资源 handler（Index / Script / MobileCSS / MobileJS / Favicon）
+  index.html      壳层 + 设计令牌 + 视图骨架（约 34KB）
+  app.js          主题 / 路由 / 请求 / 七个视图的渲染与交互（约 58KB）
+  mobile.css      ≤900px 适配：抽屉导航、两列统计、表格保留关键列
+  mobile.js       抽屉的关闭路径（遮罩 / 导航项 / 视口回宽）
+  favicon.svg     侧栏品牌标记同图
+```
+
+**壳层**：左侧 208px 导航（运营 / 观测 / 工具三组）+ 固定顶栏（标题、副标题、主题、刷新、当前视图主操作）+ 内容区。
+七个视图：账号池、福利中心、会话池、账单与用量、套餐、SAT 通道、SophCode。
+
+**设计令牌**：冷石墨底色 + 单一靛蓝强调色（仅交互），语义色只给状态；
+明暗两套独立色板（`[data-theme="light"]`），首访跟随系统，点击在浅/深之间翻转，
+选择存 `localStorage["st2api.theme"]`。等宽数字承载所有观测值。
+
+**管理密钥**：存 `localStorage["st2api.key"]`，任何接口 401 都会弹密钥框；
+页面本身不鉴权（浏览器地址栏无法带 Bearer 头），门在 `/panel/api/*` 每个接口上。
+
+**请求层**：GET 15 秒超时 + 同路径防重入（上一轮未回就跳过本轮，不排队）；
+POST 300 秒（覆盖实测 / 一键日常 / 探活）；响应乱序时只认最新一次。
+
+**边界**：静态资源只服务同源三个文件，响应带 `nosniff` / `X-Frame-Options: DENY` /
+`Referrer-Policy: no-referrer` 与 `default-src 'self'` 的 CSP。
+
+**兼容**：`/panel/api/*` 的契约与旧面板完全一致，既有脚本无需改动；
+`/admin` 与 `/admin/*` 仍作隧道内别名（公网入口层 404）。
 
 上游入口与密钥类型见 [§9](#9-上游入口与密钥类型实测)：`api.sophnet.com/v1` 与
 `www.sophnet.com/api/open-apis/v1` 是同一链路的两个门牌，三类密钥协议一致、计费口径不同。
@@ -145,7 +179,8 @@ print(client.chat.completions.create(
 **策略**：`weighted_random`（默认，权重 = 1 + 闲置补偿 × 手动倍率）、`round_robin`、
 `sequential_exhaust`（用完一个再换下一个）。
 
-**管理面**：浏览器打开 `http://127.0.0.1:8788/panel/`，可查看状态、增删账号、清冷却、
+**管理面**：浏览器打开 `http://127.0.0.1:8788/panel/`（七个视图：账号池 / 福利中心 /
+会话池 / 账单与用量 / 套餐 / SAT 通道 / SophCode），可查看状态、增删账号、清冷却、
 按模型实测、切换策略。
 
 ```bash
@@ -366,8 +401,17 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 **流式**：每段 assistant 文本一个 delta，收到 `result` 才发 `finish_reason:"stop"` + `[DONE]`；
 没有终态时发一帧公开 error 再 `[DONE]`，**不伪造 stop**。
 
-**已知偏差**：`usage` 三键恒为 0——引擎只回 credits（如 0.29），不回 token 数，
-适配层不臆造 token 计费。
+**usage**：引擎不回报 token，只给 `credits` 与 `context_usage_ratio`。
+适配层用 `ratio × 200000` 推总量，再按字符比例拆成 prompt/completion；
+响应头固定带 `X-Sophteam-Usage: estimated`，**不把估算伪装成真实计量**。
+
+**tool_calls**：引擎的 `tool_use` 映射为标准 `tool_calls`（id / name / arguments），
+`tool_result` 通过扩展字段 `delta.tool_result` 下发；非流式在 `message.tool_results`。
+由于工具由引擎自己执行，`finish_reason` 仍是 `stop`——这不是客户端 function calling，
+所以请求里的 `tools` 参数依然返回 400。
+
+`/code` 页面已切到这条通道（`/code/v1/chat/completions` + `stream:true`），
+多轮上下文由前端维护，工作目录经 `X-Sophteam-Workdir` 头传递。
 
 ## 6. 行为约定
 
