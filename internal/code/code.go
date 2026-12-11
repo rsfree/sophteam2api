@@ -78,6 +78,10 @@ type Request struct {
 	// 花了 104s），客户端声明的 MCP 工具不受影响。
 	DisableTools bool `json:"disable_tools,omitempty"`
 
+	// Images 是随提示一起下发的图片块。引擎协议支持 base64 与 url 两种源
+	// （见 SDK 的 ImageContentBlock），因此不需要落盘成附件再传 --attachment。
+	Images []ImageBlock `json:"-"`
+
 	// MCPTools 是要暴露给引擎的客户端工具。非空时会话注册一个内嵌 MCP server，
 	// 引擎通过 control_request{mcp_message} 回调本进程执行——由客户端决定结果。
 	MCPTools []mcp.Tool `json:"-"`
@@ -213,7 +217,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 			"parent_tool_use_id": nil,
 			"message": map[string]any{
 				"role":    "user",
-				"content": []map[string]string{{"type": "text", "text": req.Prompt}},
+				"content": contentBlocks(req.Prompt, req.Images),
 			},
 		})
 		writeStdin(msg)
@@ -599,3 +603,33 @@ func systemPromptArgs(req Request, cfg Config) []string {
 // Qoder 编码代理人设（问「你是谁」仍答「我是 Qoder 编程助手」）。传一句中性的
 // 通用助手即可覆盖，同时不引入新的角色设定。
 const neutralSystemPrompt = "You are a helpful assistant."
+
+// ImageBlock 是发给引擎的多模态图片块，对应 SDK 的 ImageContentBlock。
+type ImageBlock struct {
+	Type   string      `json:"type"` // 固定 "image"
+	Source ImageSource `json:"source"`
+}
+
+// ImageSource 图片来源：base64 内联或远程 URL。
+type ImageSource struct {
+	Type      string `json:"type"`                 // "base64" | "url"
+	MediaType string `json:"media_type,omitempty"` // base64 时必填，如 image/png
+	Data      string `json:"data,omitempty"`       // base64 时使用
+	URL       string `json:"url,omitempty"`        // url 时使用
+}
+
+// contentBlocks 构造 user message 的 content 数组。
+//
+// 无图片时就是单条 text 块——与加入多模态之前的报文结构完全一致，
+// 避免无图片的请求因类型变化触发引擎侧的解析差异。
+func contentBlocks(prompt string, images []ImageBlock) []any {
+	if len(images) == 0 {
+		return []any{map[string]any{"type": "text", "text": prompt}}
+	}
+	blocks := make([]any, 0, len(images)+1)
+	blocks = append(blocks, map[string]any{"type": "text", "text": prompt})
+	for _, img := range images {
+		blocks = append(blocks, img)
+	}
+	return blocks
+}

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -411,6 +413,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	runReq := code.Request{
 		Prompt:         prompt,
 		Model:          model,
+		Images:         extractImages(req.Messages),
 		PermissionMode: s.Chat.permission(),
 		WorkDir:        workdir,
 	}
@@ -933,4 +936,87 @@ func usageMap(ratio float64, completion, alias string) map[string]any {
 		"completion_tokens": c,
 		"total_tokens":      t,
 	}
+}
+
+// maxInlineImage 单张内联图片的 base64 上限。引擎走 stdin 接收，过大的块会
+// 让整条协议报文难以解析；5 MiB 已覆盖常规截图。
+const maxInlineImage = 5 << 20
+
+// extractImages 提取随消息下发的图片，转成引擎的 ImageContentBlock。
+//
+// 只取最后一条 user 消息：更早的历史图片已由 flattenMessages 压平成文本，
+// 重复上传既费额度也没有语义价值。
+//
+// 两种来源都支持：
+//   - data:image/<type>;base64,<payload>  → base64 块
+//   - http(s)://...                       → url 块（引擎自行拉取）
+func extractImages(msgs []chatMessage) []code.ImageBlock {
+	var last *chatMessage
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			last = &msgs[i]
+			break
+		}
+	}
+	if last == nil || len(last.Content) == 0 {
+		return nil
+	}
+	var parts []struct {
+		Type     string `json:"type"`
+		ImageURL struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	if json.Unmarshal(last.Content, &parts) != nil {
+		return nil // content 是纯字符串时没有图片
+	}
+	var out []code.ImageBlock
+	for _, p := range parts {
+		if p.Type != "image_url" || p.ImageURL.URL == "" {
+			continue
+		}
+		u := p.ImageURL.URL
+		if rest, ok := strings.CutPrefix(u, "data:"); ok {
+			media, data, ok := strings.Cut(rest, ";base64,")
+			if !ok || data == "" || len(data) > maxInlineImage || !strings.HasPrefix(media, "image/") {
+				continue
+			}
+			out = append(out, code.ImageBlock{
+				Type:   "image",
+				Source: code.ImageSource{Type: "base64", MediaType: media, Data: data},
+			})
+			continue
+		}
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			continue
+		}
+		// 私有网段拒绝：否则调用方可让引擎去请求云元数据或内网服务。
+		if privateURL(u) {
+			continue
+		}
+		out = append(out, code.ImageBlock{
+			Type:   "image",
+			Source: code.ImageSource{Type: "url", URL: u},
+		})
+	}
+	return out
+}
+
+// privateURL 判断 URL 是否指向私有/回环/链路本地地址。
+// 解析失败一律按不允许处理——宁可少识别一张图，也不当 SSRF 跳板。
+func privateURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return true
+	}
+	host := u.Hostname()
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false // 域名交给引擎/上游解析，这里只拦字面 IP
+	}
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
 }

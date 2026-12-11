@@ -467,3 +467,71 @@ func TestEstimateTokensClusterDifference(t *testing.T) {
 		t.Fatalf("A=%d B=%d，期望 2000 / 10000", pa, pb)
 	}
 }
+
+// ── 图片输入 ───────────────────────────────
+
+func TestExtractImagesURLAndBase64(t *testing.T) {
+	// 1x1 PNG 的 base64
+	inline := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	msgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"历史消息"`)},
+		{Role: "assistant", Content: json.RawMessage(`"好的"`)},
+		{Role: "user", Content: json.RawMessage(`[
+			{"type":"text","text":"这是什么"},
+			{"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+			{"type":"image_url","image_url":{"url":"` + inline + `"}}
+		]`)},
+	}
+	got := extractImages(msgs)
+	if len(got) != 2 {
+		t.Fatalf("提取到 %d 张图，期望 2", len(got))
+	}
+	if got[0].Source.Type != "url" || got[0].Source.URL != "https://example.com/a.png" {
+		t.Fatalf("URL 图异常: %+v", got[0])
+	}
+	if got[1].Source.Type != "base64" || got[1].Source.MediaType != "image/png" || got[1].Source.Data == "" {
+		t.Fatalf("base64 图异常: %+v", got[1])
+	}
+}
+
+// 私网 URL 必须被拒绝，否则服务会变成 SSRF 跳板。
+func TestExtractImagesRejectsPrivateURL(t *testing.T) {
+	bad := []string{
+		"http://127.0.0.1/a.png",
+		"http://localhost/a.png",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.5/a.png",
+		"http://192.168.1.1/a.png",
+		"http://172.16.0.1/a.png",
+		"http://[::1]/a.png",
+		"http://metadata.internal/a.png",
+	}
+	for _, u := range bad {
+		msgs := []chatMessage{{Role: "user", Content: json.RawMessage(`[
+			{"type":"image_url","image_url":{"url":"` + u + `"}}]`)}}
+		if got := extractImages(msgs); len(got) != 0 {
+			t.Errorf("%s 应被拒绝，实际提取 %d 张", u, len(got))
+		}
+	}
+	// 公网地址必须放行
+	msgs := []chatMessage{{Role: "user", Content: json.RawMessage(`[
+		{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]`)}}
+	if got := extractImages(msgs); len(got) != 1 {
+		t.Fatal("公网 URL 应放行")
+	}
+}
+
+// 非图片类型、纯文本消息不应产生图片块。
+func TestExtractImagesIgnoresNonImage(t *testing.T) {
+	msgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"纯文本"`)},
+	}
+	if got := extractImages(msgs); got != nil {
+		t.Fatalf("纯文本不应提取图片，实际 %+v", got)
+	}
+	msgs = []chatMessage{{Role: "user", Content: json.RawMessage(`[
+		{"type":"text","text":"hi"},{"type":"input_audio","input_audio":{}}]`)}}
+	if got := extractImages(msgs); got != nil {
+		t.Fatalf("非 image_url 类型应忽略，实际 %+v", got)
+	}
+}

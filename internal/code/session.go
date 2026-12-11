@@ -188,7 +188,7 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 			"parent_tool_use_id": nil,
 			"message": map[string]any{
 				"role":    "user",
-				"content": []map[string]string{{"type": "text", "text": req.Prompt}},
+				"content": contentBlocks(req.Prompt, req.Images),
 			},
 		})
 		s.write(msg)

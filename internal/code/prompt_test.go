@@ -70,3 +70,37 @@ func TestDisableToolsArgs(t *testing.T) {
 		})
 	}
 }
+
+// contentBlocks 无图时保持单文本块，有图时 text 在前、图片依次在后。
+func TestContentBlocks(t *testing.T) {
+	b := contentBlocks("你好", nil)
+	if len(b) != 1 {
+		t.Fatalf("无图片时块数 = %d，期望 1", len(b))
+	}
+	if m := b[0].(map[string]any); m["type"] != "text" || m["text"] != "你好" {
+		t.Fatalf("文本块异常: %+v", m)
+	}
+
+	// 多图：顺序必须与请求一致，不能只取第一张
+	imgs := []ImageBlock{
+		{Type: "image", Source: ImageSource{Type: "url", URL: "https://x/1.png"}},
+		{Type: "image", Source: ImageSource{Type: "url", URL: "https://x/2.png"}},
+		{Type: "image", Source: ImageSource{Type: "base64", MediaType: "image/png", Data: "AAA"}},
+	}
+	b = contentBlocks("看这三张", imgs)
+	if len(b) != 4 {
+		t.Fatalf("三张图时块数 = %d，期望 4（1 文本 + 3 图）", len(b))
+	}
+	if b[0].(map[string]any)["type"] != "text" {
+		t.Fatal("首块应是文本")
+	}
+	for i, want := range []string{"https://x/1.png", "https://x/2.png", ""} {
+		img := b[i+1].(ImageBlock)
+		if img.Type != "image" {
+			t.Fatalf("第 %d 块不是图片", i+1)
+		}
+		if want != "" && img.Source.URL != want {
+			t.Fatalf("第 %d 张 URL = %q，期望 %q", i+1, img.Source.URL, want)
+		}
+	}
+}
