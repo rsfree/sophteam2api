@@ -6,14 +6,14 @@
 #   · 公网入口 = nginx + https://sophteam.1task.cn
 #   · 运维面 /admin 在 nginx 层 return 404；管号池走 SSH 隧道：
 #       ssh -L 8788:127.0.0.1:39430 jump → 本地开 http://127.0.0.1:8788/admin
-#   · 镜像钉版本（本地构建自 artifacts/，内容是 Release v0.2.0 的 linux-amd64）
+#   · 镜像钉版本（本地构建自 artifacts/，当前内容 = 0.3.2-dev，面板七视图重构）
 
 name: sophteam2api
 
 services:
   app:
     build: .
-    image: sophteam2api:0.2.0
+    image: sophteam2api:0.3.2
     restart: unless-stopped
     env_file: .env
     environment:
