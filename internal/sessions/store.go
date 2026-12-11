@@ -436,3 +436,37 @@ func JWTExpiry(token string) (time.Time, bool) {
 	}
 	return time.Unix(doc.Exp, 0), true
 }
+
+// ImportBatchResult 批量导入的单条结果。
+type ImportBatchResult struct {
+	Line    int    `json:"line"`
+	OK      bool   `json:"ok"`
+	Created bool   `json:"created"`
+	ID      string `json:"id,omitempty"`
+	State   State  `json:"state,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// ImportBatch 按行批量导入，逐条返回结果。
+//
+// 刻意不整批回滚：一批里有一两个坏行是常态，整批失败会逼用户重新粘贴全部，
+// 也让「哪一行坏了」无从判断。空行与 # 开头的注释行跳过。
+// 与 Import 一样按 token 指纹幂等，重复导入不产生上游调用。
+func (s *Store) ImportBatch(text, note string) []ImportBatchResult {
+	out := make([]ImportBatchResult, 0, 8)
+	for i, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		item, created, err := s.Import(line, note)
+		r := ImportBatchResult{Line: i + 1, OK: err == nil, Created: created}
+		if err != nil {
+			r.Error = err.Error()
+		} else {
+			r.ID, r.State = item.ID, item.State
+		}
+		out = append(out, r)
+	}
+	return out
+}

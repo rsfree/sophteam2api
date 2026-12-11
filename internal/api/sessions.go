@@ -20,6 +20,7 @@ import (
 func (s *Server) registerSessions(mux *http.ServeMux, p string) {
 	mux.HandleFunc("GET "+p+"/sessions", s.listSessions)
 	mux.HandleFunc("POST "+p+"/sessions", s.importSession)
+	mux.HandleFunc("POST "+p+"/sessions/import/batch", s.importSessionsBatch)
 	mux.HandleFunc("POST "+p+"/sessions/probe", s.probeAllSessions)
 	mux.HandleFunc("DELETE "+p+"/sessions/{id}", s.removeSession)
 	mux.HandleFunc("POST "+p+"/sessions/{id}/probe", s.probeSession)
@@ -380,4 +381,51 @@ func tailOf(s string, n int) string {
 		return s
 	}
 	return s[len(s)-n:]
+}
+
+// importSessionsBatch 批量导入 Web 会话。逐条返回结果，不整批回滚。
+//
+// 一批里有一两个坏行是常态：整批失败会逼用户重贴全部，也让「哪行坏了」
+// 无从判断。重复导入按 token 指纹幂等，不产生上游调用。
+func (s *Server) importSessionsBatch(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	store := s.Sessions
+	if store == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "会话池未启用"})
+		return
+	}
+	var req struct {
+		Text string `json:"text"`
+		Note string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体解析失败"})
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少 text（每行一条凭据，支持 JSON 或 token=…）"})
+		return
+	}
+	results := store.ImportBatch(req.Text, strings.TrimSpace(req.Note))
+	_ = store.Save()
+
+	okCount, createdCount := 0, 0
+	for _, it := range results {
+		if it.OK {
+			okCount++
+			if it.Created {
+				createdCount++
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok_count":      okCount,
+		"fail_count":    len(results) - okCount,
+		"created_count": createdCount,
+		"skipped_count": okCount - createdCount,
+		"results":       results,
+	})
 }
