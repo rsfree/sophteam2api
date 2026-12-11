@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -447,5 +448,22 @@ func TestPrepareToolTurnReturnsBackfillWithoutPrompt(t *testing.T) {
 	}
 	if len(backfill) != 1 || backfill[0].ToolCallID != "live" {
 		t.Fatalf("回填识别失败: %+v", backfill)
+	}
+}
+
+// 宿主没有引擎时必须回 503：这是能力缺失，不是上游异常。
+// 回 502 invalid_upstream_response 会把排查方向带偏。
+func TestEngineUnavailableMapsTo503(t *testing.T) {
+	for _, msg := range []string{"引擎不可用: stat failed", "未配置引擎路径"} {
+		rec := httptest.NewRecorder()
+		(&Server{}).chatMapEngineError(rec, errors.New(msg))
+		if rec.Code != 503 {
+			t.Fatalf("%q 应映射 503，实际 %d", msg, rec.Code)
+		}
+		var body map[string]map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if body["error"]["code"] != "service_unavailable" {
+			t.Fatalf("%q 的 code = %v", msg, body["error"]["code"])
+		}
 	}
 }

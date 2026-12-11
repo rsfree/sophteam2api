@@ -518,6 +518,10 @@ func (s *Server) chatMapEngineError(w http.ResponseWriter, err error) {
 		writePublicError(w, http.StatusBadGateway, "api_error", "stream_interrupted", msgUpstream)
 	case strings.Contains(err.Error(), "未登录"):
 		writePublicError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
+	case strings.Contains(err.Error(), "引擎不可用"), strings.Contains(err.Error(), "未配置引擎"):
+		// 宿主没有引擎（例如 Linux 上没有 macOS 的 SophCode 二进制）。
+		// 这是服务端能力缺失，不是上游异常——回 502 会把排查方向带偏。
+		writePublicError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
 	case strings.Contains(err.Error(), "超时"), strings.Contains(err.Error(), "timeout"):
 		writePublicError(w, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", msgTimeout)
 	default:
