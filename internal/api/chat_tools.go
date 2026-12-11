@@ -208,6 +208,22 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 		}
 	}
 	for {
+		// 先非阻塞地把已到达的事件消费掉：事件流是有序的（正文先于工具调用），
+		// 而 select 在多通道就绪时随机选择，直接双通道 select 会丢掉挂起前的正文。
+		select {
+		case line, ok := <-sess.Events:
+			if !ok {
+				return finishOnEOF(b.String(), sess)
+			}
+			if kind, err := applyEvents(line, emit); kind != turnNone {
+				out := &turnOutcome{Text: b.String(), Err: err}
+				out.Refused = kind == turnRefused
+				return out
+			}
+			continue
+		default:
+		}
+
 		select {
 		case <-ctx.Done():
 			return &turnOutcome{Text: b.String(), Err: ctx.Err()}
@@ -238,25 +254,52 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 
 		case line, ok := <-sess.Events:
 			if !ok {
-				if err := <-sess.Errs; err != nil {
-					return &turnOutcome{Text: b.String(), Err: err}
-				}
-				return &turnOutcome{Text: b.String(), Err: fmt.Errorf("事件流提前结束")}
+				return finishOnEOF(b.String(), sess)
 			}
-			for _, ev := range parseEngine(line) {
-				switch ev.Kind {
-				case "text":
-					emit(ev.Text)
-				case "refused":
-					return &turnOutcome{Text: b.String(), Refused: true}
-				case "error":
-					return &turnOutcome{Text: b.String(), Err: fmt.Errorf("引擎返回错误")}
-				case "result":
-					return &turnOutcome{Text: b.String()}
-				}
+			if kind, err := applyEvents(line, emit); kind != turnNone {
+				out := &turnOutcome{Text: b.String(), Err: err}
+				out.Refused = kind == turnRefused
+				return out
 			}
 		}
 	}
+}
+
+// finishOnEOF 处理事件流提前关闭：必须报错，不能伪造成功终态。
+func finishOnEOF(text string, sess *code.Session) *turnOutcome {
+	if err := <-sess.Errs; err != nil {
+		return &turnOutcome{Text: text, Err: err}
+	}
+	return &turnOutcome{Text: text, Err: fmt.Errorf("事件流提前结束")}
+}
+
+// turnEnd 表示本轮为何终结。
+type turnEnd int
+
+const (
+	turnNone turnEnd = iota
+	turnResult
+	turnRefused
+	turnErr
+)
+
+// applyEvents 应用一条引擎事件，返回终结类型。
+// 不在这里构造 turnOutcome：正文要由调用方用当前累积值补上，
+// 否则「终结前最后一段正文」会丢。
+func applyEvents(line []byte, emit func(string)) (turnEnd, error) {
+	for _, ev := range parseEngine(line) {
+		switch ev.Kind {
+		case "text":
+			emit(ev.Text)
+		case "refused":
+			return turnRefused, nil
+		case "error":
+			return turnErr, fmt.Errorf("引擎返回错误")
+		case "result":
+			return turnResult, nil
+		}
+	}
+	return turnNone, nil
 }
 
 // chatWithTools 处理带工具声明或工具回填的请求。

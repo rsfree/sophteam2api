@@ -167,6 +167,9 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 		inner["sdkMcpServers"] = []string{name}
 	}
 	rawInit, _ := json.Marshal(initReq)
+	if len(req.MCPTools) > 0 {
+		r.cfg.Logf("[code] initialize payload=%s", truncate(string(rawInit), 700))
+	}
 	s.write(rawInit)
 
 	sendPrompt := func() {
@@ -194,9 +197,13 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 		sc := bufio.NewScanner(stderr)
 		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 		for sc.Scan() {
+			t := sc.Text()
+			if strings.Contains(t, "mcp") || strings.Contains(t, "MCP") {
+				r.cfg.Logf("[engine] %s", truncate(t, 500))
+			}
 			mu.Lock()
 			if stderrBuf.Len() < 8<<10 {
-				stderrBuf.WriteString(sc.Text())
+				stderrBuf.WriteString(t)
 				stderrBuf.WriteByte('\n')
 			}
 			mu.Unlock()
@@ -246,6 +253,12 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 					initOnce.Do(sendPrompt)
 				}
 				continue
+			}
+
+			// 诊断：确认引擎是否真的把内嵌 MCP server 连上了。
+			// 只在声明了工具时打印，避免普通会话刷屏。
+			if len(req.MCPTools) > 0 && strings.Contains(string(line), `"subtype":"init"`) {
+				r.cfg.Logf("[code] system_init: %s", truncate(string(line), 1500))
 			}
 
 			// 与 Stream 的关键差异：result 之后不关 stdin，
@@ -314,7 +327,25 @@ func (s *Session) handleControl(line []byte) (reply []byte, call *mcp.Call, hand
 		// 通知（如 notifications/initialized）无需响应。
 		return nil, nil, true
 	}
-	return controlSuccess(req.RequestID, json.RawMessage(mcpOut)), nil, true
+	return controlMcpResponse(req.RequestID, mcpOut), nil, true
+}
+
+// controlMcpResponse 组装 mcp_message 的控制响应。
+//
+// 字段名必须是 mcp_response 而不是 response：引擎侧校验写死为
+// `if (!("mcp_response" in de)) throw Error("missing mcp_response")`，
+// 用错名字会在 registerSdkMcpClients 阶段被静默跳过，
+// 表现为「工具注册后引擎仍说没有该工具」。
+func controlMcpResponse(id string, payload []byte) []byte {
+	out, _ := json.Marshal(map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":      "success",
+			"request_id":   id,
+			"mcp_response": json.RawMessage(payload),
+		},
+	})
+	return out
 }
 
 // Respond 回填一次工具调用的结果，引擎收到后继续推理。
@@ -330,7 +361,7 @@ func (s *Session) Respond(mcpID json.RawMessage, texts []string, isError bool) e
 	if !ok {
 		return fmt.Errorf("未找到工具调用 %s 的控制请求 id", string(mcpID))
 	}
-	s.write(controlSuccess(outerID, json.RawMessage(s.srv.Settle(mcpID, texts, isError))))
+	s.write(controlMcpResponse(outerID, s.srv.Settle(mcpID, texts, isError)))
 	return nil
 }
 
@@ -354,7 +385,7 @@ func (s *Session) Close() {
 
 	for mcpID, outerID := range pending {
 		out := s.srv.Cancel(json.RawMessage(mcpID), "session closed")
-		s.write(controlSuccess(outerID, json.RawMessage(out)))
+		s.write(controlMcpResponse(outerID, out))
 	}
 
 	s.stdinMu.Lock()

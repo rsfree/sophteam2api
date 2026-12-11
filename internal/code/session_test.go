@@ -61,7 +61,11 @@ func TestSessionHandlesMCPInitialize(t *testing.T) {
 	if resp["request_id"] != "r1" {
 		t.Fatalf("request_id 未配对: %v", resp["request_id"])
 	}
-	inner := resp["response"].(map[string]any)
+	// 引擎侧校验的是 mcp_response 字段，不是 response（写错会被静默跳过）。
+	inner, ok := resp["mcp_response"].(map[string]any)
+	if !ok {
+		t.Fatalf("控制响应必须带 mcp_response 字段: %v", resp)
+	}
 	// MCP 是标准 JSON-RPC：结果包在 result 里，不是平铺。
 	result, ok := inner["result"].(map[string]any)
 	if !ok {
