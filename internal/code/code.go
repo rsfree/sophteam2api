@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/mcp"
 	"github.com/rsfree/sophteam2api/internal/sat"
 )
 
@@ -62,6 +63,12 @@ type Request struct {
 	SessionID      string `json:"session_id,omitempty"`
 	Resume         bool   `json:"resume,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
+
+	// MCPTools 是要暴露给引擎的客户端工具。非空时会话注册一个内嵌 MCP server，
+	// 引擎通过 control_request{mcp_message} 回调本进程执行——由客户端决定结果。
+	MCPTools []mcp.Tool `json:"-"`
+	// MCPServerName 是内嵌 server 名，会出现在引擎侧工具名前缀 mcp__<name>__<tool>。
+	MCPServerName string `json:"-"`
 }
 
 // Stream 启动一次任务，返回引擎逐行 JSON 事件。

@@ -1,0 +1,487 @@
+package api
+
+// 客户端工具调用：把 OpenAI 的 tools 映射成内嵌 MCP server，
+// 由引擎回调、客户端执行、再回填。这是「投影」与「协商」的分界。
+//
+// 生命周期：
+//
+//   第 1 轮（有 tools，无 role:tool）
+//     起 Session → 引擎发 tools/call → 挂起 → 返回 finish_reason=tool_calls
+//     会话留在池里，按 tool_call_id 索引
+//
+//   第 2 轮（带 role:tool）
+//     按 tool_call_id 找回会话 → Respond 回填 → 引擎继续 → 下一批调用或最终回答
+//
+// 池里的会话是真实进程：不回填也不 Close 会一直占内存与引擎配额，
+// 因此带 TTL 的后台回收是必需项，不是优化项。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/mcp"
+)
+
+const (
+	// toolCollectWindow 收并行工具调用的静默窗口。
+	// 引擎在等回填时不会再发事件，所以窗口结束后可以安全返回。
+	toolCollectWindow = 120 * time.Millisecond
+	// toolSessionTTL 会话在池里的最长存活时间。
+	toolSessionTTL = 10 * time.Minute
+)
+
+type openAITool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
+}
+
+// parseTools 把 OpenAI tools 转成 MCP 工具定义。
+// parameters 是 JSON Schema，与 MCP 的 inputSchema 同构，逐字节透传。
+func parseTools(raw json.RawMessage) ([]mcp.Tool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var list []openAITool
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("tools 不是合法数组")
+	}
+	out := make([]mcp.Tool, 0, len(list))
+	for _, t := range list {
+		// 只支持 type=function；其它类型（内置 web_search 等）显式拒绝，
+		// 静默忽略会让客户端以为工具已生效。
+		if t.Type != "" && t.Type != "function" {
+			return nil, fmt.Errorf("不支持的工具类型: %s", t.Type)
+		}
+		if strings.TrimSpace(t.Function.Name) == "" {
+			return nil, fmt.Errorf("工具缺少 name")
+		}
+		out = append(out, mcp.Tool{
+			Name:        t.Function.Name,
+			Description: t.Function.Description,
+			InputSchema: t.Function.Parameters,
+		})
+	}
+	return out, nil
+}
+
+// toolChoiceNone 判断客户端是否要求禁用工具。
+func toolChoiceNone(raw json.RawMessage) bool {
+	return strings.Contains(string(raw), `"none"`)
+}
+
+// firstNonEmptyRaw 返回第一个非空的 JSON 片段，用于 tools / functions 兼容。
+func firstNonEmptyRaw(vals ...json.RawMessage) json.RawMessage {
+	for _, v := range vals {
+		if len(v) > 0 && string(v) != "null" {
+			return v
+		}
+	}
+	return nil
+}
+
+// lastToolMessages 取出最后一段连续的 role:tool 消息（一次回填可能多个）。
+func lastToolMessages(msgs []chatMessage) []chatMessage {
+	var out []chatMessage
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "tool" && msgs[i].Role != "function" {
+			break
+		}
+		out = append([]chatMessage{msgs[i]}, out...)
+	}
+	return out
+}
+
+// toolCallID 把 MCP 的 JSON-RPC id 规范成 OpenAI 的 tool_call_id 字符串。
+// MCP id 可能是数字 1 或字符串 "c1"，OpenAI 要求字符串。
+func toolCallID(id json.RawMessage) string {
+	s := strings.TrimSpace(string(id))
+	if unq := strings.Trim(s, `"`); unq != s {
+		return unq
+	}
+	return s
+}
+
+// ── 会话池 ────────────────────────────────────────────────
+
+type toolSession struct {
+	sess   *code.Session
+	mcpIDs map[string]json.RawMessage // tool_call_id → MCP JSON-RPC id
+	at     time.Time
+}
+
+type toolPool struct {
+	mu   sync.Mutex
+	byID map[string]*toolSession
+}
+
+var toolsPool = &toolPool{byID: map[string]*toolSession{}}
+
+func (p *toolPool) put(ids []string, ts *toolSession, idMap map[string]json.RawMessage) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ts.mcpIDs = idMap
+	ts.at = time.Now()
+	for _, id := range ids {
+		p.byID[id] = ts
+	}
+}
+
+// take 取出会话并从索引里移除指定 id；会话本身仍可被其它 id 引用
+// （并行调用会共享同一个 Session）。
+func (p *toolPool) take(id string) *toolSession {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ts := p.byID[id]
+	if ts == nil {
+		return nil
+	}
+	delete(p.byID, id)
+	ts.at = time.Now()
+	return ts
+}
+
+func (p *toolPool) release(ts *toolSession) {
+	p.mu.Lock()
+	for id, v := range p.byID {
+		if v == ts {
+			delete(p.byID, id)
+		}
+	}
+	p.mu.Unlock()
+}
+
+// gc 回收过期会话。会话是真实进程，漏回收会累积占用。
+func (p *toolPool) gc() {
+	p.mu.Lock()
+	var dead []*toolSession
+	seen := map[*toolSession]bool{}
+	for id, ts := range p.byID {
+		if time.Since(ts.at) > toolSessionTTL && !seen[ts] {
+			seen[ts] = true
+			dead = append(dead, ts)
+		}
+		delete(p.byID, id)
+	}
+	p.mu.Unlock()
+	for _, ts := range dead {
+		ts.sess.Close()
+	}
+}
+
+func init() {
+	go func() {
+		t := time.NewTicker(time.Minute)
+		for range t.C {
+			toolsPool.gc()
+		}
+	}()
+}
+
+// ── 一轮驱动 ──────────────────────────────────────────────
+
+type turnOutcome struct {
+	Text    string
+	Calls   []mcp.Call
+	Refused bool
+	Err     error
+}
+
+// driveTurn 读到「引擎给出最终结果」或「引擎发起工具调用」为止。
+// onText 非空时逐段下发正文（流式用）。
+func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *turnOutcome {
+	var b strings.Builder
+	emit := func(t string) {
+		b.WriteString(t)
+		if onText != nil {
+			onText(t)
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return &turnOutcome{Text: b.String(), Err: ctx.Err()}
+
+		case call, ok := <-sess.Calls:
+			if !ok {
+				return &turnOutcome{Text: b.String(), Err: fmt.Errorf("会话已结束")}
+			}
+			calls := []mcp.Call{call}
+			// 并行调用会连发多条 mcp_message，用静默窗口收齐。
+			deadline := time.After(toolCollectWindow)
+			collecting := true
+			for collecting {
+				select {
+				case c, ok := <-sess.Calls:
+					if !ok {
+						collecting = false
+						continue
+					}
+					calls = append(calls, c)
+				case <-deadline:
+					collecting = false
+				case <-ctx.Done():
+					return &turnOutcome{Text: b.String(), Calls: calls, Err: ctx.Err()}
+				}
+			}
+			return &turnOutcome{Text: b.String(), Calls: calls}
+
+		case line, ok := <-sess.Events:
+			if !ok {
+				if err := <-sess.Errs; err != nil {
+					return &turnOutcome{Text: b.String(), Err: err}
+				}
+				return &turnOutcome{Text: b.String(), Err: fmt.Errorf("事件流提前结束")}
+			}
+			for _, ev := range parseEngine(line) {
+				switch ev.Kind {
+				case "text":
+					emit(ev.Text)
+				case "refused":
+					return &turnOutcome{Text: b.String(), Refused: true}
+				case "error":
+					return &turnOutcome{Text: b.String(), Err: fmt.Errorf("引擎返回错误")}
+				case "result":
+					return &turnOutcome{Text: b.String()}
+				}
+			}
+		}
+	}
+}
+
+// chatWithTools 处理带工具声明或工具回填的请求。
+func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatRequest, model, prompt string, tools []mcp.Tool) {
+	ctx := r.Context()
+
+	// 回填轮：按 tool_call_id 找回会话并写入结果。
+	if backfill := lastToolMessages(req.Messages); len(backfill) > 0 {
+		s.resumeWithToolResults(w, r, req, model, backfill)
+		return
+	}
+
+	workdir := strings.TrimSpace(r.Header.Get("X-Sophteam-Workdir"))
+	if workdir != "" {
+		if st, err := os.Stat(workdir); err != nil || !st.IsDir() {
+			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+			return
+		}
+	}
+
+	sess, err := s.Code.RunSession(ctx, code.Request{
+		Prompt:         prompt,
+		Model:          model,
+		PermissionMode: "dont_ask",
+		WorkDir:        workdir,
+		MCPTools:       tools,
+	})
+	if err != nil {
+		s.chatMapEngineError(w, err)
+		return
+	}
+
+	out := driveTurn(ctx, sess, nil)
+	if out.Err != nil {
+		sess.Close()
+		s.chatMapEngineError(w, out.Err)
+		return
+	}
+	if out.Refused {
+		sess.Close()
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "content_filter", msgFilter)
+		return
+	}
+	if len(out.Calls) == 0 {
+		sess.Close()
+		s.writeToolTurnText(w, req.Stream, model, out.Text)
+		return
+	}
+
+	// 挂起：会话进池，等客户端执行完工具再回填。
+	ids := make([]string, 0, len(out.Calls))
+	idMap := make(map[string]json.RawMessage, len(out.Calls))
+	calls := make([]toolCall, 0, len(out.Calls))
+	for _, c := range out.Calls {
+		id := toolCallID(c.ID)
+		ids = append(ids, id)
+		idMap[id] = c.ID
+		var tc toolCall
+		tc.ID = id
+		tc.Type = "function"
+		tc.Function.Name = c.Name
+		tc.Function.Arguments = string(c.Arguments)
+		calls = append(calls, tc)
+	}
+	toolsPool.put(ids, &toolSession{sess: sess}, idMap)
+
+	s.writeToolTurnCalls(w, req.Stream, model, out.Text, calls)
+}
+
+// resumeWithToolResults 把客户端的工具结果回填给挂起的会话。
+func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, req chatRequest, model string, backfill []chatMessage) {
+	ctx := r.Context()
+	var first *toolSession
+	var firstID string
+	for _, m := range backfill {
+		id := strings.TrimSpace(m.ToolCallID)
+		if id == "" {
+			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+			return
+		}
+		ts := toolsPool.take(id)
+		if ts == nil {
+			// 会话已过期或不存在：明确告知，不要静默重开一轮
+			// （重开会让模型重复劳动，且历史里的工具结果对不上）。
+			writePublicError(w, http.StatusNotFound, "not_found_error", "not_found", msgNotFound)
+			return
+		}
+		if first == nil {
+			first, firstID = ts, id
+		}
+		mcpID := ts.mcpIDs[id]
+		delete(ts.mcpIDs, id)
+		if err := ts.sess.Respond(mcpID, []string{contentText(m.Content)}, false); err != nil {
+			ts.sess.Close()
+			s.chatMapEngineError(w, err)
+			return
+		}
+	}
+	if first == nil {
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+		return
+	}
+
+	out := driveTurn(ctx, first.sess, nil)
+	if out.Err != nil {
+		first.sess.Close()
+		s.chatMapEngineError(w, out.Err)
+		return
+	}
+	if out.Refused {
+		first.sess.Close()
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "content_filter", msgFilter)
+		return
+	}
+	if len(out.Calls) == 0 {
+		first.sess.Close()
+		s.writeToolTurnText(w, req.Stream, model, out.Text)
+		return
+	}
+
+	ids := make([]string, 0, len(out.Calls))
+	idMap := make(map[string]json.RawMessage, len(out.Calls))
+	calls := make([]toolCall, 0, len(out.Calls))
+	for _, c := range out.Calls {
+		id := toolCallID(c.ID)
+		ids = append(ids, id)
+		idMap[id] = c.ID
+		var tc toolCall
+		tc.ID = id
+		tc.Type = "function"
+		tc.Function.Name = c.Name
+		tc.Function.Arguments = string(c.Arguments)
+		calls = append(calls, tc)
+	}
+	toolsPool.put(ids, &toolSession{sess: first.sess}, idMap)
+	_ = firstID
+	s.writeToolTurnCalls(w, req.Stream, model, out.Text, calls)
+}
+
+// ── 输出 ──────────────────────────────────────────────────
+
+func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, text string) {
+	if !stream {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "chatcmpl-" + randToken(12), "object": "chat.completion", "created": time.Now().Unix(),
+			"model": model,
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": text},
+				"finish_reason": "stop",
+			}},
+		})
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writePublicError(w, http.StatusInternalServerError, "server_error", "internal_error", msgInternal)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	id := "chatcmpl-" + randToken(12)
+	created := time.Now().Unix()
+	frame := func(delta map[string]any, finish any) {
+		b, _ := json.Marshal(map[string]any{
+			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
+		})
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	frame(map[string]any{"role": "assistant"}, nil)
+	if text != "" {
+		frame(map[string]any{"content": text}, nil)
+	}
+	frame(map[string]any{}, "stop")
+	fmt.Fprint(w, "data: [DONE]\n\n")
+	flusher.Flush()
+}
+
+func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, text string, calls []toolCall) {
+	if !stream {
+		msg := map[string]any{"role": "assistant", "content": text}
+		msg["tool_calls"] = calls
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "chatcmpl-" + randToken(12), "object": "chat.completion", "created": time.Now().Unix(),
+			"model": model,
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       msg,
+				"finish_reason": "tool_calls",
+			}},
+		})
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writePublicError(w, http.StatusInternalServerError, "server_error", "internal_error", msgInternal)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	id := "chatcmpl-" + randToken(12)
+	created := time.Now().Unix()
+	frame := func(delta map[string]any, finish any) {
+		b, _ := json.Marshal(map[string]any{
+			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
+		})
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	frame(map[string]any{"role": "assistant"}, nil)
+	if text != "" {
+		frame(map[string]any{"content": text}, nil)
+	}
+	for i, c := range calls {
+		frame(map[string]any{"tool_calls": []map[string]any{{
+			"index": i, "id": c.ID, "type": "function",
+			"function": map[string]any{"name": c.Function.Name, "arguments": c.Function.Arguments},
+		}}}, nil)
+	}
+	frame(map[string]any{}, "tool_calls")
+	fmt.Fprint(w, "data: [DONE]\n\n")
+	flusher.Flush()
+}

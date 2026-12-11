@@ -161,10 +161,15 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
 	}
-	// 引擎的工具有自己的执行语义，不支持客户端侧 function calling 协商。
-	if len(req.Tools) > 0 || len(req.ToolChoice) > 0 || len(req.Functions) > 0 {
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_parameter", msgUnsupported)
+	// 工具协商：客户端声明的 tools 注册成内嵌 MCP server，由客户端执行后回填。
+	// 旧版 functions 字段按 tools 兼容处理。
+	tools, toolsErr := parseTools(firstNonEmptyRaw(req.Tools, req.Functions))
+	if toolsErr != nil {
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
+	}
+	if toolChoiceNone(req.ToolChoice) {
+		tools = nil
 	}
 	if req.N != nil && *req.N > 1 {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_parameter", msgUnsupported)
@@ -181,6 +186,22 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.chatModelAllowed(r, model) {
 		writePublicError(w, http.StatusNotFound, "not_found_error", "not_found", msgNotFound)
+		return
+	}
+
+	// 带工具声明、或本轮是工具回填时，走 MCP 协商路径。
+	backfill := lastToolMessages(req.Messages)
+	if len(tools) > 0 || len(backfill) > 0 {
+		prompt := ""
+		if len(backfill) == 0 {
+			var ferr error
+			prompt, ferr = flattenMessages(req.Messages)
+			if ferr != nil {
+				writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+				return
+			}
+		}
+		s.chatWithTools(w, r, req, model, prompt, tools)
 		return
 	}
 

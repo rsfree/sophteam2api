@@ -1,0 +1,376 @@
+package code
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rsfree/sophteam2api/internal/mcp"
+)
+
+// Session 是一次支持客户端工具调用的长会话。
+//
+// 与 Stream 的三点差异决定了它必须独立存在：
+//   - initialize 里注册内嵌 MCP server，引擎才会把工具调用回调过来；
+//   - tools/call 挂起而不自动回复，经 Calls 交给调用方，Respond 回填后引擎才继续；
+//   - 收到 result 不关闭 stdin：同一会话还要接下一轮工具结果。
+//
+// 生命周期由调用方负责：拿到工具调用后必须 Respond 或 Close，
+// 否则引擎会一直等一个不会来的响应。
+type Session struct {
+	Events <-chan []byte
+	Errs   <-chan error
+	// Calls 是引擎发起、等待调用方执行的工具调用。
+	Calls <-chan mcp.Call
+
+	runner     *Runner
+	ctx        context.Context
+	cancel     context.CancelFunc
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdinMu    sync.Mutex
+	payloadDir string
+	srv        *mcp.Server
+
+	mu     sync.Mutex
+	outer  map[string]string // MCP JSON-RPC id → control_request 的 request_id
+	closed bool
+	done   chan struct{}
+}
+
+// RunSession 启动一次带 MCP 工具能力的会话。调用方负责 Close。
+func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) {
+	if r.cfg.EnginePath == "" {
+		return nil, fmt.Errorf("未配置引擎路径")
+	}
+	if _, err := os.Stat(r.cfg.EnginePath); err != nil {
+		return nil, fmt.Errorf("引擎不可用: %w", err)
+	}
+	if r.cfg.SAT == nil || !r.cfg.SAT.LoggedIn() {
+		return nil, fmt.Errorf("未登录：需先完成设备授权")
+	}
+
+	timeoutCtx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
+	if _, _, err := r.cfg.SAT.SATExpiring(timeoutCtx); err != nil {
+		cancel()
+		return nil, fmt.Errorf("签发 SAT 失败: %w", err)
+	}
+
+	payloadDir, err := os.MkdirTemp("", "sophteam-code-*")
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	payloadPath := filepath.Join(payloadDir, "payload.json")
+	payload := []byte(`{"type":"serviceAccount","serviceAccountTokenProvider":"host"}`)
+	if err := os.WriteFile(payloadPath, payload, 0o600); err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, err
+	}
+
+	model := firstNonEmpty(req.Model, r.cfg.DefaultModel)
+	workDir := firstNonEmpty(req.WorkDir, r.cfg.DefaultWorkDir, "/tmp")
+	mode := firstNonEmpty(req.PermissionMode, r.cfg.PermissionMode)
+
+	args := []string{
+		"--print",
+		"--output-format", "stream-json",
+		"--input-format", "stream-json",
+		"--cwd", workDir,
+		"--config-dir", filepath.Join(payloadDir, "config"),
+		"--permission-mode", mode,
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	if req.SessionID != "" {
+		args = append(args, "--session-id", req.SessionID)
+	}
+
+	cmd := exec.CommandContext(timeoutCtx, r.cfg.EnginePath, args...)
+	cmd.Dir = workDir
+	cmd.Env = engineEnv(payloadPath, os.Environ())
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		os.RemoveAll(payloadDir)
+		cancel()
+		return nil, err
+	}
+
+	s := &Session{
+		runner:     r,
+		ctx:        timeoutCtx,
+		cancel:     cancel,
+		cmd:        cmd,
+		stdin:      stdin,
+		payloadDir: payloadDir,
+		outer:      map[string]string{},
+		done:       make(chan struct{}),
+	}
+
+	// 注册工具：即便为空也建 server，避免调用方拿到 nil。
+	name := req.MCPServerName
+	if name == "" {
+		name = "client_tools"
+	}
+	s.srv = mcp.New(name, req.MCPTools)
+
+	// 协议要求先 initialize，收到成功响应后才能发用户消息。
+	initID := "init-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	initReq := map[string]any{
+		"type":       "control_request",
+		"request_id": initID,
+		"request": map[string]any{
+			"type":                           "initialize",
+			"modelPolicyProvider":            false,
+			"supportsCatalogReadyInitialize": true,
+			"supportsAvailableModelsUpdate":  true,
+			"supportsCommandsChanged":        true,
+			"initializeTimeoutMs":            15000,
+		},
+	}
+	if len(req.MCPTools) > 0 {
+		inner := initReq["request"].(map[string]any)
+		// type=sdk 表示 server 跑在宿主进程内，消息走 control_request{mcp_message}。
+		inner["mcpServers"] = map[string]any{
+			name: map[string]any{"type": "sdk", "name": name},
+		}
+		// 必须同时声明在 sdkMcpServers 里，引擎才会把它当进程内 server 路由过来。
+		inner["sdkMcpServers"] = []string{name}
+	}
+	rawInit, _ := json.Marshal(initReq)
+	s.write(rawInit)
+
+	sendPrompt := func() {
+		msg, _ := json.Marshal(map[string]any{
+			"type":               "user",
+			"parent_tool_use_id": nil,
+			"message": map[string]any{
+				"role":    "user",
+				"content": []map[string]string{{"type": "text", "text": req.Prompt}},
+			},
+		})
+		s.write(msg)
+	}
+
+	events := make(chan []byte, 64)
+	calls := make(chan mcp.Call)
+	errs := make(chan error, 1)
+	s.Events = events
+	s.Calls = calls
+	s.Errs = errs
+
+	var stderrBuf strings.Builder
+	var mu sync.Mutex
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		for sc.Scan() {
+			mu.Lock()
+			if stderrBuf.Len() < 8<<10 {
+				stderrBuf.WriteString(sc.Text())
+				stderrBuf.WriteByte('\n')
+			}
+			mu.Unlock()
+		}
+	}()
+
+	var initOnce sync.Once
+	initFail := time.AfterFunc(25*time.Second, func() {
+		initOnce.Do(func() {
+			r.cfg.Logf("[code] session initialize 超时，终止引擎")
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+	})
+	defer initFail.Stop()
+
+	go func() {
+		defer close(s.done)
+		defer close(events)
+		defer close(calls)
+		defer os.RemoveAll(payloadDir)
+		defer cancel()
+
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 256<<10), 8<<20)
+		for sc.Scan() {
+			line := append([]byte(nil), sc.Bytes()...)
+
+			if reply, call, handled := s.handleControl(line); handled {
+				if call != nil {
+					select {
+					case calls <- *call:
+					case <-timeoutCtx.Done():
+						return
+					}
+					continue
+				}
+				if reply != nil {
+					s.write(reply)
+				}
+				continue
+			}
+
+			if done, ok := handledInit(line, initID); ok {
+				if done {
+					initOnce.Do(sendPrompt)
+				}
+				continue
+			}
+
+			// 与 Stream 的关键差异：result 之后不关 stdin，
+			// 否则引擎退出，下一轮工具结果就无处可写。
+			select {
+			case events <- line:
+			case <-timeoutCtx.Done():
+				_ = cmd.Process.Kill()
+				errs <- timeoutCtx.Err()
+				return
+			}
+		}
+
+		werr := cmd.Wait()
+		mu.Lock()
+		tail := strings.TrimSpace(stderrBuf.String())
+		mu.Unlock()
+		if werr != nil {
+			if tail != "" {
+				errs <- fmt.Errorf("引擎退出: %w; stderr: %s", werr, truncate(tail, 600))
+			} else {
+				errs <- fmt.Errorf("引擎退出: %w", werr)
+			}
+			return
+		}
+		errs <- nil
+	}()
+
+	return s, nil
+}
+
+// handleControl 处理引擎的控制请求。
+// 第三个返回值表示「已接管，调用方不要再当普通事件处理」。
+func (s *Session) handleControl(line []byte) (reply []byte, call *mcp.Call, handled bool) {
+	var req struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Request   struct {
+			Subtype    string          `json:"subtype"`
+			Type       string          `json:"type"`
+			ServerName string          `json:"server_name"`
+			Message    json.RawMessage `json:"message"`
+		} `json:"request"`
+	}
+	if json.Unmarshal(line, &req) != nil || req.Type != "control_request" {
+		return nil, nil, false
+	}
+	sub := req.Request.Subtype
+	if sub == "" {
+		sub = req.Request.Type
+	}
+	if sub != "mcp_message" {
+		out, ok := s.runner.answerControl(s.ctx, line)
+		return out, nil, ok
+	}
+
+	mcpOut, pending := s.srv.Handle(req.Request.Message)
+	if pending != nil {
+		// 记下外层 id：MCP 响应要包回同一个 control_request 才算配对。
+		s.mu.Lock()
+		s.outer[string(pending.ID)] = req.RequestID
+		s.mu.Unlock()
+		return nil, pending, true
+	}
+	if mcpOut == nil {
+		// 通知（如 notifications/initialized）无需响应。
+		return nil, nil, true
+	}
+	return controlSuccess(req.RequestID, json.RawMessage(mcpOut)), nil, true
+}
+
+// Respond 回填一次工具调用的结果，引擎收到后继续推理。
+func (s *Session) Respond(mcpID json.RawMessage, texts []string, isError bool) error {
+	s.mu.Lock()
+	outerID, ok := s.outer[string(mcpID)]
+	delete(s.outer, string(mcpID))
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return fmt.Errorf("会话已关闭")
+	}
+	if !ok {
+		return fmt.Errorf("未找到工具调用 %s 的控制请求 id", string(mcpID))
+	}
+	s.write(controlSuccess(outerID, json.RawMessage(s.srv.Settle(mcpID, texts, isError))))
+	return nil
+}
+
+// PendingTools 返回尚未回填的工具调用数。
+func (s *Session) PendingTools() int { return s.srv.Pending() }
+
+// Close 结束会话：把所有挂起的工具调用回错误，避免引擎挂死，然后关 stdin。
+func (s *Session) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	pending := make(map[string]string, len(s.outer))
+	for k, v := range s.outer {
+		pending[k] = v
+	}
+	s.outer = map[string]string{}
+	s.mu.Unlock()
+
+	for mcpID, outerID := range pending {
+		out := s.srv.Cancel(json.RawMessage(mcpID), "session closed")
+		s.write(controlSuccess(outerID, json.RawMessage(out)))
+	}
+
+	s.stdinMu.Lock()
+	_ = s.stdin.Close()
+	s.stdinMu.Unlock()
+	s.cancel()
+	<-s.done
+}
+
+// Wait 等引擎退出（Close 或 ctx 取消后）。
+func (s *Session) Wait() { <-s.done }
+
+func (s *Session) write(line []byte) {
+	s.stdinMu.Lock()
+	defer s.stdinMu.Unlock()
+	if _, err := s.stdin.Write(append(line, '\n')); err != nil {
+		s.runner.cfg.Logf("[code] 写 stdin 失败: %v", err)
+	}
+}
