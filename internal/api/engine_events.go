@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"math"
 	"strings"
 )
 
@@ -15,13 +14,7 @@ type engineEventCompact struct {
 	Args    string
 	Result  string
 	IsError bool
-	Usage   engineUsage
 	Ratio   float64
-}
-
-type engineUsage struct {
-	PromptTokens     int
-	CompletionTokens int
 }
 
 // parseEngine 把一行引擎 JSON 拆成零到多个可下发事件。
@@ -136,48 +129,4 @@ func rawText(raw json.RawMessage) string {
 		return b.String()
 	}
 	return ""
-}
-
-// tokenEstimate 引擎不回报 token，只给 credits 与 context_usage_ratio。
-// 有 ratio 时用 ratio × 上下文窗口推总 token，再按字符比例拆分；
-// 否则退回字符估算（约 1.6 字符/token）。返回值明确是估算。
-const maxEstimatedTokens = 200000
-
-func tokenEstimate(prompt, completion string, ratio float64) engineUsage {
-	charTokens := func(s string) int {
-		n := len([]rune(s))
-		if n == 0 {
-			return 0
-		}
-		if float64(n) >= float64(maxEstimatedTokens)*1.6 {
-			return maxEstimatedTokens
-		}
-		return int(math.Ceil(float64(n) / 1.6))
-	}
-	p := charTokens(prompt)
-	c := charTokens(completion)
-	total := p + c
-	if total > maxEstimatedTokens {
-		p = p * maxEstimatedTokens / total
-		c = maxEstimatedTokens - p
-		total = maxEstimatedTokens
-	}
-	if total == 0 {
-		p = 1
-		total = 1
-	}
-	if ratio > 0 && !math.IsNaN(ratio) {
-		ratioTotal := maxEstimatedTokens
-		if ratio < 1 {
-			ratioTotal = int(math.Round(ratio * float64(maxEstimatedTokens)))
-			if ratioTotal < 1 {
-				ratioTotal = 1
-			}
-		}
-		if ratioTotal > total {
-			p = ratioTotal * p / total
-			c = ratioTotal - p
-		}
-	}
-	return engineUsage{PromptTokens: p, CompletionTokens: c}
 }

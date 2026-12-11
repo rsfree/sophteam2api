@@ -138,7 +138,7 @@ func TestToolResultTruncationConsistent(t *testing.T) {
 	close(evCh)
 	errCh <- nil
 	close(errCh)
-	out, err := collectCompletion("p", evCh, errCh)
+	out, err := collectCompletion(evCh, errCh)
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestToolResultTruncationConsistent(t *testing.T) {
 	close(errCh2)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "p", evCh2, errCh2)
+	(&Server{}).chatStream(rec, req, "model", evCh2, errCh2)
 
 	stream := -1
 	for _, line := range strings.Split(rec.Body.String(), "\n") {
@@ -231,7 +231,7 @@ func TestCollectCompletionRequiresTerminal(t *testing.T) {
 	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"半句"}]}}`)
 	close(events)
 	errs <- nil
-	if _, err := collectCompletion("p", events, errs); err != errInterrupted {
+	if _, err := collectCompletion(events, errs); err != errInterrupted {
 		t.Fatalf("期望 errInterrupted，实际 %v", err)
 	}
 }
@@ -244,12 +244,9 @@ func TestCollectCompletionSuccess(t *testing.T) {
 	events <- []byte(`{"type":"result","is_error":false}`)
 	close(events)
 	errs <- nil
-	out, err := collectCompletion("p", events, errs)
+	out, err := collectCompletion(events, errs)
 	if err != nil || out.Content != "1+1=2" {
 		t.Fatalf("got (%q,%v)", out.Content, err)
-	}
-	if out.Usage.PromptTokens == 0 || out.Usage.CompletionTokens == 0 {
-		t.Fatalf("usage 应有估算值: %+v", out.Usage)
 	}
 }
 
@@ -262,7 +259,7 @@ func TestCollectCompletionFoldsOrphanToolResults(t *testing.T) {
 	errs <- nil
 	close(errs)
 
-	out, err := collectCompletion("prompt", events, errs)
+	out, err := collectCompletion(events, errs)
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
@@ -285,7 +282,7 @@ func TestChatStreamFoldsOrphanToolResults(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "prompt", events, errs)
+	(&Server{}).chatStream(rec, req, "model", events, errs)
 	body := rec.Body.String()
 	if !strings.Contains(body, `"content":"（工具返回：孤儿输出）"`) {
 		t.Fatalf("SSE 正文未包含折叠结果：%s", body)
@@ -308,42 +305,13 @@ func TestChatStreamDeduplicatesToolUse(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "prompt", events, errs)
+	(&Server{}).chatStream(rec, req, "model", events, errs)
 	body := rec.Body.String()
 	if got := strings.Count(body, `"tool_calls"`); got != 1 {
 		t.Fatalf("tool_calls 帧数 = %d，期望 1：%s", got, body)
 	}
 	if got := strings.Count(body, `"id":"call-1"`); got != 1 {
 		t.Fatalf("重复 tool_use 被下发，id 出现 %d 次：%s", got, body)
-	}
-}
-
-func TestTokenEstimateBounds(t *testing.T) {
-	cases := []struct {
-		name       string
-		prompt     string
-		completion string
-		ratio      float64
-		wantTotal  int
-	}{
-		{name: "ratio 为零", prompt: "prompt", ratio: 0},
-		{name: "空内容", ratio: 0, wantTotal: 1},
-		{name: "超大 ratio", prompt: "p", completion: "c", ratio: 1e300, wantTotal: maxEstimatedTokens},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			usage := tokenEstimate(tc.prompt, tc.completion, tc.ratio)
-			total := usage.PromptTokens + usage.CompletionTokens
-			if usage.PromptTokens < 0 || usage.CompletionTokens < 0 || total < 1 || total > maxEstimatedTokens {
-				t.Fatalf("usage 超出边界：%+v", usage)
-			}
-			if tc.wantTotal > 0 && total != tc.wantTotal {
-				t.Fatalf("total = %d，期望 %d", total, tc.wantTotal)
-			}
-			if tc.name == "ratio 为零" && (usage.PromptTokens == 0 || usage.CompletionTokens != 0) {
-				t.Fatalf("ratio=0 应使用字符估算：%+v", usage)
-			}
-		})
 	}
 }
 
@@ -359,7 +327,7 @@ func TestChatStreamErrorAndDoneAreSentAtMostOnce(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "prompt", events, errs)
+	(&Server{}).chatStream(rec, req, "model", events, errs)
 	body := rec.Body.String()
 	if got := strings.Count(body, `"message":"`+msgUpstream+`"`); got != 1 {
 		t.Fatalf("error 帧数 = %d，期望 1：%s", got, body)

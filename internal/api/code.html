@@ -190,14 +190,7 @@ function sendFrame(obj){
     }
   }
   if (d.tool_result){ toolResultChip(d.tool_result.content, d.tool_result.is_error); }
-  if (ch.finish_reason === 'stop'){
-    const box = current || log;
-    if (obj.usage){
-      const u = obj.usage;
-      box.append(el('div','foot','tokens '+(u.prompt_tokens||0)+'/'+(u.completion_tokens||0)+'（估算）'));
-    }
-    current = null;
-  }
+  if (ch.finish_reason === 'stop'){ current = null; }
 }
 
 async function send(){

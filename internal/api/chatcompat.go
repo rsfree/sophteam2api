@@ -225,11 +225,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Stream {
-		s.chatStream(w, r, model, prompt, events, errs)
+		s.chatStream(w, r, model, events, errs)
 		return
 	}
 
-	out, err := collectCompletion(prompt, events, errs)
+	out, err := collectCompletion(events, errs)
 	if err != nil {
 		s.chatMapEngineError(w, err)
 		return
@@ -249,7 +249,6 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"message":       message,
 			"finish_reason": "stop",
 		}},
-		"usage": usageBody(out.Usage),
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -274,20 +273,11 @@ type completionResult struct {
 	Content     string
 	ToolCalls   []toolCall
 	ToolResults []toolResult
-	Usage       engineUsage
-}
-
-func usageBody(u engineUsage) map[string]any {
-	return map[string]any{
-		"prompt_tokens":     u.PromptTokens,
-		"completion_tokens": u.CompletionTokens,
-		"total_tokens":      u.PromptTokens + u.CompletionTokens,
-	}
 }
 
 // chatStream 逐块发送 SSE。引擎按整段 assistant 文本给内容，因此每个文本块一条 delta；
 // 工具调用与结果分别是 tool_calls 与扩展的 tool_result，收到 result 才给 finish_reason。
-func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, prompt string, events <-chan []byte, errs <-chan error) {
+func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model string, events <-chan []byte, errs <-chan error) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writePublicError(w, http.StatusInternalServerError, "server_error", "internal_error", msgInternal)
@@ -438,10 +428,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 					}
 				case "result":
 					finished = true
-					usage := tokenEstimate(prompt, content.String(), ev.Ratio)
-					final := chunk(map[string]any{}, "stop")
-					final["usage"] = usageBody(usage)
-					if !send(final) {
+					if !send(chunk(map[string]any{}, "stop")) {
 						return
 					}
 				}
@@ -451,10 +438,9 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 }
 
 // collectCompletion 非流式：聚合正文、工具调用与结果，等 result 取终态。
-func collectCompletion(prompt string, events <-chan []byte, errs <-chan error) (completionResult, error) {
+func collectCompletion(events <-chan []byte, errs <-chan error) (completionResult, error) {
 	var out completionResult
 	var b strings.Builder
-	var ratio float64
 	finished := false
 	seen := map[string]bool{}
 	for line := range events {
@@ -489,7 +475,6 @@ func collectCompletion(prompt string, events <-chan []byte, errs <-chan error) (
 				return out, errEngine
 			case "result":
 				finished = true
-				ratio = ev.Ratio
 			}
 		}
 	}
@@ -500,7 +485,6 @@ func collectCompletion(prompt string, events <-chan []byte, errs <-chan error) (
 		return out, errInterrupted
 	}
 	out.Content = b.String()
-	out.Usage = tokenEstimate(prompt, out.Content, ratio)
 	return out, nil
 }
 
