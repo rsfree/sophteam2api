@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -291,25 +292,13 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
-		// 入口以真实模型名为主键：客户端直接写 GLM-5.3 即可，
-		// 不必记 gmodel 这类别名。别名降级为 _alias，供排查与兼容。
+		// 严格 OpenAI /v1/models 字段：只留 id/object/created/owned_by。
+		// 倍率、别名、场景等扩展信息全部隔离，不进入公开响应。
 		item := map[string]any{
 			"id":       displayOrValue(m),
 			"object":   "model",
 			"created":  time.Now().Unix(),
 			"owned_by": "sophteam",
-			"_alias":   m.Value,
-			// 引擎目录里本来就带真实倍率，不透出的话客户端只能选完才知道贵。
-			"_price_factor": m.PriceFactor,
-		}
-		if m.Scene != "" {
-			item["_scene"] = m.Scene
-		}
-		if m.IsDefault {
-			item["_is_default"] = true
-		}
-		if s.Chat.MaxPrice > 0 && m.PriceFactor > s.Chat.MaxPrice {
-			item["_blocked_reason"] = "price_exceeded"
 		}
 		out = append(out, item)
 	}
@@ -444,26 +433,29 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	message := map[string]any{"role": "assistant", "content": out.Content}
 	if len(out.ToolCalls) > 0 {
 		message["tool_calls"] = out.ToolCalls
-		message["tool_results"] = out.ToolResults // 本项目扩展：已执行的工具结果
 	}
+	// 严格 OpenAI Chat Completions 字段：不注入 _alias / _engine /
+	// _usage_estimated 这类扩展键（chat-adapter 规范要求隔离扩展字段）。
+	// 引擎的真实扣费与耗时改走响应头，不污染 body。
 	resp := map[string]any{
 		"id":      "chatcmpl-" + randToken(12),
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
 		"model":   displayModel,
-		// _alias 给出引擎实际使用的别名，便于排查与对照 /code/v1/models。
-		"_alias": model,
 		"choices": []map[string]any{{
 			"index":         0,
 			"message":       message,
 			"finish_reason": "stop",
 		}},
 		"usage": usageMap(out.Engine.Ratio, out.Content),
-		// 引擎的真实扣费与耗时。
-		"_engine":          engineMetaMap(out.Engine),
-		"_usage_estimated": true,
 	}
 	w.Header().Set("X-Sophteam-Permission-Mode", s.Chat.permission())
+	if out.Engine.Credits > 0 {
+		w.Header().Set("X-Sophteam-Credits", strconv.FormatFloat(out.Engine.Credits, 'f', -1, 64))
+	}
+	if out.Engine.DurationMS > 0 {
+		w.Header().Set("X-Sophteam-Duration-Ms", strconv.FormatInt(out.Engine.DurationMS, 10))
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -523,7 +515,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{
-			"id": id, "object": "chat.completion.chunk", "created": created, "model": displayModel, "_alias": alias,
+			"id": id, "object": "chat.completion.chunk", "created": created, "model": displayModel,
 			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
 		}
 	}
@@ -553,10 +545,9 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 			pt, ct, tt := estimateTokens(ratio, content.String())
 			if !send(map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created,
-				"model": displayModel, "_alias": alias,
-				"choices":          []map[string]any{},
-				"usage":            map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt},
-				"_usage_estimated": true,
+				"model":   displayModel,
+				"choices": []map[string]any{},
+				"usage":   map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt},
 			}) {
 				return false
 			}
@@ -663,14 +654,9 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 				case "result":
 					finished = true
 					ratio = ev.Ratio
-					frame := chunk(map[string]any{}, "stop")
-					frame["_engine"] = engineMetaMap(engineMeta{
-						Credits:    ev.Credits,
-						NumTurns:   ev.NumTurns,
-						DurationMS: ev.DurationMS,
-						Ratio:      ev.Ratio,
-					})
-					if !send(frame) {
+					// 流式响应头早已发出，credits 改用 trailer 不可行，
+					// 只能丢弃在 body 之外——这是规范约束下的取舍。
+					if !send(chunk(map[string]any{}, "stop")) {
 						return
 					}
 				}
@@ -918,7 +904,7 @@ func matchModel(models []code.Model, name string) string {
 //
 // completion 按字符折算：CJK 与全角符号 2 字符/token，其余 4 字符/token。
 // 这是估算，误差可达 ±30%（代码、数字的 token 密度与自然语言不同），
-// 因此响应里总是同时下发 _usage_estimated: true，计费请用 _engine.credits。
+// 计费请以响应头 X-Sophteam-Credits 为准（body 内不注入扩展字段）。
 func estimateTokens(ratio float64, completion string) (prompt, comp, total int) {
 	if ratio > 0 {
 		prompt = int(math.Round(ratio * 1e6))
