@@ -35,9 +35,35 @@ button.primary{background:var(--accent);color:#08111f;border-color:var(--accent)
 .matrix{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .chip{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px}
 .chip b{color:var(--accent);font-weight:600}
+.nav{display:flex;gap:6px;margin-bottom:18px;border-bottom:1px solid var(--line);padding-bottom:10px}
+.nav button{background:transparent;border:1px solid transparent;color:var(--dim);padding:6px 14px}
+.nav button.active{background:var(--card);border-color:var(--line);color:var(--fg);font-weight:600}
+.pbar{position:relative;height:6px;background:#12151c;border:1px solid var(--line);border-radius:6px;overflow:hidden;min-width:120px}
+.pbar i{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:6px;transition:width .3s}
+.task{display:grid;grid-template-columns:1fr 160px 110px 96px;gap:12px;align-items:center;
+padding:10px 12px;border-bottom:1px solid var(--line);font-size:13px}
+.task:last-child{border-bottom:none}
+.task .name{font-weight:500}
+.task .meta{color:var(--dim);font-size:11px;margin-top:2px}
+.tbl{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:20px}
+.msg{margin:10px 0;padding:8px 12px;border-radius:8px;font-size:12px;display:none}
+.msg.show{display:block}
+.msg.ok{background:rgba(63,185,80,.12);color:var(--ok)}
+.msg.err{background:rgba(248,81,73,.12);color:var(--bad)}
+.inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.kv{font-size:12px;color:var(--dim)}
+.kv b{color:var(--fg);font-weight:600}
+details{margin-bottom:18px}
+summary{cursor:pointer;color:var(--dim);font-size:12px}
 </style>
 </head>
 <body>
+<div class="nav">
+  <button id="nav-pool" class="active" onclick="showPage('pool')">号池</button>
+  <button id="nav-welfare" onclick="showPage('welfare')">福利中心</button>
+  <button id="nav-billing" onclick="showPage('billing')">账单</button>
+</div>
+<div id="page-pool">
 <h1>sophteam2api · 号池</h1>
 <div class="sub">策略 <span id="strategy">-</span> · 每次改动即时落盘</div>
 
@@ -66,6 +92,100 @@ button.primary{background:var(--accent);color:#08111f;border-color:var(--accent)
 <h1 style="margin-top:24px">模型授权矩阵</h1>
 <div class="sub">仅统计成功调用过的模型；被 403 标记的已剔除</div>
 <div class="matrix" id="matrix"></div>
+</div>
+
+<div id="page-welfare" style="display:none">
+<h1>福利中心</h1>
+<div class="sub" id="wf-sub">签到 · 每日任务 · 邀请奖励</div>
+
+<div class="bar">
+  <button class="primary" onclick="wfDaily()">一键日常（签到+领取）</button>
+  <button onclick="wfCheckIn()">签到</button>
+  <button onclick="wfClaimAll()">领取全部</button>
+  <button onclick="refreshWelfare()">刷新</button>
+  <span class="kv" id="wf-sched"></span>
+</div>
+
+<div class="msg" id="wf-msg"></div>
+
+<div class="cards" id="wf-cards"></div>
+
+<h1 style="margin-top:20px;font-size:15px">今日任务</h1>
+<div class="tbl" id="wf-tasks"></div>
+
+<h1 style="margin-top:4px;font-size:15px">交互会话</h1>
+<div class="sub">按真实墙钟完成「使用 bot 交互」类任务：每拍先发起一次真实模型调用，
+成功才计入可上报时长，累计上报永不超过启动至今的真实秒数。</div>
+<div class="inline">
+  <select id="wf-minutes">
+    <option value="3">3 分钟（+30K）</option>
+    <option value="10">10 分钟（+150K）</option>
+    <option value="30">30 分钟（+600K）</option>
+  </select>
+  <input id="wf-model" placeholder="模型" size="14">
+  <button class="primary" onclick="wfInteract('start')">开始</button>
+  <button onclick="wfInteract('stop')">停止</button>
+  <span class="kv" id="wf-interact"></span>
+</div>
+
+<h1 style="margin-top:16px;font-size:15px">邀请</h1>
+<div class="tbl">
+  <div class="task" style="grid-template-columns:1fr 1fr">
+    <div><div class="name">我的邀请码</div><div class="meta" id="wf-invite-code">-</div></div>
+    <div><div class="name">邀请链接</div><div class="meta" id="wf-invite-link">-</div></div>
+  </div>
+  <div class="task" style="grid-template-columns:repeat(4,1fr)">
+    <div><div class="name" id="wf-inv-total">-</div><div class="meta">累计邀请</div></div>
+    <div><div class="name" id="wf-inv-month">-</div><div class="meta">本月邀请</div></div>
+    <div><div class="name" id="wf-inv-recharge">-</div><div class="meta">付费人数</div></div>
+    <div><div class="name" id="wf-inv-reward">-</div><div class="meta">奖励金</div></div>
+  </div>
+</div>
+<div class="inline">
+  <input id="wf-bind-code" placeholder="邀请码（绑定不可逆）" size="20">
+  <button onclick="wfBind()">绑定</button>
+  <span class="kv" id="wf-bind-status"></span>
+</div>
+
+<details>
+  <summary>会话凭证（Web 会话 token / refresh token）</summary>
+  <div class="inline" style="margin-top:10px">
+    <input id="wf-access" placeholder="access_token" size="48">
+    <input id="wf-refresh" placeholder="refresh_token" size="36">
+    <button onclick="wfSetSession()">保存并校验</button>
+  </div>
+  <div class="kv">凭证仅存于服务端 data/welfare.json（0600），刷新后自动轮换并回写。</div>
+</details>
+</div>
+
+<div id="page-billing" style="display:none">
+<h1>账单与用量</h1>
+<div class="sub">数据来自 SophNet 平台侧接口（只读），凭证复用福利中心的 Web 会话</div>
+
+<div class="msg" id="bl-msg"></div>
+
+<h1 style="margin-top:16px;font-size:15px">组织余额</h1>
+<div class="cards" id="bl-cards"></div>
+<div class="inline" style="margin-top:8px">
+  <button onclick="loadBilling()">刷新余额</button>
+  <span class="kv" id="bl-session"></span>
+</div>
+
+<h1 style="margin-top:24px;font-size:15px">用量统计</h1>
+<div class="inline">
+  <select id="bl-kind" onchange="loadUsage(this.value)">
+    <option value="stats">汇总 stats</option>
+    <option value="models">按模型 models</option>
+    <option value="apikeys">按密钥 apikeys</option>
+    <option value="members">按成员 members</option>
+    <option value="detail">明细 detail</option>
+  </select>
+  <input id="bl-pagesize" placeholder="每页条数" size="8" value="20">
+  <button onclick="loadUsage()">查询</button>
+  <span class="kv" id="bl-usage-meta"></span>
+</div>
+<div class="tbl" id="bl-usage" style="margin-top:12px"></div>
+</div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -153,6 +273,292 @@ async function testAcct(id) {
   refresh();
 }
 async function setStrategy(v) { await api('/strategy', {method: 'POST', body: JSON.stringify({strategy: v})}); refresh(); }
+
+// ---------------- 福利中心 ----------------
+let welfareTimer = null;
+
+function showPage(p) {
+  ['pool', 'welfare', 'billing'].forEach(k => {
+    const el = $('#page-' + k), nav = $('#nav-' + k);
+    if (el) el.style.display = p === k ? '' : 'none';
+    if (nav) nav.classList.toggle('active', p === k);
+  });
+  if (p === 'welfare') refreshWelfare();
+  if (p === 'billing') { loadBilling(); loadUsage(); }
+}
+
+// ---------------- 账单与用量 ----------------
+function blMsg(text, kind) {
+  const el = $('#bl-msg');
+  el.textContent = text || '';
+  el.className = 'msg' + (kind ? ' ' + kind : '');
+  el.style.display = text ? '' : 'none';
+}
+
+async function loadBilling() {
+  blMsg('');
+  const r = await api('/billing');
+  const cards = $('#bl-cards');
+  if (!r.ok) {
+    cards.innerHTML = '';
+    $('#bl-session').textContent = '';
+    blMsg(r.reason || '余额不可用', 'warn');
+    return;
+  }
+  const b = r.balance;
+  const fmt = v => (typeof v === 'number' ? v.toFixed(2) : '-');
+  cards.innerHTML = [
+    ['可用余额', fmt(b.current_balance)],
+    ['其中赠金', fmt(b.current_gift_balance)],
+    ['非赠金余额', fmt(b.current_balance_without_gift)],
+    ['当前欠费', fmt(b.current_debt)],
+    ['授信额度', fmt(b.credit_limit)],
+    ['告警阈值', fmt(b.balance_threshold)],
+  ].map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="k">${k}</div></div>`).join('');
+
+  const s = r.session || {};
+  $('#bl-session').textContent = s.expires_at ? ('会话到期 ' + s.expires_at) : '';
+  if (b.credit_limit_scope) {
+    blMsg(`授信范围 ${b.credit_limit_scope}` + (b.current_balance_without_gift <= 0
+      ? ' · 非赠金余额为 0，普通 API Key 调用会返回 20109 余额不足' : ''), 'warn');
+  }
+}
+
+function renderRows(list) {
+  if (!Array.isArray(list) || !list.length) return '<div class="kv">暂无数据</div>';
+  const cols = [...new Set(list.flatMap(o => Object.keys(o || {})))].slice(0, 8);
+  const head = cols.map(c => `<th>${c}</th>`).join('');
+  const body = list.slice(0, 50).map(o => '<tr>' + cols.map(c => {
+    const v = o ? o[c] : '';
+    return `<td>${v === null || v === undefined ? '-' : (typeof v === 'object' ? JSON.stringify(v) : String(v))}</td>`;
+  }).join('') + '</tr>').join('');
+  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+async function loadUsage(kind) {
+  const k = kind || $('#bl-kind').value;
+  const ps = $('#bl-pagesize').value || '20';
+  $('#bl-usage-meta').textContent = '加载中…';
+  const r = await api(`/usage?kind=${encodeURIComponent(k)}&pageNum=1&pageSize=${encodeURIComponent(ps)}`);
+  if (!r.ok) {
+    $('#bl-usage').innerHTML = '';
+    $('#bl-usage-meta').textContent = '';
+    blMsg(r.reason || '用量不可用', 'warn');
+    return;
+  }
+  const d = r.data;
+  const list = Array.isArray(d) ? d : (d && Array.isArray(d.content) ? d.content : []);
+  const total = (d && d.page && (d.page.total ?? d.page.totalElements)) ?? (Array.isArray(d) ? d.length : list.length);
+  $('#bl-usage-meta').textContent = `共 ${total} 条`;
+  $('#bl-usage').innerHTML = renderRows(list);
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+function fmt(n) { return (n == null ? 0 : n).toLocaleString('en-US'); }
+function mmss(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m + '分' + String(s).padStart(2, '0') + '秒';
+}
+function wfMsg(text, ok) {
+  const el = $('#wf-msg');
+  el.textContent = text || '';
+  el.className = 'msg show ' + (ok ? 'ok' : 'err');
+  if (ok) setTimeout(() => { el.className = 'msg'; }, 4000);
+}
+
+async function wfApi(path, opts = {}) {
+  opts.headers = Object.assign(
+    {'Authorization': 'Bearer ' + ensureKey()}, opts.headers || {}, {'Content-Type': 'application/json'});
+  const r = await fetch('/admin' + path, opts);
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  return {ok: r.ok, status: r.status, data};
+}
+
+function wfErr(res) {
+  const d = res.data || {};
+  let msg = d.error || ('请求失败 HTTP ' + res.status);
+  if (d.code) msg += ' [' + d.code + ']';
+  if (d.request_id) msg += ' · ' + d.request_id;
+  return msg;
+}
+
+async function refreshWelfare() {
+  clearTimeout(welfareTimer);
+  const r = await wfApi('/welfare');
+  if (!r.ok) {
+    wfMsg(wfErr(r), false);
+    $('#wf-cards').innerHTML = '';
+    $('#wf-tasks').innerHTML = '<div class="task"><div class="sub">会话凭证未配置或已失效</div></div>';
+    return;
+  }
+  renderWelfare(r.data);
+  loadInvite();
+  const s = r.data.interact;
+  if (s && s.status === 'running') welfareTimer = setTimeout(pollInteract, 5000);
+}
+
+function renderWelfare(d) {
+  const s = d.snapshot || {}, q = d.quota || {}, sch = d.scheduler || {};
+  $('#wf-sub').textContent = '模型 ' + (d.model || '-') + ' · 今日交互 ' +
+    fmt(q.today_total) + '/' + fmt(q.daily_limit) + ' 秒';
+  $('#wf-sched').textContent = '自动签到 ' +
+    (sch.auto_check_in ? ('每天 ' + String(sch.check_in_hour).padStart(2, '0') + ':00') : '关闭') +
+    ' · 每 ' + Math.round((sch.claim_interval_sec || 0) / 60) + ' 分钟自动领取' +
+    ' · 累计领取 ' + fmt(sch.claimed_total);
+  if (!$('#wf-model').value) $('#wf-model').value = d.model || '';
+
+  $('#wf-cards').innerHTML = [
+    ['Token 余额', fmt(s.balance)],
+    ['连续签到', (s.continuous_days || 0) + ' 天'],
+    ['今日签到', s.today_checked_in ? '已完成' : '未签到'],
+    ['今日可得', fmt((s.today_reward || 0) + (s.today_milestone || 0))],
+    ['累计领取', fmt(sch.claimed_total)],
+  ].map(([k, v]) => `<div class="card"><div class="n">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+
+  const rows = (s.tasks || []).map(t => {
+    const pct = t.threshold > 0 ? Math.min(100, Math.round(t.progress * 100 / t.threshold)) : 0;
+    const mine = t.type === 'RECHARGE'
+      ? '¥' + (t.progress / 100) + ' / ¥' + (t.threshold / 100)
+      : mmss(t.progress) + ' / ' + mmss(t.threshold);
+    let btn;
+    if (t.rewarded) btn = '<button disabled>已领取</button>';
+    else if (t.completed) btn = `<button class="primary" onclick="wfClaimOne('${esc(t.key)}')">领取</button>`;
+    else if (t.type === 'RECHARGE') btn = '<button onclick="wfRechargeTip()">去充值</button>';
+    else btn = `<button onclick="wfQuick(${Math.ceil(t.threshold / 60)})">去完成</button>`;
+    return `<div class="task">
+      <div><div class="name">${esc(t.name)}</div>
+           <div class="meta">${esc(mine)} · 奖励 ${fmt(t.reward_tokens)} tokens</div></div>
+      <div class="pbar"><i style="width:${pct}%"></i></div>
+      <div class="kv">${pct}%</div>
+      <div>${btn}</div>
+    </div>`;
+  }).join('');
+  $('#wf-tasks').innerHTML = rows || '<div class="task"><div class="sub">暂无任务</div></div>';
+  renderInteract(d.interact);
+}
+
+function renderInteract(s) {
+  const el = $('#wf-interact');
+  if (!s) { el.textContent = '未开始'; return; }
+  const label = {running: '进行中', done: '已完成', stopped: '已停止',
+                 interrupted: '已中断', failed: '失败', quota_exhausted: '日上限用尽'}[s.status] || s.status;
+  let txt = label + ' · 已上报 ' + mmss(s.reported_sec) + ' / ' + mmss(s.target_sec) +
+            ' · 真实调用 ' + s.chats + ' 次';
+  if (s.chat_fails) txt += ' · 失败 ' + s.chat_fails + ' 次';
+  if (s.last_error) txt += ' · ' + s.last_error;
+  el.textContent = txt;
+}
+
+async function pollInteract() {
+  clearTimeout(welfareTimer);
+  const r = await wfApi('/welfare/interact');
+  if (!r.ok) return;
+  const s = r.data.session;
+  renderInteract(s);
+  if (s && s.status === 'running') welfareTimer = setTimeout(pollInteract, 5000);
+  else setTimeout(refreshWelfare, 600);
+}
+
+async function loadInvite() {
+  const r = await wfApi('/welfare/invite?page=1&size=10');
+  if (!r.ok) return;
+  const d = r.data || {};
+  const code = d.code || {}, st = d.stats || {}, bind = d.bind || {};
+  $('#wf-invite-code').textContent = code.code || '-';
+  $('#wf-invite-link').textContent = code.url || '-';
+  $('#wf-inv-total').textContent = fmt(st.total_count);
+  $('#wf-inv-month').textContent = fmt(st.month_count);
+  $('#wf-inv-recharge').textContent = fmt(st.recharge_count);
+  $('#wf-inv-reward').textContent = '¥' + (st.current_reward || 0);
+  $('#wf-bind-status').textContent = bind.bound ? ('已绑定 ' + (bind.code || '')) : '未绑定邀请码';
+}
+
+async function wfCheckIn() {
+  const r = await wfApi('/welfare/checkin', {method: 'POST', body: '{}'});
+  if (!r.ok) return wfMsg(wfErr(r), false);
+  const o = r.data.outcome || {};
+  wfMsg(o.already ? '今日已签到' : ('签到成功 +' + fmt((o.result || {}).total_reward) + ' tokens'), true);
+  refreshWelfare();
+}
+
+async function wfClaimAll() {
+  const r = await wfApi('/welfare/claim', {method: 'POST', body: '{}'});
+  if (!r.ok) return wfMsg(wfErr(r), false);
+  const list = r.data.claimed || [];
+  const gained = list.filter(c => c.ok).reduce((a, c) => a + (c.tokens || 0), 0);
+  wfMsg(list.length ? ('领取 ' + list.filter(c => c.ok).length + ' 项，+' + fmt(gained) + ' tokens')
+                    : '没有可领取的奖励', true);
+  refreshWelfare();
+}
+
+async function wfClaimOne(key) {
+  const r = await wfApi('/welfare/claim', {method: 'POST', body: JSON.stringify({task_key: key})});
+  if (!r.ok) return wfMsg(wfErr(r), false);
+  const c = (r.data.claimed || [])[0] || {};
+  wfMsg(c.ok ? ('领取成功 +' + fmt(c.tokens) + ' tokens') : (c.message || '领取失败'), !!c.ok);
+  refreshWelfare();
+}
+
+async function wfDaily() {
+  const r = await wfApi('/welfare/daily', {method: 'POST', body: '{}'});
+  if (!r.ok) return wfMsg(wfErr(r), false);
+  const o = r.data.outcome || {};
+  const gained = (o.claimed || []).filter(c => c.ok).reduce((a, c) => a + (c.tokens || 0), 0);
+  let msg = '日常完成：' + ((o.check_in || {}).already ? '今日已签到' : '已签到');
+  if (gained) msg += ' · 领取 +' + fmt(gained) + ' tokens';
+  wfMsg(o.errors && o.errors.length ? msg + ' · ' + o.errors.join('; ') : msg, !(o.errors || []).length);
+  refreshWelfare();
+}
+
+async function wfInteract(action) {
+  if (action === 'stop') {
+    const r = await wfApi('/welfare/interact', {method: 'POST', body: JSON.stringify({action: 'stop'})});
+    if (!r.ok) wfMsg(wfErr(r), false);
+    pollInteract();
+    return;
+  }
+  const minutes = +$('#wf-minutes').value;
+  if (!confirm('将真实调用模型约 ' + minutes + ' 分钟（每 15 秒一次），确认开始？')) return;
+  const r = await wfApi('/welfare/interact', {method: 'POST',
+    body: JSON.stringify({minutes, model: $('#wf-model').value.trim()})});
+  if (!r.ok) return wfMsg(wfErr(r), false);
+  wfMsg('交互会话已启动', true);
+  pollInteract();
+}
+
+function wfQuick(minutes) {
+  $('#wf-minutes').value = String(minutes);
+  wfInteract('start');
+}
+
+function wfRechargeTip() {
+  wfMsg('充值任务需在官网真实支付，服务端只负责检测完成并领取奖励', true);
+}
+
+async function wfBind() {
+  const code = $('#wf-bind-code').value.trim();
+  if (!code) return;
+  if (!confirm('绑定邀请码 ' + code + ' 不可撤销，确认？')) return;
+  const r = await wfApi('/welfare/invite/bind', {method: 'POST', body: JSON.stringify({code, confirm: true})});
+  if (!r.ok) return wfMsg(wfErr(r), false);
+  wfMsg('绑定成功', true);
+  loadInvite();
+}
+
+async function wfSetSession() {
+  const body = JSON.stringify({access_token: $('#wf-access').value.trim(),
+                               refresh_token: $('#wf-refresh').value.trim()});
+  const r = await wfApi('/welfare/session', {method: 'POST', body});
+  if (!r.ok) return wfMsg(wfErr(r), false);
+  $('#wf-access').value = ''; $('#wf-refresh').value = '';
+  wfMsg('凭证已保存并通过校验', true);
+  refreshWelfare();
+}
 
 refresh();
 </script>

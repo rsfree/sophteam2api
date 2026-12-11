@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
+	"github.com/rsfree/sophteam2api/internal/welfare"
 )
 
 // Server 管理面。
@@ -19,6 +22,9 @@ type Server struct {
 	Upstream  string
 	Client    *http.Client
 	StartedAt time.Time
+	Welfare   *welfare.Service
+	// Platform 平台侧只读客户端（余额 / 用量），会话凭证复用 Welfare
+	Platform *platform.Client
 }
 
 // Register 挂载全部管理路由。
@@ -34,6 +40,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/accounts/{id}/test", s.testAccount)
 	mux.HandleFunc("POST /admin/strategy", s.setStrategy)
 	mux.HandleFunc("GET /admin/models", s.models)
+	mux.HandleFunc("GET /admin/billing", s.billing)
+	mux.HandleFunc("GET /admin/usage", s.usage)
+	s.registerWelfare(mux)
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -272,4 +281,66 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// billing 返回组织余额；未配置平台凭据时给出明确原因而不是 500。
+func (s *Server) billing(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	if s.Platform == nil || !s.Platform.Configured() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     false,
+			"reason": "未配置平台凭据（SOPHTEAM_PLATFORM_TOKEN / SOPHTEAM_ORG_ID）",
+		})
+		return
+	}
+	bal, err := s.Platform.Balance(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": err.Error()})
+		return
+	}
+	payload := map[string]any{"ok": true, "balance": bal}
+	if s.Welfare != nil {
+		if ac, rf, exp := s.Welfare.Client().Tokens(); true {
+			sess := map[string]any{"has_access": ac != "", "has_refresh": rf != ""}
+			if !exp.IsZero() {
+				sess["expires_at"] = exp.Format(time.RFC3339)
+			}
+			payload["session"] = sess
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// usage 透传平台用量维度（stats / models / apikeys / members / detail）。
+func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	if s.Platform == nil || !s.Platform.Configured() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     false,
+			"reason": "未配置平台凭据（SOPHTEAM_PLATFORM_TOKEN / SOPHTEAM_ORG_ID）",
+		})
+		return
+	}
+	kind := r.URL.Query().Get("kind")
+	if kind == "" {
+		kind = "stats"
+	}
+	extra := url.Values{}
+	for _, k := range []string{"pageNum", "pageSize", "startTime", "endTime"} {
+		if v := r.URL.Query().Get(k); v != "" {
+			extra.Set(k, v)
+		}
+	}
+	raw, err := s.Platform.Usage(r.Context(), kind, extra)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": kind, "data": raw})
 }

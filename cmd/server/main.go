@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -16,8 +18,10 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/api"
+	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/proxy"
+	"github.com/rsfree/sophteam2api/internal/welfare"
 )
 
 // version 由构建时注入：-ldflags "-X main.version=vX.Y.Z"
@@ -37,6 +41,16 @@ type config struct {
 	Port        int
 	Timeout     time.Duration
 	PoolCfg     pool.Config
+
+	// 福利中心
+	SessionToken    string
+	RefreshToken    string
+	WelfareState    string
+	WelfareAuto     bool
+	WelfareHour     int
+	WelfareClaimMin int
+	WelfareModel    string
+	OrgID           string
 }
 
 func main() {
@@ -57,6 +71,30 @@ func main() {
 	}
 
 	handler := proxy.New(p, cfg.Upstream, cfg.LocalKey, cfg.Allowlist, cfg.MaxRetry, cfg.Timeout)
+
+	// 福利中心：签到 / 任务 / 邀请 / 交互会话。
+	// 交互会话执行器走号池真实调用，确保上报的每一秒都对应一次成功的模型请求。
+	welfareSvc := welfare.New(welfare.Config{
+		Base:          strings.TrimSuffix(cfg.Upstream, "/api/open-apis"),
+		HTTP:          &http.Client{Timeout: 30 * time.Second},
+		Model:         cfg.WelfareModel,
+		AutoCheckIn:   cfg.WelfareAuto,
+		CheckInHour:   cfg.WelfareHour,
+		AutoClaim:     cfg.WelfareAuto,
+		ClaimInterval: time.Duration(cfg.WelfareClaimMin) * time.Minute,
+		Logf:          log.Printf,
+	}, newChatFunc(p, cfg.Upstream, cfg.WelfareModel), cfg.WelfareState)
+	if err := welfareSvc.Load(); err != nil {
+		log.Printf("[welfare] 读取状态失败: %v", err)
+	}
+	if cfg.SessionToken != "" || cfg.RefreshToken != "" {
+		welfareSvc.Client().SetTokens(cfg.SessionToken, cfg.RefreshToken, time.Time{})
+	}
+
+	// 平台只读能力（余额/用量）借道福利中心的会话：
+	// refresh token 一次性轮换，两处独立续期会互相作废。
+	platformSrv := &platform.Client{OrgID: cfg.OrgID, Fetch: welfareSvc.Client().GetRaw}
+
 	apiSrv := &api.Server{
 		Pool:      p,
 		AdminKey:  cfg.AdminKey,
@@ -64,6 +102,8 @@ func main() {
 		Upstream:  cfg.Upstream,
 		Client:    &http.Client{Timeout: 60 * time.Second},
 		StartedAt: time.Now(),
+		Welfare:   welfareSvc,
+		Platform:  platformSrv,
 	}
 
 	mux := http.NewServeMux()
@@ -113,6 +153,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	go welfareSvc.RunScheduler(ctx)
+
 	go func() {
 		log.Printf("sophteam2api 监听 http://%s（上游 %s，账号 %d）", addr, cfg.Upstream, len(p.All()))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -126,6 +168,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	welfareSvc.Stop()
 	if err := p.Save(true); err != nil {
 		log.Printf("[pool] 退出前落盘失败: %v", err)
 	}
@@ -146,6 +189,15 @@ func loadConfig() config {
 		Port:        envInt("SOPHTEAM_PORT", 8788),
 		Timeout:     time.Duration(envInt("SOPHTEAM_TIMEOUT", 600)) * time.Second,
 		Allowlist:   envSet("SOPHTEAM_MODEL_ALLOWLIST"),
+
+		SessionToken:    envOr("SOPHTEAM_SESSION_TOKEN", ""),
+		RefreshToken:    envOr("SOPHTEAM_REFRESH_TOKEN", ""),
+		WelfareState:    envOr("SOPHTEAM_WELFARE_STATE", "data/welfare.json"),
+		WelfareAuto:     envBool("SOPHTEAM_WELFARE_AUTO", true),
+		WelfareHour:     envInt("SOPHTEAM_WELFARE_CHECKIN_HOUR", 9),
+		WelfareClaimMin: envInt("SOPHTEAM_WELFARE_CLAIM_MINUTES", 30),
+		WelfareModel:    envOr("SOPHTEAM_WELFARE_MODEL", "GLM-5.2"),
+		OrgID:           envOr("SOPHTEAM_ORG_ID", ""),
 	}
 
 	pc := pool.DefaultConfig()
@@ -198,6 +250,84 @@ func envInt(key string, def int) int {
 		}
 	}
 	return def
+}
+
+func envBool(key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	return def
+}
+
+// newChatFunc 构造交互会话的真实执行器：从号池取号并真实调用一次 chat/completions。
+// 失败回写号池状态（冷却/熔断/模型台账），与推理链路同一套口径——
+// 这样「交互会话」产生的用量是真实计费调用，而非伪造的上报。
+func newChatFunc(p *pool.Pool, upstream, defaultModel string) welfare.ChatFunc {
+	client := &http.Client{Timeout: 120 * time.Second}
+	return func(ctx context.Context, prompt string) error {
+		model := defaultModel
+		if model == "" {
+			model = "GLM-5.2"
+		}
+		a := p.Pick(model, nil)
+		if a == nil {
+			return fmt.Errorf("号池没有可用于 %s 的账号", model)
+		}
+		if !p.Acquire(a) {
+			return fmt.Errorf("账号 %s 并发已满", a.ID)
+		}
+		defer p.Release(a)
+
+		payload, _ := json.Marshal(map[string]any{
+			"model":      model,
+			"messages":   []map[string]string{{"role": "user", "content": prompt}},
+			"max_tokens": 32,
+			"stream":     false,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			upstream+"/v1/chat/completions", strings.NewReader(string(payload)))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+a.APIKey)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode != http.StatusOK {
+			p.NoteError(a, model, resp.StatusCode, string(body))
+			return fmt.Errorf("上游 %d: %s", resp.StatusCode, truncateStr(string(body), 160))
+		}
+		var doc struct {
+			Usage struct {
+				PromptTokens     int64 `json:"prompt_tokens"`
+				CompletionTokens int64 `json:"completion_tokens"`
+				TotalTokens      int64 `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		_ = json.Unmarshal(body, &doc)
+		p.NoteSuccess(a, model, pool.Usage{
+			PromptTokens:     doc.Usage.PromptTokens,
+			CompletionTokens: doc.Usage.CompletionTokens,
+			TotalTokens:      doc.Usage.TotalTokens,
+		})
+		return nil
+	}
+}
+
+func truncateStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 func envSet(key string) map[string]bool {

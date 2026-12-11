@@ -1,0 +1,109 @@
+// Package platform 访问 SophNet 平台侧接口（组织余额、用量统计）。
+//
+// 边界：平台接口只认 Web 会话 JWT，不接受 stkp 密钥。
+//
+//	GET /api/orgs/{orgId}/balance
+//	GET /api/usages/{stats,models,apikeys,members,detail}?orgId=
+//
+// 凭证不在此维护 —— refresh token 是**一次性轮换**的，若本包独立续期会与
+// 福利中心互相作废对方 token。故通过 Fetcher 借道 welfare.Client 的唯一会话。
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+)
+
+// Fetcher 发起一次已鉴权的平台 GET，返回 envelope 中的 result。
+type Fetcher func(ctx context.Context, path string, q url.Values) (json.RawMessage, error)
+
+// Balance 组织余额。
+type Balance struct {
+	CurrentBalance            float64 `json:"current_balance"`
+	CurrentBalanceWithoutGift float64 `json:"current_balance_without_gift"`
+	CurrentGiftBalance        float64 `json:"current_gift_balance"`
+	CurrentDebt               float64 `json:"current_debt"`
+	BalanceThreshold          float64 `json:"balance_threshold"`
+	CreditLimit               float64 `json:"credit_limit"`
+	CreditLimitScope          string  `json:"credit_limit_scope"`
+	CreditLimitLocked         bool    `json:"credit_limit_locked"`
+}
+
+// Client 平台只读客户端。
+type Client struct {
+	OrgID string
+	Fetch Fetcher
+}
+
+// Configured 是否可用。
+func (c *Client) Configured() bool {
+	return c != nil && c.OrgID != "" && c.Fetch != nil
+}
+
+// Balance 查询组织余额。
+func (c *Client) Balance(ctx context.Context) (*Balance, error) {
+	if !c.Configured() {
+		return nil, fmt.Errorf("未配置组织 id 或会话凭据")
+	}
+	raw, err := c.Fetch(ctx, "/api/orgs/"+c.OrgID+"/balance", nil)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		CurrentBalance            float64 `json:"currentBalance"`
+		CurrentBalanceWithoutGift float64 `json:"currentBalanceWithoutGift"`
+		CurrentGiftBalance        float64 `json:"currentGiftBalance"`
+		CurrentDebt               float64 `json:"currentDebt"`
+		BalanceThreshold          float64 `json:"balanceThreshold"`
+		CreditLimit               float64 `json:"creditLimit"`
+		CreditLimitScope          string  `json:"creditLimitScope"`
+		CreditLimitLocked         bool    `json:"creditLimitLocked"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, fmt.Errorf("余额响应无法解析: %w", err)
+	}
+	return &Balance{
+		CurrentBalance:            r.CurrentBalance,
+		CurrentBalanceWithoutGift: r.CurrentBalanceWithoutGift,
+		CurrentGiftBalance:        r.CurrentGiftBalance,
+		CurrentDebt:               r.CurrentDebt,
+		BalanceThreshold:          r.BalanceThreshold,
+		CreditLimit:               r.CreditLimit,
+		CreditLimitScope:          r.CreditLimitScope,
+		CreditLimitLocked:         r.CreditLimitLocked,
+	}, nil
+}
+
+// usagePaths 允许的用量维度。
+var usagePaths = map[string]string{
+	"stats":   "/api/usages/stats",
+	"models":  "/api/usages/models",
+	"apikeys": "/api/usages/apikeys",
+	"members": "/api/usages/members",
+	"detail":  "/api/usages/detail",
+}
+
+// UsageKinds 返回支持的维度名（供面板渲染）。
+func UsageKinds() []string {
+	return []string{"stats", "models", "apikeys", "members", "detail"}
+}
+
+// Usage 查询某个用量维度，原样返回 result（各维度结构差异较大）。
+func (c *Client) Usage(ctx context.Context, kind string, extra url.Values) (json.RawMessage, error) {
+	if !c.Configured() {
+		return nil, fmt.Errorf("未配置组织 id 或会话凭据")
+	}
+	path, ok := usagePaths[kind]
+	if !ok {
+		return nil, fmt.Errorf("未知用量维度 %q", kind)
+	}
+	q := url.Values{"orgId": {c.OrgID}}
+	for k, vs := range extra {
+		for _, v := range vs {
+			q.Add(k, v)
+		}
+	}
+	return c.Fetch(ctx, path, q)
+}

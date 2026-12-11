@@ -16,6 +16,12 @@ services:
     image: sophteam2api:0.1.0
     restart: unless-stopped
     env_file: .env
+    environment:
+      # 容器内必须监听 0.0.0.0，否则 docker 端口映射无法转发；
+      # 公网暴露面由宿主的 127.0.0.1:39430 绑定控制，与此处不冲突。
+      SOPHTEAM_HOST: "0.0.0.0"
+      SOPHTEAM_PORT: "8788"
+      SOPHTEAM_STATE_FILE: /app/data/pool.json
     ports:
       - "127.0.0.1:39430:8788"
     volumes:
