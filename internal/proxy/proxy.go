@@ -192,7 +192,7 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 
 		// 基址按账号取：同一请求换号时，目标入口可能随账号切换。
 		target := h.baseFor(acct) + r.URL.Path + querySuffix
-		resp, err := h.roundTrip(r, target, body, acct)
+		resp, release, err := h.roundTrip(r, target, body, acct)
 		if err != nil {
 			h.Pool.Release(acct)
 			h.Pool.NoteError(acct, model, http.StatusBadGateway, err.Error())
@@ -204,6 +204,7 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 		if resp.StatusCode >= 400 {
 			payload, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			release()
 			h.Pool.Release(acct)
 			act := h.Pool.NoteError(acct, model, resp.StatusCode, string(payload))
 			tried[acct.ID] = true
@@ -243,6 +244,7 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			_ = resp.Body.Close()
+			release()
 			h.Pool.Release(acct)
 			h.Pool.NoteSuccess(acct, model, pool.Usage{})
 			return
@@ -250,6 +252,7 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 
 		payload, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		release()
 		h.Pool.Release(acct)
 		h.Pool.NoteSuccess(acct, model, parseUsage(payload))
 		copyHeaders(w.Header(), resp.Header)
@@ -261,12 +264,19 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusServiceUnavailable, "号池暂无可用账号承接该模型", "pool_exhausted")
 }
 
-func (h *Handler) roundTrip(r *http.Request, target string, body []byte, acct *pool.Account) (*http.Response, error) {
+// roundTrip 发出上游请求。
+//
+// 返回的 release 必须由调用方在**读完 body 之后**调用，不能在这里 defer：
+// 该函数只负责拿到响应头，body 是后面才读的。在此处 defer cancel 会在
+// 返回瞬间切断 context，流式响应读到 TCP 缓冲耗尽就中断——非流式因为响应小、
+// 一次性落在缓冲里，看起来是正常的。
+func (h *Handler) roundTrip(r *http.Request, target string, body []byte, acct *pool.Account) (*http.Response, func(), error) {
 	ctx := r.Context()
+	release := func() {}
 	if h.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, h.Timeout)
-		defer cancel()
+		release = cancel
 	}
 	var rd io.Reader
 	if len(body) > 0 {
@@ -274,7 +284,8 @@ func (h *Handler) roundTrip(r *http.Request, target string, body []byte, acct *p
 	}
 	req, err := http.NewRequestWithContext(ctx, r.Method, target, rd)
 	if err != nil {
-		return nil, err
+		release()
+		return nil, func() {}, err
 	}
 	for k, vs := range r.Header {
 		lower := strings.ToLower(k)
@@ -286,7 +297,12 @@ func (h *Handler) roundTrip(r *http.Request, target string, body []byte, acct *p
 		}
 	}
 	req.Header.Set("Authorization", "Bearer "+acct.APIKey)
-	return h.Client.Do(req)
+	resp, err := h.Client.Do(req)
+	if err != nil {
+		release()
+		return nil, func() {}, err
+	}
+	return resp, release, nil
 }
 
 func parseModel(body []byte) string {
