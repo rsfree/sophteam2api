@@ -36,7 +36,11 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          # 本项目零第三方依赖（无 go.sum），显式关闭缓存以免 restore 报错
+          # 本项目零第三方依赖（无 go.sum），显式关闭缓存以免 restore 报错。
+          # 注意：只写注释不生效，必须有下面这行 cache: false（2026-12-11 实测，
+          # 缺它时 run 里会打 "Restore cache failed: Dependencies file is not found"
+          # 的告警，看着像构建有隐患）。
+          cache: false
 
       - name: Resolve version
         id: ver
