@@ -289,3 +289,17 @@ func fileMode(t *testing.T, path string) os.FileMode {
 	}
 	return st.Mode().Perm()
 }
+
+func TestWithUserCodeRewritesPath(t *testing.T) {
+	cases := []struct{ in, code, want string }{
+		{"https://sophnet.com/authorize.html", "ABCD-EFGH", "https://sophnet.com/sophcode/authorize.html?user_code=ABCD-EFGH"},
+		{"https://sophnet.com/sophcode/authorize.html", "ABCD-EFGH", "https://sophnet.com/sophcode/authorize.html?user_code=ABCD-EFGH"},
+		{"https://sophnet.com/other.html?x=1", "ABCD-EFGH", "https://sophnet.com/other.html?user_code=ABCD-EFGH&x=1"},
+		{"", "ABCD-EFGH", ""},
+	}
+	for _, c := range cases {
+		if got := withUserCode(c.in, c.code); got != c.want {
+			t.Errorf("withUserCode(%q) = %q，期望 %q", c.in, got, c.want)
+		}
+	}
+}

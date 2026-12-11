@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -263,15 +264,8 @@ func (s *Service) StartDevice(ctx context.Context) (*DeviceStart, error) {
 	uri := out.VerificationURIComplete
 	if uri == "" {
 		uri = out.VerificationURI
-		// 官方页面接受 ?user_code=，拼上省去手工输入。
-		if uri != "" && out.UserCode != "" {
-			sep := "?"
-			if strings.Contains(uri, "?") {
-				sep = "&"
-			}
-			uri += sep + "user_code=" + out.UserCode
-		}
 	}
+	uri = withUserCode(uri, out.UserCode)
 	return &DeviceStart{
 		DeviceCode:              out.DeviceCode,
 		UserCode:                out.UserCode,
@@ -728,4 +722,27 @@ func urlPathEscape(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// withUserCode 把设备码拼进授权页。
+//
+// 官方 CLI 会把 /authorize.html 改写成 /sophcode/authorize.html 再挂 user_code；
+// 直接访问旧路径只会落到 SPA 兜底页（标题不是「Codingplan 授权」）。
+func withUserCode(raw, code string) string {
+	if raw == "" {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if u.Path == "/authorize.html" {
+		u.Path = "/sophcode/authorize.html"
+	}
+	if code != "" {
+		q := u.Query()
+		q.Set("user_code", code)
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
