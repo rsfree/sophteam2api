@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/rsfree/sophteam2api/internal/upstream"
 )
 
 // stateFile 落盘格式。密钥明文存储于本地文件，权限 0600。
@@ -101,16 +103,36 @@ func (p *Pool) Save(force bool) error {
 }
 
 // BootstrapFromCSV 从逗号分隔的密钥串初始化；已存在的账号不覆盖运行时状态。
+//
+// 单条支持两种写法：
+//
+//	stkp-xxx                                 仅密钥，走全局上游
+//	3ae_xxx@https://api.sophnet.com          密钥@基址，走该账号专属入口
 func (p *Pool) BootstrapFromCSV(raw string) int {
 	n := 0
-	for _, k := range strings.Split(raw, ",") {
-		k = strings.TrimSpace(k)
-		if k == "" {
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
 			continue
 		}
-		if _, err := p.Add(k, "", nil, nil, nil); err == nil {
-			n++
+		key, base, hasBase := strings.Cut(item, "@")
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
 		}
+		if p.Get(IDFor(key)) != nil {
+			continue // 已入池：保留运行时状态与人工配置的入口
+		}
+		a, err := p.Add(key, "", nil, nil, nil)
+		if err != nil {
+			continue
+		}
+		if hasBase {
+			if b := strings.TrimSpace(base); b != "" {
+				p.SetMeta(a.ID, upstream.Normalize(b), "")
+			}
+		}
+		n++
 	}
 	if n > 0 {
 		p.mu.Lock()

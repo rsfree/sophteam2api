@@ -21,6 +21,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/proxy"
+	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
 )
 
@@ -28,19 +29,20 @@ import (
 var version = "dev"
 
 type config struct {
-	Upstream    string
-	APIKeys     string
-	LocalKey    string
-	AdminKey    string
-	StateFile   string
-	Strategy    string
-	MaxRetry    int
-	MaxInFlight int
-	Allowlist   map[string]bool
-	Host        string
-	Port        int
-	Timeout     time.Duration
-	PoolCfg     pool.Config
+	Upstream     string
+	PlatformBase string // 平台业务域（福利/余额），与推理入口解耦
+	APIKeys      string
+	LocalKey     string
+	AdminKey     string
+	StateFile    string
+	Strategy     string
+	MaxRetry     int
+	MaxInFlight  int
+	Allowlist    map[string]bool
+	Host         string
+	Port         int
+	Timeout      time.Duration
+	PoolCfg      pool.Config
 
 	// 福利中心
 	SessionToken    string
@@ -75,7 +77,7 @@ func main() {
 	// 福利中心：签到 / 任务 / 邀请 / 交互会话。
 	// 交互会话执行器走号池真实调用，确保上报的每一秒都对应一次成功的模型请求。
 	welfareSvc := welfare.New(welfare.Config{
-		Base:          strings.TrimSuffix(cfg.Upstream, "/api/open-apis"),
+		Base:          cfg.PlatformBase,
 		HTTP:          &http.Client{Timeout: 30 * time.Second},
 		Model:         cfg.WelfareModel,
 		AutoCheckIn:   cfg.WelfareAuto,
@@ -177,18 +179,19 @@ func main() {
 
 func loadConfig() config {
 	c := config{
-		Upstream:    envOr("SOPHTEAM_UPSTREAM", "https://www.sophnet.com/api/open-apis"),
-		APIKeys:     envOr("SOPHTEAM_API_KEYS", ""),
-		LocalKey:    envOr("SOPHTEAM_LOCAL_KEY", ""),
-		AdminKey:    envOr("SOPHTEAM_ADMIN_KEY", ""),
-		StateFile:   envOr("SOPHTEAM_STATE_FILE", "data/pool.json"),
-		Strategy:    envOr("SOPHTEAM_STRATEGY", pool.WeightedRandom),
-		MaxRetry:    envInt("SOPHTEAM_MAX_RETRY", 3),
-		MaxInFlight: envInt("SOPHTEAM_MAX_IN_FLIGHT", 8),
-		Host:        envOr("SOPHTEAM_HOST", "127.0.0.1"),
-		Port:        envInt("SOPHTEAM_PORT", 8788),
-		Timeout:     time.Duration(envInt("SOPHTEAM_TIMEOUT", 600)) * time.Second,
-		Allowlist:   envSet("SOPHTEAM_MODEL_ALLOWLIST"),
+		Upstream:     upstream.Normalize(envOr("SOPHTEAM_UPSTREAM", upstream.Default)),
+		PlatformBase: upstream.Normalize(envOr("SOPHTEAM_PLATFORM_BASE", welfare.DefaultBase)),
+		APIKeys:      envOr("SOPHTEAM_API_KEYS", ""),
+		LocalKey:     envOr("SOPHTEAM_LOCAL_KEY", ""),
+		AdminKey:     envOr("SOPHTEAM_ADMIN_KEY", ""),
+		StateFile:    envOr("SOPHTEAM_STATE_FILE", "data/pool.json"),
+		Strategy:     envOr("SOPHTEAM_STRATEGY", pool.WeightedRandom),
+		MaxRetry:     envInt("SOPHTEAM_MAX_RETRY", 3),
+		MaxInFlight:  envInt("SOPHTEAM_MAX_IN_FLIGHT", 8),
+		Host:         envOr("SOPHTEAM_HOST", "127.0.0.1"),
+		Port:         envInt("SOPHTEAM_PORT", 8788),
+		Timeout:      time.Duration(envInt("SOPHTEAM_TIMEOUT", 600)) * time.Second,
+		Allowlist:    envSet("SOPHTEAM_MODEL_ALLOWLIST"),
 
 		SessionToken:    envOr("SOPHTEAM_SESSION_TOKEN", ""),
 		RefreshToken:    envOr("SOPHTEAM_REFRESH_TOKEN", ""),
@@ -207,6 +210,7 @@ func loadConfig() config {
 	pc.SoftRate = time.Duration(envInt("SOPHTEAM_SOFT_RATE", int(pc.SoftRate.Seconds()))) * time.Second
 	pc.SoftRateMax = time.Duration(envInt("SOPHTEAM_SOFT_RATE_MAX", int(pc.SoftRateMax.Seconds()))) * time.Second
 	pc.ModelBlockTTL = time.Duration(envInt("SOPHTEAM_MODEL_BLOCK_TTL", int(pc.ModelBlockTTL.Seconds()))) * time.Second
+	pc.BalanceCooldown = time.Duration(envInt("SOPHTEAM_BALANCE_COOLDOWN", int(pc.BalanceCooldown.Seconds()))) * time.Second
 	c.PoolCfg = pc
 	return c
 }
@@ -266,7 +270,7 @@ func envBool(key string, def bool) bool {
 // newChatFunc 构造交互会话的真实执行器：从号池取号并真实调用一次 chat/completions。
 // 失败回写号池状态（冷却/熔断/模型台账），与推理链路同一套口径——
 // 这样「交互会话」产生的用量是真实计费调用，而非伪造的上报。
-func newChatFunc(p *pool.Pool, upstream, defaultModel string) welfare.ChatFunc {
+func newChatFunc(p *pool.Pool, upstreamBase, defaultModel string) welfare.ChatFunc {
 	client := &http.Client{Timeout: 120 * time.Second}
 	return func(ctx context.Context, prompt string) error {
 		model := defaultModel
@@ -289,7 +293,7 @@ func newChatFunc(p *pool.Pool, upstream, defaultModel string) welfare.ChatFunc {
 			"stream":     false,
 		})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-			upstream+"/v1/chat/completions", strings.NewReader(string(payload)))
+			a.Base(upstreamBase)+"/v1/chat/completions", strings.NewReader(string(payload)))
 		if err != nil {
 			return err
 		}

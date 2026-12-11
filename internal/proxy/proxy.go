@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/pool"
+	"github.com/rsfree/sophteam2api/internal/upstream"
 )
 
 // Handler 网关主处理器。
@@ -30,14 +31,14 @@ type Handler struct {
 	UpstreamErrors int64
 }
 
-// New 构造处理器。
-func New(p *pool.Pool, upstream, localKey string, allowlist map[string]bool, maxRetry int, timeout time.Duration) *Handler {
+// New 构造处理器。upstreamBase 可为完整端点或带 /v1 的 SDK 基址，内部统一归一化。
+func New(p *pool.Pool, upstreamBase, localKey string, allowlist map[string]bool, maxRetry int, timeout time.Duration) *Handler {
 	if maxRetry <= 0 {
 		maxRetry = 3
 	}
 	return &Handler{
 		Pool:      p,
-		Upstream:  strings.TrimRight(upstream, "/"),
+		Upstream:  upstream.Normalize(upstreamBase),
 		LocalKey:  localKey,
 		Allowlist: allowlist,
 		MaxRetry:  maxRetry,
@@ -81,6 +82,16 @@ func (h *Handler) Authorized(r *http.Request) bool {
 	return token == h.LocalKey
 }
 
+// baseFor 返回该账号实际使用的上游基址：账号自带入口优先，否则全局默认。
+// 两个门牌（api.sophnet.com / www.sophnet.com/api/open-apis）是同一 envoy 链路，
+// 允许按号分流（例如部分号走独立入口便于统计或绕开单入口限流）。
+func (h *Handler) baseFor(a *pool.Account) string {
+	if a == nil {
+		return h.Upstream
+	}
+	return a.Base(h.Upstream)
+}
+
 // ServeModels 代理 GET /v1/models，并附带号池实测矩阵。
 func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 	if !h.Authorized(r) {
@@ -92,7 +103,7 @@ func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "号池无可用账号", "pool_exhausted")
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, h.Upstream+"/v1/models", nil)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, h.baseFor(acct)+"/v1/models", nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), "internal")
 		return
@@ -154,9 +165,9 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := h.Upstream + r.URL.Path
+	querySuffix := ""
 	if r.URL.RawQuery != "" {
-		target += "?" + r.URL.RawQuery
+		querySuffix = "?" + r.URL.RawQuery
 	}
 
 	h.Requests++
@@ -179,6 +190,8 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// 基址按账号取：同一请求换号时，目标入口可能随账号切换。
+		target := h.baseFor(acct) + r.URL.Path + querySuffix
 		resp, err := h.roundTrip(r, target, body, acct)
 		if err != nil {
 			h.Pool.Release(acct)

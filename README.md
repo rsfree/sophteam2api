@@ -84,6 +84,9 @@ print(client.chat.completions.create(
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
 `SOPHTEAM_LOCAL_KEY` 留空则不做本地校验（仅建议回环场景）。
 
+上游入口与密钥类型见 [§9](#9-上游入口与密钥类型实测)：`api.sophnet.com/v1` 与
+`www.sophnet.com/api/open-apis/v1` 是同一链路的两个门牌，三类密钥协议一致、计费口径不同。
+
 ## 4. 号池
 
 多把 `stkp-` 密钥组成池，按状态机调度。
@@ -122,8 +125,9 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `SOPHTEAM_UPSTREAM` | `https://www.sophnet.com/api/open-apis` | 上游网关 |
-| `SOPHTEAM_API_KEYS` | 空 | 初始账号池，逗号分隔；已存在账号不覆盖运行时状态 |
+| `SOPHTEAM_UPSTREAM` | `https://www.sophnet.com/api/open-apis` | 上游网关；接受基址 / 带 `/v1` / 完整端点，启动时归一化 |
+| `SOPHTEAM_PLATFORM_BASE` | `https://www.sophnet.com` | 平台业务域（福利/余额），与推理入口解耦 |
+| `SOPHTEAM_API_KEYS` | 空 | 初始账号池，逗号分隔；单条可写 `key@https://api.sophnet.com` 指定入口 |
 | `SOPHTEAM_LOCAL_KEY` | 空 | 下游校验密钥；空 = 不校验 |
 | `SOPHTEAM_ADMIN_KEY` | 空 | 管理面密钥；空 = 回落 LOCAL_KEY |
 | `SOPHTEAM_STATE_FILE` | `data/pool.json` | 号池状态落盘（冷却/熔断/模型台账） |
@@ -132,6 +136,7 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_MAX_RETRY` | `3` | 单请求最多换几个账号 |
 | `SOPHTEAM_BREAKER_THRESHOLD` | `3` | 连续 5xx 触发熔断的阈值 |
 | `SOPHTEAM_SOFT_RATE` / `_MAX` | `60` / `7200` | 软冷却基数与上限（秒） |
+| `SOPHTEAM_BALANCE_COOLDOWN` | `1800` | 按量密钥 402 后的冷却（秒）；订阅密钥仍对齐次日 04:00 |
 | `SOPHTEAM_MODEL_BLOCK_TTL` | `86400` | 模型未开通的跳过时长（秒） |
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
@@ -166,3 +171,49 @@ commit message 含 `[skip release]` 时分支推送跳过发版；tag 推送不�
 - `/v1/models` 返回的是平台全量目录，与「该密钥实际可调用」的集合不一致。
   号池在响应里附 `_pool` 字段给出实测矩阵，以实际调用结果为准。
 - 未实现出口隔离与会话粘性（当前按请求轮换）。
+
+## 9. 上游入口与密钥类型（实测）
+
+### 9.1 两个门牌，一条链路
+
+| 入口 | 形态 | 说明 |
+|---|---|---|
+| `https://api.sophnet.com/v1` | 官方 API 域 | SDK / 第三方客户端常用基址 |
+| `https://www.sophnet.com/api/open-apis/v1` | 控制台同域 | 历史默认入口 |
+
+实测二者是同一条 envoy 链路（同一 `x-envoy-upstream-service-time`、同一 `x-real-ip`），
+`chat/completions`、`messages`（Anthropic）、`models` 行为一致。
+
+`SOPHTEAM_UPSTREAM` 接受三种写法并自动归一化：
+
+```
+https://api.sophnet.com                       # 基址
+https://api.sophnet.com/v1                    # SDK 基址
+https://api.sophnet.com/v1/chat/completions   # 完整端点
+```
+
+需要按号分流时，在账号池里写 `key@base`：
+
+```bash
+SOPHTEAM_API_KEYS='stkp-xxx@https://www.sophnet.com/api/open-apis,3ae_xxx@https://api.sophnet.com'
+```
+
+### 9.2 三类密钥
+
+| 类型 | 形态 | 计费 | 实测行为 | 402 处置 |
+|---|---|---|---|---|
+| CP Key | `stkp-…` | College Plan 订阅额度 | 目录 78 个模型，实测仅 `GLM-5.2` 放行，其余 `403 MODEL_NOT_IN_TOKEN_PLAN` | 冷却至次日 04:00 |
+| 项目 Key | `3ae_…` | 按量余额（项目级） | 覆盖项目内已添加的全部服务 | 冷却 `SOPHTEAM_BALANCE_COOLDOWN`（默认 30 分钟） |
+| 服务 / 旧式 Key | 无前缀长串 | 按量余额 | `/v1/models` 带 `logic_resource_uuid`，即该账号已添加的服务 | 同上 |
+
+共同点：都是 `Authorization: Bearer <key>` 调同一网关，协议零差异。
+差异只在「谁付钱、能调哪些模型」，因此号池把它们视为同一种账号，
+仅用 `Kind`（`cp` / `project` / `payg`，缺省按密钥形态推断）区分 402 的冷却语义。
+402 不是 401：账号本身没坏，不要自动禁用。
+
+### 9.3 两个坑
+
+1. **`/v1/models` 的 200 不代表鉴权成功**。无效 Bearer 或 `x-api-key` 也返回 200，
+   但内容是 2 个公开模型（字段是 `name`，没有 `id`）。判断依据看 `id` 是否存在。
+2. **按量 Key 的余额校验先于模型授权**。余额为 0 时所有模型都返回
+   `402 余额不足`（`status: 20109`），无法用调用结果反推它到底能调哪些模型。

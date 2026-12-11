@@ -62,6 +62,7 @@ summary{cursor:pointer;color:var(--dim);font-size:12px}
   <button id="nav-pool" class="active" onclick="showPage('pool')">号池</button>
   <button id="nav-welfare" onclick="showPage('welfare')">福利中心</button>
   <button id="nav-billing" onclick="showPage('billing')">账单</button>
+  <button id="nav-plan" onclick="showPage('plan')">套餐</button>
 </div>
 <div id="page-pool">
 <h1>sophteam2api · 号池</h1>
@@ -70,8 +71,9 @@ summary{cursor:pointer;color:var(--dim);font-size:12px}
 <div class="cards" id="cards"></div>
 
 <div class="bar">
-  <input id="key" placeholder="stkp-... 新密钥" size="42">
+  <input id="key" placeholder="stkp- / 3ae_ / 服务密钥" size="42">
   <input id="label" placeholder="标签（可选）" size="14">
+  <input id="base" placeholder="入口基址（可选，如 https://api.sophnet.com）" size="34">
   <button class="primary" onclick="addAccount()">添加账号</button>
   <select id="strategySel" onchange="setStrategy(this.value)">
     <option value="weighted_random">weighted_random</option>
@@ -83,7 +85,7 @@ summary{cursor:pointer;color:var(--dim);font-size:12px}
 
 <table>
 <thead><tr>
-<th>标签</th><th>密钥</th><th>状态</th><th>在途</th><th>请求</th><th>错误</th>
+<th>标签</th><th>密钥</th><th>类型 / 入口</th><th>状态</th><th>在途</th><th>请求</th><th>错误</th>
 <th>Token</th><th>最近错误</th><th>操作</th>
 </tr></thead>
 <tbody id="rows"></tbody>
@@ -158,6 +160,31 @@ summary{cursor:pointer;color:var(--dim);font-size:12px}
 </details>
 </div>
 
+
+<div id="page-plan" style="display:none">
+<h1>Coding Plan 套餐</h1>
+<div class="sub">套餐内 credits 口径，与账户余额（人民币）是两套账</div>
+
+<div class="msg" id="pl-msg"></div>
+
+<h1 style="margin-top:16px;font-size:15px">套餐账户</h1>
+<div class="cards" id="pl-cards"></div>
+<div class="inline" style="margin-top:8px">
+  <button onclick="loadPlan()">刷新</button>
+  <span class="kv" id="pl-meta"></span>
+</div>
+
+<h1 style="margin-top:24px;font-size:15px">新用户奖励</h1>
+<div class="cards" id="pl-reward-cards"></div>
+<div class="inline" style="margin-top:8px"><span class="kv" id="pl-reward-meta"></span></div>
+
+<h1 style="margin-top:24px;font-size:15px">每日用量</h1>
+<div class="tbl" id="pl-usage"></div>
+
+<h1 style="margin-top:24px;font-size:15px">套餐与流量包</h1>
+<div class="tbl" id="pl-packs"></div>
+</div>
+
 <div id="page-billing" style="display:none">
 <h1>账单与用量</h1>
 <div class="sub">数据来自 SophNet 平台侧接口（只读），凭证复用福利中心的 Web 会话</div>
@@ -221,6 +248,16 @@ function tag(a) {
   return '<span class="tag t-ok">健康</span>';
 }
 
+// 类型 / 入口：cp 走订阅额度，project / payg 走按量余额；入口留空表示全局默认。
+function metaCell(a) {
+  const kn = ({cp: 'CP 订阅', project: '项目键', payg: '按量键'})[a.kind] || a.kind || '-';
+  let host = '默认入口';
+  if (a.base_url) {
+    try { host = new URL(a.base_url).host; } catch (e) { host = a.base_url; }
+  }
+  return `<div>${kn}</div><div class="mono" style="font-size:11px">${host}</div>`;
+}
+
 async function refresh() {
   const o = await api('/overview');
   const s = o.stats;
@@ -236,6 +273,7 @@ async function refresh() {
   const rows = (d.accounts || []).map(a => `<tr>
     <td>${a.label || '-'}</td>
     <td class="mono">${a.key}</td>
+    <td>${metaCell(a)}</td>
     <td>${tag(a)}</td>
     <td>${a.in_flight}</td>
     <td>${a.requests}</td>
@@ -248,7 +286,7 @@ async function refresh() {
       <button onclick="toggleAcct('${a.id}', ${!a.enabled})">${a.enabled ? '禁用' : '启用'}</button>
       <button onclick="delAcct('${a.id}')">删除</button>
     </td></tr>`).join('');
-  $('#rows').innerHTML = rows || '<tr><td colspan="9" class="sub">暂无账号</td></tr>';
+  $('#rows').innerHTML = rows || '<tr><td colspan="10" class="sub">暂无账号</td></tr>';
 
   const m = Object.entries(o.model_matrix || {})
     .map(([model, accts]) => `<div class="chip"><b>${model}</b> · ${accts.join(', ')}</div>`).join('');
@@ -258,8 +296,10 @@ async function refresh() {
 async function addAccount() {
   const api_key = $('#key').value.trim();
   if (!api_key) return;
-  await api('/accounts', {method: 'POST', body: JSON.stringify({api_key, label: $('#label').value.trim()})});
-  $('#key').value = ''; $('#label').value = '';
+  await api('/accounts', {method: 'POST', body: JSON.stringify({
+    api_key, label: $('#label').value.trim(), base_url: $('#base').value.trim()
+  })});
+  $('#key').value = ''; $('#label').value = ''; $('#base').value = '';
   refresh();
 }
 async function resetAcct(id) { await api(`/accounts/${id}/reset`, {method: 'POST'}); refresh(); }
@@ -278,13 +318,91 @@ async function setStrategy(v) { await api('/strategy', {method: 'POST', body: JS
 let welfareTimer = null;
 
 function showPage(p) {
-  ['pool', 'welfare', 'billing'].forEach(k => {
+  ['pool', 'welfare', 'billing', 'plan'].forEach(k => {
     const el = $('#page-' + k), nav = $('#nav-' + k);
     if (el) el.style.display = p === k ? '' : 'none';
     if (nav) nav.classList.toggle('active', p === k);
   });
   if (p === 'welfare') refreshWelfare();
   if (p === 'billing') { loadBilling(); loadUsage(); }
+  if (p === 'plan') loadPlan();
+}
+
+
+// ---------------- Coding Plan 套餐 ----------------
+async function loadPlan() {
+  const msg = $('#pl-msg');
+  msg.style.display = 'none';
+  const r = await api('/plan');
+  if (!r.ok) {
+    ['#pl-cards', '#pl-reward-cards', '#pl-usage', '#pl-packs'].forEach(x => { const el = $(x); if (el) el.innerHTML = ''; });
+    msg.textContent = r.reason || '套餐数据不可用';
+    msg.className = 'msg warn';
+    msg.style.display = '';
+    return;
+  }
+  const errs = r.errors || {};
+  if (Object.keys(errs).length) {
+    msg.textContent = '部分数据获取失败：' + Object.entries(errs).map(([k, v]) => k + ' ' + v).join('； ');
+    msg.className = 'msg warn';
+    msg.style.display = '';
+  }
+
+  const num = v => (typeof v === 'number' ? v.toLocaleString() : '-');
+  const a = r.account;
+  if (a) {
+    const used = (a.quota_credits || 0) - (a.remain_credits || 0);
+    $('#pl-cards').innerHTML = [
+      ['套餐', a.plan_code || '-'],
+      ['剩余 Credits', num(a.remain_credits)],
+      ['总额度', num(a.quota_credits)],
+      ['已用', num(used)],
+      ['剩余天数', (a.remain_days ?? '-') + ' 天'],
+      ['状态', a.status || '-'],
+    ].map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="k">${k}</div></div>`).join('');
+    $('#pl-meta').textContent = a.period_end ? ('到期 ' + String(a.period_end).slice(0, 10) + (a.auto_renew ? ' · 自动续费' : '')) : '';
+  }
+
+  const rw = r.rewards;
+  if (rw) {
+    const pct = rw.total_days ? Math.round((rw.received_days / rw.total_days) * 100) : 0;
+    $('#pl-reward-cards').innerHTML = [
+      ['签到进度', `${rw.received_days}/${rw.total_days}`],
+      ['今日已领', rw.today_rewarded ? '是' : '否'],
+      ['注册礼', num(rw.signup_gift_credits)],
+      ['奖励池剩余', num(rw.pool_remain_credits)],
+    ].map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="k">${k}</div></div>`).join('');
+    $('#pl-reward-meta').textContent = rw.eligible ? `可参与 · 完成度 ${pct}%` : '当前账号不可参与该奖励';
+  }
+
+  const u = r.usage;
+  if (u && Array.isArray(u.dates)) {
+    const used = Array.isArray(u.creditsUsed) ? u.creditsUsed : [];
+    const rows = u.dates.map((d, i) => ({ date: d, credits: used[i] ?? 0 })).filter(x => x.credits > 0);
+    const total = rows.reduce((s, x) => s + (x.credits || 0), 0);
+    $('#pl-usage').innerHTML = rows.length
+      ? `<table><thead><tr><th>日期</th><th>消耗 Credits</th></tr></thead><tbody>` +
+        rows.slice(-30).reverse().map(x => `<tr><td>${x.date}</td><td>${x.credits}</td></tr>`).join('') +
+        `</tbody></table><div class="kv" style="margin-top:8px">近 ${rows.length} 天合计 ${total.toLocaleString()} Credits</div>`
+      : '<div class="kv">暂无用量记录</div>';
+  }
+
+  const packs = (r.packs && (r.packs.packs || r.packs)) || [];
+  const plans = (r.plans && (r.plans.plans || r.plans)) || [];
+  const rows = [];
+  (Array.isArray(plans) ? plans : []).forEach(x => rows.push({
+    type: '套餐', name: x.planCode || x.planName, credits: x.credits, price: x.price,
+    days: x.validDays, note: x.description || '', current: x.current ? '当前' : '',
+  }));
+  (Array.isArray(packs) ? packs : []).forEach(x => rows.push({
+    type: '流量包', name: x.packCode || x.packName, credits: x.credits, price: x.price,
+    days: x.validDays, note: x.description || '', current: '',
+  }));
+  $('#pl-packs').innerHTML = rows.length
+    ? `<table><thead><tr><th>类型</th><th>名称</th><th>Credits</th><th>价格</th><th>有效期</th><th>说明</th><th></th></tr></thead><tbody>` +
+      rows.map(x => `<tr><td>${x.type}</td><td>${x.name || '-'}</td><td>${x.credits ?? '-'}</td><td>¥${x.price ?? '-'}</td><td>${x.days ?? '-'} 天</td><td>${x.note}</td><td>${x.current}</td></tr>`).join('') +
+      `</tbody></table>`
+    : '<div class="kv">暂无套餐数据</div>';
 }
 
 // ---------------- 账单与用量 ----------------

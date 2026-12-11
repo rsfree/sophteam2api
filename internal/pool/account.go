@@ -25,9 +25,34 @@ const (
 // 冷却种类
 const (
 	CoolHard     = "hard_credit"
+	CoolBalance  = "balance"
 	CoolSoft     = "soft_rate"
 	CoolNotFound = "not_found"
 )
+
+// 密钥类型。三者协议一致（都是 Bearer 调同一网关），差异在计费口径：
+//   - cp      ：stkp- 订阅密钥（College Plan），额度按日重置
+//   - project ：3ae_ 项目级 API Key，按量余额
+//   - payg    ：无前缀的服务级/旧式密钥，按量余额
+//
+// 402 的冷却语义因此不同：套餐额度等次日，余额充值即恢复。
+const (
+	KindCP      = "cp"
+	KindProject = "project"
+	KindPayg    = "payg"
+)
+
+// KindOf 按密钥形态推断类型；无法识别时按按量处理（冷却更保守）。
+func KindOf(apiKey string) string {
+	switch {
+	case strings.HasPrefix(apiKey, "stkp-"):
+		return KindCP
+	case strings.HasPrefix(apiKey, "3ae_"):
+		return KindProject
+	default:
+		return KindPayg
+	}
+}
 
 // 错误种类（上游响应归类）
 const (
@@ -51,7 +76,7 @@ const (
 	dayStartHour = 4
 )
 
-// Account 一把 stkp 密钥及其运行时状态。
+// Account 一把上游密钥及其运行时状态。
 type Account struct {
 	ID          string  `json:"id"`
 	APIKey      string  `json:"api_key"`
@@ -59,6 +84,12 @@ type Account struct {
 	Enabled     bool    `json:"enabled"`
 	WeightScale float64 `json:"weight_scale"`
 	MaxInFlight int     `json:"max_in_flight"`
+
+	// BaseURL 该账号专属的上游基址；空 = 用全局 SOPHTEAM_UPSTREAM。
+	// 两个门牌（api.sophnet.com / www.sophnet.com/api/open-apis）等价，可按号分流。
+	BaseURL string `json:"base_url,omitempty"`
+	// Kind 密钥类型（cp / project / payg）；空 = 按密钥形态推断。
+	Kind string `json:"kind,omitempty"`
 
 	CooldownUntil  time.Time `json:"cooldown_until,omitempty"`
 	CooldownKind   string    `json:"cooldown_kind,omitempty"`
@@ -116,6 +147,22 @@ func IDFor(apiKey string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+// KindOrDefault 显式设置的 Kind 优先，否则按密钥形态推断。
+func (a *Account) KindOrDefault() string {
+	if a.Kind != "" {
+		return a.Kind
+	}
+	return KindOf(a.APIKey)
+}
+
+// Base 返回该账号实际使用的上游基址；未单独配置时回落全局。
+func (a *Account) Base(global string) string {
+	if b := strings.TrimSpace(a.BaseURL); b != "" {
+		return strings.TrimRight(b, "/")
+	}
+	return strings.TrimRight(global, "/")
+}
+
 // Healthy 账号级健康：启用、未冷却、未熔断、未降级。
 func (a *Account) Healthy(now time.Time) bool {
 	if !a.Enabled {
@@ -159,6 +206,8 @@ type AccountView struct {
 	ID             string            `json:"id"`
 	Label          string            `json:"label"`
 	Key            string            `json:"key"`
+	Kind           string            `json:"kind"`
+	BaseURL        string            `json:"base_url"`
 	Enabled        bool              `json:"enabled"`
 	WeightScale    float64           `json:"weight_scale"`
 	MaxInFlight    int               `json:"max_in_flight"`
@@ -202,6 +251,8 @@ func (a *Account) View(now time.Time) AccountView {
 		ID:             a.ID,
 		Label:          a.Label,
 		Key:            a.MaskedKey(),
+		Kind:           a.KindOrDefault(),
+		BaseURL:        a.BaseURL,
 		Enabled:        a.Enabled,
 		WeightScale:    a.WeightScale,
 		MaxInFlight:    a.MaxInFlight,

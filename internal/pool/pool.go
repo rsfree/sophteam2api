@@ -22,6 +22,9 @@ type Config struct {
 	SoftRateMax        time.Duration
 	ModelBlockTTL      time.Duration
 	DefaultMaxInFlight int
+	// BalanceCooldown 按量密钥（非订阅）402 后的冷却时长。
+	// 余额是「充值即恢复」的外部状态，不能像套餐额度那样按天封死。
+	BalanceCooldown time.Duration
 }
 
 // DefaultConfig 给出一组保守默认值。
@@ -37,6 +40,7 @@ func DefaultConfig() Config {
 		SoftRateMax:        2 * time.Hour,
 		ModelBlockTTL:      24 * time.Hour,
 		DefaultMaxInFlight: 8,
+		BalanceCooldown:    30 * time.Minute,
 	}
 }
 
@@ -199,6 +203,26 @@ func (p *Pool) Update(id string, label *string, enabled *bool, weightScale *floa
 	}
 	if maxInFlight != nil {
 		a.MaxInFlight = *maxInFlight
+	}
+	p.dirty = true
+	return a, true
+}
+
+// SetMeta 更新账号的上游基址与密钥类型；空串表示不改动。
+// baseURL 必须是归一化后的基址（由 upstream.Normalize 处理），这里只做去尾斜杠。
+func (p *Pool) SetMeta(id, baseURL, kind string) (*Account, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, ok := p.byID[id]
+	if !ok {
+		return nil, false
+	}
+	if b := strings.TrimSpace(baseURL); b != "" {
+		a.BaseURL = strings.TrimRight(b, "/")
+	}
+	switch kind {
+	case KindCP, KindProject, KindPayg:
+		a.Kind = kind
 	}
 	p.dirty = true
 	return a, true
@@ -488,11 +512,25 @@ func (p *Pool) NoteError(a *Account, model string, status int, body string) Acti
 		return act
 
 	case KindHardCredit:
-		until := nextDayAt(now, dayStartHour)
-		a.CooldownUntil = until
-		a.CooldownKind = CoolHard
-		a.CooldownReason = "额度不足"
-		act.Cooldown = CoolHard
+		// 订阅密钥：额度按日重置，锁到次日 04:00 是对的。
+		// 按量密钥：余额充值即恢复，锁一天等于自断供给，改为固定短冷却。
+		if a.KindOrDefault() == KindCP {
+			a.CooldownUntil = nextDayAt(now, dayStartHour)
+			a.CooldownKind = CoolHard
+			a.CooldownReason = "套餐额度不足"
+			act.Cooldown = CoolHard
+			act.Note = "订阅额度不足，冷却至次日 04:00"
+			return act
+		}
+		d := p.cfg.BalanceCooldown
+		if d <= 0 {
+			d = 30 * time.Minute
+		}
+		a.CooldownUntil = now.Add(d)
+		a.CooldownKind = CoolBalance
+		a.CooldownReason = "余额不足（按量）"
+		act.Cooldown = CoolBalance
+		act.Note = fmt.Sprintf("按量余额不足，冷却 %s；充值后可在面板清冷却", d)
 		return act
 
 	case KindSoftRate, KindForbidden:

@@ -11,6 +11,7 @@ import (
 
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
+	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
 )
 
@@ -42,6 +43,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/models", s.models)
 	mux.HandleFunc("GET /admin/billing", s.billing)
 	mux.HandleFunc("GET /admin/usage", s.usage)
+	mux.HandleFunc("GET /admin/plan", s.plan)
 	s.registerWelfare(mux)
 }
 
@@ -93,6 +95,8 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 type addRequest struct {
 	APIKey      string   `json:"api_key"`
 	Label       string   `json:"label"`
+	BaseURL     string   `json:"base_url"`
+	Kind        string   `json:"kind"`
 	Enabled     *bool    `json:"enabled"`
 	WeightScale *float64 `json:"weight_scale"`
 	MaxInFlight *int     `json:"max_in_flight"`
@@ -113,12 +117,21 @@ func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if req.BaseURL != "" || req.Kind != "" {
+		base := ""
+		if req.BaseURL != "" {
+			base = upstream.Normalize(req.BaseURL)
+		}
+		a, _ = s.Pool.SetMeta(a.ID, base, req.Kind)
+	}
 	_ = s.Pool.Save(false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
 }
 
 type patchRequest struct {
 	Label       *string  `json:"label"`
+	BaseURL     string   `json:"base_url"`
+	Kind        string   `json:"kind"`
 	Enabled     *bool    `json:"enabled"`
 	WeightScale *float64 `json:"weight_scale"`
 	MaxInFlight *int     `json:"max_in_flight"`
@@ -139,6 +152,13 @@ func (s *Server) patchAccount(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
 		return
+	}
+	if req.BaseURL != "" || req.Kind != "" {
+		base := ""
+		if req.BaseURL != "" {
+			base = upstream.Normalize(req.BaseURL)
+		}
+		a, _ = s.Pool.SetMeta(id, base, req.Kind)
 	}
 	_ = s.Pool.Save(false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
@@ -199,7 +219,7 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
 	})
 	start := time.Now()
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
-		s.Upstream+"/v1/chat/completions", strings.NewReader(string(body)))
+		a.Base(s.Upstream)+"/v1/chat/completions", strings.NewReader(string(body)))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -343,4 +363,44 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": kind, "data": raw})
+}
+
+// plan 聚合 Coding Plan 数据。单项失败只影响该项，不拖垮整页。
+func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	if s.Platform == nil || !s.Platform.Configured() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     false,
+			"reason": "未配置平台凭据（SOPHTEAM_ORG_ID / 会话 token）",
+		})
+		return
+	}
+	ctx := r.Context()
+	out := map[string]any{"ok": true, "errors": map[string]string{}}
+	errs := out["errors"].(map[string]string)
+
+	if acc, err := s.Platform.PlanAccount(ctx); err != nil {
+		errs["account"] = err.Error()
+	} else {
+		out["account"] = acc
+	}
+	if rw, err := s.Platform.PlanRewards(ctx); err != nil {
+		errs["rewards"] = err.Error()
+	} else {
+		out["rewards"] = rw
+	}
+	for _, what := range []string{"packs", "plans", "usage"} {
+		if raw, err := s.Platform.PlanRaw(ctx, what); err != nil {
+			errs[what] = err.Error()
+		} else {
+			out[what] = raw
+		}
+	}
+	if len(errs) == 0 {
+		delete(out, "errors")
+	}
+	writeJSON(w, http.StatusOK, out)
 }

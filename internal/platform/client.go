@@ -107,3 +107,97 @@ func (c *Client) Usage(ctx context.Context, kind string, extra url.Values) (json
 	}
 	return c.Fetch(ctx, path, q)
 }
+
+// ---------------------------------------------------------------- Coding Plan
+
+// PlanAccount Coding Plan 账户（套餐内 credits 口径，与账户余额是两回事）。
+type PlanAccount struct {
+	AccountID     int64   `json:"account_id"`
+	PlanCode      string  `json:"plan_code"`
+	QuotaCredits  float64 `json:"quota_credits"`
+	RemainCredits float64 `json:"remain_credits"`
+	PeriodStart   string  `json:"period_start"`
+	PeriodEnd     string  `json:"period_end"`
+	Status        string  `json:"status"`
+	AutoRenew     bool    `json:"auto_renew"`
+	RemainDays    int     `json:"remain_days"`
+}
+
+// PlanRewards 新用户奖励进度（注册礼 + 每日登录）。
+type PlanRewards struct {
+	Eligible          bool    `json:"eligible"`
+	SignupGiftCredits float64 `json:"signup_gift_credits"`
+	ReceivedDays      int     `json:"received_days"`
+	TotalDays         int     `json:"total_days"`
+	TodayRewarded     bool    `json:"today_rewarded"`
+	PoolRemainCredits float64 `json:"pool_remain_credits"`
+	PoolEndDate       string  `json:"pool_end_date"`
+}
+
+// PlanAccount 查询 Coding Plan 账户。
+func (c *Client) PlanAccount(ctx context.Context) (*PlanAccount, error) {
+	raw, err := c.Fetch(ctx, "/api/orgs/"+c.OrgID+"/token-plan/account", nil)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		AccountID     int64   `json:"accountId"`
+		PlanCode      string  `json:"planCode"`
+		QuotaCredits  float64 `json:"quotaCredits"`
+		RemainCredits float64 `json:"remainCredits"`
+		PeriodStart   string  `json:"periodStart"`
+		PeriodEnd     string  `json:"periodEnd"`
+		Status        string  `json:"status"`
+		AutoRenew     bool    `json:"autoRenew"`
+		RemainDays    int     `json:"remainDays"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, err
+	}
+	return &PlanAccount{
+		AccountID: r.AccountID, PlanCode: r.PlanCode,
+		QuotaCredits: r.QuotaCredits, RemainCredits: r.RemainCredits,
+		PeriodStart: r.PeriodStart, PeriodEnd: r.PeriodEnd,
+		Status: r.Status, AutoRenew: r.AutoRenew, RemainDays: r.RemainDays,
+	}, nil
+}
+
+// PlanRewards 查询奖励进度。
+func (c *Client) PlanRewards(ctx context.Context) (*PlanRewards, error) {
+	raw, err := c.Fetch(ctx, "/api/orgs/"+c.OrgID+"/token-plan/rewards", nil)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Eligible          bool    `json:"eligible"`
+		SignupGiftCredits float64 `json:"signupGiftCredits"`
+		ReceivedDays      int     `json:"receivedDays"`
+		TotalDays         int     `json:"totalDays"`
+		TodayRewarded     bool    `json:"todayRewarded"`
+		PoolRemainCredits float64 `json:"poolRemainCredits"`
+		PoolEndDate       string  `json:"poolEndDate"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, err
+	}
+	return &PlanRewards{
+		Eligible: r.Eligible, SignupGiftCredits: r.SignupGiftCredits,
+		ReceivedDays: r.ReceivedDays, TotalDays: r.TotalDays,
+		TodayRewarded: r.TodayRewarded, PoolRemainCredits: r.PoolRemainCredits,
+		PoolEndDate: r.PoolEndDate,
+	}, nil
+}
+
+// PlanRaw 查询原始结构（packs / plans / usage-daily 差异大，原样交给前端）。
+func (c *Client) PlanRaw(ctx context.Context, what string) (json.RawMessage, error) {
+	paths := map[string]string{
+		"packs": "/api/orgs/" + c.OrgID + "/token-plan/packs",
+		"plans": "/api/orgs/" + c.OrgID + "/token-plan/plans",
+		"usage": "/api/orgs/" + c.OrgID + "/token-plan/usage/daily",
+	}
+	p, ok := paths[what]
+	if !ok {
+		return nil, fmt.Errorf("未知套餐维度 %q", what)
+	}
+	return c.Fetch(ctx, p, nil)
+}
