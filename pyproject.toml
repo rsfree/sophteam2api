@@ -1,0 +1,18 @@
+[project]
+name = "sophteam2api"
+version = "0.1.0"
+description = "SophNet OpenAPI gateway with multi-key pool, OpenAI/Anthropic compatible"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.167.0",
+    "httpx>=0.29.0",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+sophteam2api = "sophteam2api.main:run"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"

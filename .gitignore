@@ -1,0 +1,26 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# secrets
+.env
+recon/flows/
+
+# 运行时状态（含真实 api_key）
+data/
+
+# 逆向过程中解包的第三方应用代码与抓包数据（不入库）
+recon/dist_main/
+recon/dist_preload/
+recon/renderer/
+recon/flows/
+
+# 本地会话数据
+.workbuddy/
