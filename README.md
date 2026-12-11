@@ -378,8 +378,11 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 |---|---|
 | system/developer | 前置「系统指令：…」 |
 | user / assistant | 依次拼成「用户：…」「助手：…」 |
-| tool / function | 折叠成「（工具返回：…）」，**不伪造 tool_calls** |
-| `tools` / `functions` / `tool_choice` / `n>1` | `400 unsupported_parameter`，显式拒绝 |
+| tool / function | 折叠成「（工具返回：…）」；`tool_call_id` 命中挂起会话时改走 MCP 回填（见 5.10） |
+| `tools` / `functions` | 注册成内嵌 MCP server，由客户端执行，见 5.10 |
+| `tool_choice: "none"` | 不注册工具 |
+| `tool_choice` 其它取值 | 全量注册；引擎不保证一定调用，语义弱于 OpenAI |
+| `n>1` | `400 unsupported_parameter` |
 | `temperature` / `top_p` / `stop` / `max_tokens` | 引擎不可控，忽略；**只在服务端日志记录，不对外暴露** |
 
 **错误契约**：只回四键信封，不回显上游文本、request id、URL 或异常字符串。
@@ -393,7 +396,8 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 |---|---|
 | 本地密钥错误 | 401 `authentication_error/invalid_api_key` |
 | 未知模型 | 404 `not_found_error/not_found` |
-| 工具/采样能力不支持 | 400 `invalid_request_error/unsupported_parameter` |
+| 工具会话已过期或不存在 | 404 `not_found_error/not_found` |
+| `n>1` 等不支持参数 | 400 `invalid_request_error/unsupported_parameter` |
 | 引擎安全拒答（406） | 400 `invalid_request_error/content_filter` |
 | 流缺终态 / 引擎异常 | 502 `api_error/stream_interrupted` 或 `invalid_upstream_response` |
 | 引擎超时 | 504 `timeout_error/upstream_timeout` |
@@ -405,13 +409,52 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 按适配契约「usage 不完整就省略，不要补零」，响应里**不返回 `usage` 字段**，
 而不是填 0 或填估算值。credits 只写服务端日志。
 
-**tool_calls**：引擎的 `tool_use` 映射为标准 `tool_calls`（id / name / arguments），
-`tool_result` 通过扩展字段 `delta.tool_result` 下发；非流式在 `message.tool_results`。
-由于工具由引擎自己执行，`finish_reason` 仍是 `stop`——这不是客户端 function calling，
-所以请求里的 `tools` 参数依然返回 400。
+**tool_calls（引擎自执行）**：引擎自己的 `tool_use` 映射为标准 `tool_calls`
+（id / name / arguments），`tool_result` 通过扩展字段 `delta.tool_result` 下发；
+非流式在 `message.tool_results`。这类调用在引擎内部执行完毕才下发，
+`finish_reason` 仍是 `stop`。
+
+**tool_calls（客户端执行）**：请求里带 `tools` 时走协商路径，`finish_reason` 为
+`tool_calls`，工具由客户端执行后回填——见下一节。
 
 `/code` 页面已切到这条通道（`/code/v1/chat/completions` + `stream:true`），
 多轮上下文由前端维护，工作目录经 `X-Sophteam-Workdir` 头传递。
+
+## 5.10 客户端工具调用（MCP 协商）
+
+`tools` 不再是拒绝项：它会被注册成引擎的**内嵌 MCP server**，由模型决定调用、
+客户端负责执行。与 5.9 里「引擎自执行」的区别是**谁执行工具**。
+
+**两轮往返**
+
+```
+第 1 轮  POST /code/v1/chat/completions  {tools:[...], messages:[...]}
+         ← finish_reason:"tool_calls"
+           message.tool_calls:[{id, type:"function", function:{name, arguments}}]
+
+客户端执行工具
+
+第 2 轮  POST /code/v1/chat/completions  {messages:[..., {role:"tool", tool_call_id, content}]}
+         ← finish_reason:"stop"，最终回答
+```
+
+第 2 轮可以不重复传 `tools`：只要 messages 末尾是 `role:"tool"`，就会走回填路径。
+
+**实现要点**（都是实测踩出来的）
+
+- 工具定义用 **JSON Schema**，与 OpenAI 的 `function.parameters` 同构、逐字节透传，
+  不做任何转换。
+- 工具名在引擎侧是 `mcp__<server>__<tool>`，启动时必须显式
+  `--allowed-tools`，否则 `dont_ask` 模式下会被判「需要审批但无法弹窗」而拒绝。
+- 每个挂起的工具调用会保留一个**常驻引擎会话**（真实进程），按 `tool_call_id`
+  索引，**10 分钟 TTL** 后强制回收。不回填也不超时就会一直占着引擎配额。
+- `tool_call_id` 直接复用 MCP 的 JSON-RPC id（数字或字符串都可），不再二次编码。
+
+**限制**
+
+- 不支持 `tool_choice` 强制调用某个函数：注册后由模型自行决定。
+- 工具结果以文本回填，不支持图片/多模态内容。
+- 会话过期后回填返回 `404`，需要重新发起一轮（不会静默重开会话，避免模型重复劳动）。
 
 ## 6. 行为约定
 
@@ -421,7 +464,7 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
   不再把注定 403 的请求发到上游。
 - **流式**：`text/event-stream` 逐块转发并即时 flush；在途槽位在流结束后释放。
 - **持久化**：每 15 秒落盘一次，收到 SIGTERM 时强写；重启后恢复冷却与模型台账。
-- **自检**：`go test ./...`（11 项号池行为断言）。
+- **自检**：`go test ./...`（号池、会话池、SAT、MCP 协议、适配层全部用例）。
 
 ## 7. 发版
 
