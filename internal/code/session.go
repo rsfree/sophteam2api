@@ -82,16 +82,33 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 	workDir := firstNonEmpty(req.WorkDir, r.cfg.DefaultWorkDir, "/tmp")
 	mode := firstNonEmpty(req.PermissionMode, r.cfg.PermissionMode)
 
+	// 内嵌 MCP server 名：引擎侧工具名是 mcp__<name>__<tool>。
+	name := req.MCPServerName
+	if name == "" {
+		name = "client_tools"
+	}
+
+	// 诊断期把 config-dir 固定在持久位置，便于查看引擎自身日志。
+	configDir := filepath.Join(payloadDir, "config")
+	if d := os.Getenv("SOPHTEAM_ENGINE_CONFIG_DIR"); d != "" {
+		configDir = d
+	}
+
 	args := []string{
 		"--print",
 		"--output-format", "stream-json",
 		"--input-format", "stream-json",
 		"--cwd", workDir,
-		"--config-dir", filepath.Join(payloadDir, "config"),
+		"--config-dir", configDir,
 		"--permission-mode", mode,
 	}
 	if model != "" {
 		args = append(args, "--model", model)
+	}
+	// MCP 工具要显式放行：dont_ask 模式下未列入 --allowed-tools 的工具
+	// 会被判为「需要审批但无法弹窗」而直接拒绝。
+	for _, t := range req.MCPTools {
+		args = append(args, "--allowed-tools", "mcp__"+name+"__"+t.Name)
 	}
 	if req.SessionID != "" {
 		args = append(args, "--session-id", req.SessionID)
@@ -137,10 +154,6 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 	}
 
 	// 注册工具：即便为空也建 server，避免调用方拿到 nil。
-	name := req.MCPServerName
-	if name == "" {
-		name = "client_tools"
-	}
 	s.srv = mcp.New(name, req.MCPTools)
 
 	// 协议要求先 initialize，收到成功响应后才能发用户消息。
@@ -167,9 +180,6 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 		inner["sdkMcpServers"] = []string{name}
 	}
 	rawInit, _ := json.Marshal(initReq)
-	if len(req.MCPTools) > 0 {
-		r.cfg.Logf("[code] initialize payload=%s", truncate(string(rawInit), 700))
-	}
 	s.write(rawInit)
 
 	sendPrompt := func() {
@@ -250,15 +260,40 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 
 			if done, ok := handledInit(line, initID); ok {
 				if done {
-					initOnce.Do(sendPrompt)
+					initOnce.Do(func() {
+						// initialize 响应到达时引擎的 mainToolRegistry 可能尚未 attach，
+						// 此时注册会被静默跳过（warn: called before main registries were attached）。
+						// 用官方运行期接口 mcp_set_servers 在 registry 就绪后再注册一次。
+						if len(req.MCPTools) > 0 {
+							setReq, _ := json.Marshal(map[string]any{
+								"type":       "control_request",
+								"request_id": "mcpset-" + strconv.FormatInt(time.Now().UnixNano(), 36),
+								"request": map[string]any{
+									"type": "mcp_set_servers",
+									"servers": map[string]any{
+										name: map[string]any{"type": "sdk", "name": name},
+									},
+								},
+							})
+							s.write(setReq)
+						}
+						sendPrompt()
+					})
 				}
 				continue
 			}
 
-			// 诊断：确认引擎是否真的把内嵌 MCP server 连上了。
-			// 只在声明了工具时打印，避免普通会话刷屏。
+			// 诊断：MCP 注册结果只打 name/status，避免把工具 schema 写进日志。
 			if len(req.MCPTools) > 0 && strings.Contains(string(line), `"subtype":"init"`) {
-				r.cfg.Logf("[code] system_init: %s", truncate(string(line), 1500))
+				var init struct {
+					MCPServers []struct {
+						Name   string `json:"name"`
+						Status string `json:"status"`
+					} `json:"mcp_servers"`
+				}
+				if json.Unmarshal(line, &init) == nil {
+					r.cfg.Logf("[code] mcp_servers=%v", init.MCPServers)
+				}
 			}
 
 			// 与 Stream 的关键差异：result 之后不关 stdin，
@@ -324,8 +359,10 @@ func (s *Session) handleControl(line []byte) (reply []byte, call *mcp.Call, hand
 		return nil, pending, true
 	}
 	if mcpOut == nil {
-		// 通知（如 notifications/initialized）无需响应。
-		return nil, nil, true
+		// MCP 通知按规范无需响应，但引擎的传输层对每条 control_request 都
+		// await 一个 control_response：不回会让 registerSdkMcpClients 永久挂起，
+		// 表现为请求超时且没有任何错误日志。必须回一个空 mcp_response。
+		return controlMcpResponse(req.RequestID, []byte("null")), nil, true
 	}
 	return controlMcpResponse(req.RequestID, mcpOut), nil, true
 }
@@ -340,9 +377,12 @@ func controlMcpResponse(id string, payload []byte) []byte {
 	out, _ := json.Marshal(map[string]any{
 		"type": "control_response",
 		"response": map[string]any{
-			"subtype":      "success",
-			"request_id":   id,
-			"mcp_response": json.RawMessage(payload),
+			"subtype":    "success",
+			"request_id": id,
+			// 必须在 response.response 里面：引擎侧拿到的解析值是
+			// ControlSuccessResponse.response（一个 Record），再从中取 mcp_response。
+			// 与 subtype 平级会得到 "missing mcp_response"，连接被标记 failed。
+			"response": map[string]any{"mcp_response": json.RawMessage(payload)},
 		},
 	})
 	return out

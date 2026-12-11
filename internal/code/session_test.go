@@ -61,8 +61,12 @@ func TestSessionHandlesMCPInitialize(t *testing.T) {
 	if resp["request_id"] != "r1" {
 		t.Fatalf("request_id 未配对: %v", resp["request_id"])
 	}
-	// 引擎侧校验的是 mcp_response 字段，不是 response（写错会被静默跳过）。
-	inner, ok := resp["mcp_response"].(map[string]any)
+	// 引擎侧要求 mcp_response 嵌在 ControlSuccessResponse.response 里。
+	innerResp, ok := resp["response"].(map[string]any)
+	if !ok {
+		t.Fatalf("控制响应缺少内层 response: %v", resp)
+	}
+	inner, ok := innerResp["mcp_response"].(map[string]any)
 	if !ok {
 		t.Fatalf("控制响应必须带 mcp_response 字段: %v", resp)
 	}
@@ -113,19 +117,29 @@ func TestSessionSuspendsToolCallThenResponds(t *testing.T) {
 	}
 }
 
-// 引擎发来的 MCP 通知没有 id，不应产生任何回复。
-func TestSessionMCPNotificationIgnored(t *testing.T) {
+// MCP 通知按规范无需响应，但引擎传输层对每条 control_request 都等响应：
+// 不回会让注册永久挂起（实测表现为 120s 超时且无错误日志）。
+func TestSessionMCPNotificationStillReplies(t *testing.T) {
 	s, out := newTestSession(t, weatherTool())
 	line := `{"type":"control_request","request_id":"r3","request":{"subtype":"mcp_message","server_name":"client_tools","message":{"jsonrpc":"2.0","method":"notifications/initialized"}}}`
 	reply, call, handled := s.handleControl([]byte(line))
-	if !handled || reply != nil || call == nil && reply != nil {
-		t.Fatalf("通知应被吞掉: handled=%v reply=%s", handled, reply)
+	if !handled || call != nil {
+		t.Fatalf("通知应被接管且不挂起: handled=%v call=%+v", handled, call)
 	}
-	if call != nil {
-		t.Fatalf("通知不应产生工具调用: %+v", call)
+	if reply == nil {
+		t.Fatal("通知也必须回控制响应，否则引擎传输层会永久等待")
+	}
+	var outer map[string]any
+	if err := json.Unmarshal(reply, &outer); err != nil {
+		t.Fatalf("解析响应: %v", err)
+	}
+	resp := outer["response"].(map[string]any)
+	inner := resp["response"].(map[string]any)
+	if _, ok := inner["mcp_response"]; !ok {
+		t.Fatalf("必须带 mcp_response 占位: %v", resp)
 	}
 	if out.buf.Len() != 0 {
-		t.Fatalf("通知不应写 stdin: %s", out.text())
+		t.Fatalf("应走返回值而非直写 stdin: %s", out.text())
 	}
 }
 
