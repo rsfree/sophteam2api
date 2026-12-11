@@ -34,9 +34,11 @@ type Config struct {
 	// ClearSystemPrompt / SystemPrompt 控制引擎自带人设是否被覆盖。
 	ClearSystemPrompt bool
 	SystemPrompt      string
-	Timeout           time.Duration
-	SAT               *sat.Service
-	Logf              func(string, ...any)
+	// DisableTools 禁用引擎内置工具（--tools ""），纯聊天场景可显著降延迟。
+	DisableTools bool
+	Timeout      time.Duration
+	SAT          *sat.Service
+	Logf         func(string, ...any)
 }
 
 // Runner 负责拉起引擎并转发事件流。
@@ -71,6 +73,10 @@ type Request struct {
 	// ClearSystemPrompt 为真时传 --system-prompt ""，抹掉引擎自带的
 	// Qoder 编码代理人设（模型便不再自称 Qoder 编程助手）。
 	ClearSystemPrompt bool `json:"clear_system_prompt,omitempty"`
+	// DisableTools 为真时传 --tools ""，禁用引擎全部内置工具。
+	// 纯聊天场景下这样做能省掉引擎主动扫描工作区的开销（实测有一轮因此
+	// 花了 104s），客户端声明的 MCP 工具不受影响。
+	DisableTools bool `json:"disable_tools,omitempty"`
 
 	// MCPTools 是要暴露给引擎的客户端工具。非空时会话注册一个内嵌 MCP server，
 	// 引擎通过 control_request{mcp_message} 回调本进程执行——由客户端决定结果。
@@ -133,6 +139,9 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 		args = append(args, "--model", model)
 	}
 	args = append(args, systemPromptArgs(req, r.cfg)...)
+	if req.DisableTools || r.cfg.DisableTools {
+		args = append(args, "--tools", "")
+	}
 	if req.SessionID != "" {
 		if req.Resume {
 			args = append(args, "--resume", req.SessionID)

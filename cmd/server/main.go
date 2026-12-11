@@ -80,6 +80,7 @@ type config struct {
 	// CodeClearSystemPrompt 抹掉引擎自带的 Qoder 人设。
 	CodeClearSystemPrompt bool
 	CodeSystemPrompt      string
+	CodeDisableTools      bool
 	CodeTimeout           time.Duration
 
 	// /code/v1 投影策略（安全与成本边界）
@@ -191,6 +192,7 @@ func main() {
 		PermissionMode:    cfg.CodePermission,
 		ClearSystemPrompt: cfg.CodeClearSystemPrompt,
 		SystemPrompt:      cfg.CodeSystemPrompt,
+		DisableTools:      cfg.CodeDisableTools,
 		Timeout:           cfg.CodeTimeout,
 		SAT:               satSvc,
 		Logf:              log.Printf,
@@ -348,6 +350,7 @@ func loadConfig() config {
 		// 引擎默认带 Qoder 编码代理人设；ClearSystemPrompt 抹掉它。
 		CodeClearSystemPrompt: envBool("SOPHTEAM_CODE_CLEAR_SYSTEM_PROMPT", false),
 		CodeSystemPrompt:      os.Getenv("SOPHTEAM_CODE_SYSTEM_PROMPT"),
+		CodeDisableTools:      envBool("SOPHTEAM_CODE_DISABLE_TOOLS", false),
 		CodeTimeout:           time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
 
 		// /code/v1 投影：默认不开放工作目录头、强制只读、不限价不限流。

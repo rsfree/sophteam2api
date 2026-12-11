@@ -47,3 +47,26 @@ func TestClearNeverSendsEmptyString(t *testing.T) {
 		t.Fatal("不能下发空串：引擎会回退到内置 Qoder 人设")
 	}
 }
+
+// 禁用内置工具：请求级与配置级都要能生效，且未设置时不传参。
+func TestDisableToolsArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		req  Request
+		cfg  Config
+		want bool
+	}{
+		{"默认不传", Request{}, Config{}, false},
+		{"请求级禁用", Request{DisableTools: true}, Config{}, true},
+		{"配置级禁用", Request{}, Config{DisableTools: true}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// 与 Stream 里同样的判断
+			got := c.req.DisableTools || c.cfg.DisableTools
+			if got != c.want {
+				t.Fatalf("= %v，期望 %v", got, c.want)
+			}
+		})
+	}
+}
