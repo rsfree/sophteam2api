@@ -249,7 +249,7 @@ func (s *Service) Status(ctx context.Context) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	q, _ := s.quota(ctx, false)
+	q := s.quotaOrLast(ctx)
 	s.mu.Lock()
 	sv := SchedulerView{
 		AutoCheckIn:   s.cfg.AutoCheckIn,
@@ -271,6 +271,30 @@ func (s *Service) Status(ctx context.Context) (*View, error) {
 		Model:     model,
 		UpdatedAt: s.cfg.Now(),
 	}, nil
+}
+
+// quotaOrLast 优先回读上游；失败（例如 10 秒频率限制）时回落到最近一次已知值，
+// 避免面板把「已用 140 秒」显示成 0/0。
+func (s *Service) quotaOrLast(ctx context.Context) ReportResult {
+	q, err := s.quota(ctx, false)
+	if err == nil {
+		return q
+	}
+	s.quotaMu.Lock()
+	last := s.quotaData
+	s.quotaMu.Unlock()
+	if last.DailyLimit > 0 {
+		return last
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sess != nil {
+		return ReportResult{TodayTotal: s.sess.quotaToday, DailyLimit: s.sess.quotaLimit}
+	}
+	if s.state.Session != nil {
+		return ReportResult{TodayTotal: s.state.Session.QuotaToday, DailyLimit: s.state.Session.QuotaLimit}
+	}
+	return last
 }
 
 // quota 读取今日已用交互时长。report(0) 不改变任何状态，只回读计数器。

@@ -83,6 +83,8 @@ type Client struct {
 	access  string
 	refresh string
 	expires time.Time
+
+	refreshMu sync.Mutex // 串行化刷新，避免并发轮换
 }
 
 // NewClient 构造客户端。
@@ -146,17 +148,21 @@ func (c *Client) GetRaw(ctx context.Context, path string, q url.Values) (json.Ra
 
 // call 发起请求；401 时刷新一次再重试。
 func (c *Client) call(ctx context.Context, method, path string, q url.Values, body any) (json.RawMessage, error) {
+	accessBefore, _, _ := c.Tokens()
 	raw, status, err := c.attempt(ctx, method, path, q, body)
 	if err != nil {
 		return nil, err
 	}
 	if status == http.StatusUnauthorized {
-		if rerr := c.refreshSession(ctx); rerr != nil {
-			// 刷新失败时把原始 401 语义抛出去（通常是 refresh token 也过期了）
-			if _, perr := parseEnvelope(raw, status); perr != nil {
-				return nil, perr
+		// 并发场景下可能已有别的请求完成刷新：此时直接用新 token 重试，不重复轮换。
+		if cur, _, _ := c.Tokens(); cur == accessBefore {
+			if rerr := c.refreshSession(ctx); rerr != nil {
+				// 刷新失败时把原始 401 语义抛出去（通常是 refresh token 也过期了）
+				if _, perr := parseEnvelope(raw, status); perr != nil {
+					return nil, perr
+				}
+				return nil, rerr
 			}
-			return nil, rerr
 		}
 		raw, status, err = c.attempt(ctx, method, path, q, body)
 		if err != nil {
@@ -230,8 +236,12 @@ func parseEnvelope(raw []byte, status int) (json.RawMessage, error) {
 	return env.Result, nil
 }
 
-// refreshSession 用 refresh token 换新会话；并发下只允许一个刷新在途。
+// refreshSession 用 refresh token 换新会话；并发下只允许一个刷新在途，
+// 后到者发现 token 已被换掉就直接复用，避免重复轮换导致 refresh token 失效。
 func (c *Client) refreshSession(ctx context.Context) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
 	c.mu.Lock()
 	refresh := c.refresh
 	c.mu.Unlock()

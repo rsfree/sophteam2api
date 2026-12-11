@@ -14,6 +14,7 @@
 |---|---|
 | [`recon/REVERSE-ENGINEERING.md`](recon/REVERSE-ENGINEERING.md) | 客户端逆向：网关地址、双通道配置、三套凭证体系、租约协议、错误口径、实测结论 |
 | [`recon/POOL-DESIGN.md`](recon/POOL-DESIGN.md) | 号池设计：选号链路、错误处置映射、关键不变式、未移植项 |
+| [`recon/WELFARE-API.md`](recon/WELFARE-API.md) | 福利中心接口实测：签到 / 任务 / 交互上报 / 邀请 / 刷新，含频率限制与自动到账结论 |
 
 ## 1. 快速开始
 
@@ -80,6 +81,12 @@ print(client.chat.completions.create(
 | * | `/v1/{path}` | 其余路径原样透传 |
 | GET | `/admin` | 号池管理面板（HTML） |
 | * | `/admin/*` | 号池管理 API（JSON） |
+| GET | `/admin/welfare` | 福利中心总览（签到状态 / 任务进度 / 交互会话 / 今日配额） |
+| POST | `/admin/welfare/checkin` \| `/claim` \| `/daily` | 签到、领取、一键日常（幂等） |
+| POST | `/admin/welfare/interact` | 启动 / 停止交互会话（真实调用，按墙钟上报） |
+| GET | `/admin/welfare/interact` \| `/invite` \| `/transactions` | 会话状态、邀请数据、token 流水 |
+| POST | `/admin/welfare/session` | 写入 Web 会话凭证并校验 |
+| POST | `/admin/welfare/invite/bind` | 绑定邀请码（不可逆，需 `confirm: true`） |
 
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
 `SOPHTEAM_LOCAL_KEY` 留空则不做本地校验（仅建议回环场景）。
@@ -141,6 +148,38 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_TIMEOUT` | `600` | 上游超时（秒） |
+| `SOPHTEAM_SESSION_TOKEN` / `_REFRESH_TOKEN` | 空 | Web 会话凭证（福利 / 余额 / 用量共用）；也可在面板填写 |
+| `SOPHTEAM_WELFARE_STATE` | `data/welfare.json` | 福利状态 + 轮换后的 token（0600） |
+| `SOPHTEAM_WELFARE_AUTO` | `true` | 自动签到 + 自动领取已完成奖励 |
+| `SOPHTEAM_WELFARE_CHECKIN_HOUR` | `9` | 每日例行整点（本地时区，0-23） |
+| `SOPHTEAM_WELFARE_CLAIM_MINUTES` | `30` | 自动领取间隔（分钟） |
+| `SOPHTEAM_WELFARE_MODEL` | `GLM-5.2` | 交互会话使用的模型 |
+
+## 5.5 福利中心
+
+`/admin` 面板第二个页签，覆盖 `sophnet.com/organization/welfare` 的全部能力。
+用的是 **Web 会话 JWT**（`/api/sys/*`），与推理用的 `stkp-` 密钥是两套凭证。
+
+**三块能力**
+
+| 能力 | 实现 |
+|---|---|
+| 签到 | `POST /sys/checkin/do`，幂等（422「今日已签到」按成功处理）；每日 100K，连续 3 天再 +100K |
+| 每日任务 | 3/10/30 分钟 bot 交互（+30K/+150K/+600K）、充值 ¥100（+7,000K）；进度来自上游，达标后**平台自动到账**，`/claim` 是兜底 |
+| 邀请 | 邀请码 / 链接 / 统计 / 受邀请人列表；绑定需显式 `confirm` |
+
+**交互会话的记账不变式** —— 这段是刻意设计成「无法虚报」的：
+
+1. 每 15 秒先发起一次**真实** `chat/completions`（走号池，真实计费）；
+2. 只有该次调用成功，才把这段墙钟计入可上报时长；
+3. 调用失败时把游标推到当前时刻，失败区间**永久作废**；
+4. 游标只按服务端 `accepted` 秒数推进，因此 `已上报 ≤ 启动至今真实秒数` 恒成立。
+
+也就是说：想拿 30 分钟的 600K 奖励，就得真的持续交互 30 分钟。
+服务端对 `interact/report` 有 10 秒频率限制与 7200 秒/日上限，两者都在服务端二次裁剪。
+
+**不做的事**（边界）：不伪造上报秒数、不伪造充值（充值任务只负责检测完成并领取）、
+不跨账号绑码或刷邀请。
 
 ## 6. 行为约定
 
