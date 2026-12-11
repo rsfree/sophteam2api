@@ -290,16 +290,16 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
+		// 入口以真实模型名为主键：客户端直接写 GLM-5.3 即可，
+		// 不必记 gmodel 这类别名。别名降级为 _alias，供排查与兼容。
 		item := map[string]any{
-			"id":       m.Value,
+			"id":       displayOrValue(m),
 			"object":   "model",
 			"created":  time.Now().Unix(),
 			"owned_by": "sophteam",
+			"_alias":   m.Value,
 			// 引擎目录里本来就带真实倍率，不透出的话客户端只能选完才知道贵。
 			"_price_factor": m.PriceFactor,
-		}
-		if m.DisplayName != "" {
-			item["_display_name"] = m.DisplayName
 		}
 		if m.Scene != "" {
 			item["_scene"] = m.Scene
@@ -357,6 +357,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	model := strings.TrimSpace(req.Model)
+	// 入口暴露真实模型名（GLM-5.3），引擎只认别名（gmodel）：这里做重定向。
+	// 别名本身也照旧可用，且大小写不敏感。
+	model = s.resolveCodeModel(r.Context(), model)
 	if model == "" {
 		model = "auto"
 	}
@@ -830,4 +833,49 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n]) + "…"
+}
+
+// displayOrValue 返回对外暴露的模型主键：优先真实模型名，缺失时退回引擎别名。
+func displayOrValue(m code.Model) string {
+	if n := strings.TrimSpace(m.DisplayName); n != "" {
+		return n
+	}
+	return m.Value
+}
+
+// resolveCodeModel 把入口模型名重定向成引擎别名。
+//
+// 三种输入都认，且大小写不敏感：
+//   - 真实模型名（"GLM-5.3" / "glm-5.3"）→ 引擎别名（"gmodel"）
+//   - 引擎别名（"gmodel" / "GMODEL"）    → 归一化成 "gmodel"
+//   - 未知名字                            → 原样返回，让引擎自己报 404
+//
+// 目录有 10 分钟缓存，这里不会每个请求都打引擎。
+func (s *Server) resolveCodeModel(ctx context.Context, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || s.Code == nil {
+		return name
+	}
+	models, err := s.codeCatalog(ctx)
+	if err != nil {
+		return name
+	}
+	return matchModel(models, name)
+}
+
+// matchModel 在模型目录里做大小写不敏感的匹配，返回引擎别名。
+// 未命中时原样返回，交给引擎报 404——不在这里编造兜底，否则错名字会被
+// 静默路由到别的模型。
+func matchModel(models []code.Model, name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return name
+	}
+	for _, m := range models {
+		if strings.ToLower(strings.TrimSpace(m.DisplayName)) == lower ||
+			strings.ToLower(strings.TrimSpace(m.Value)) == lower {
+			return m.Value
+		}
+	}
+	return name
 }

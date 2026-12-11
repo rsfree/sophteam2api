@@ -375,20 +375,25 @@ open http://127.0.0.1:8788/code
 **模型目录**：`GET */code/models` 用一次 initialize 握手取 `available_models_update`，
 不发用户消息、不消耗额度，返回 20 个模型（实测）：
 
-| 别名 | 显示名 | 倍率 | 实测延迟 |
+**入口以真实模型名为主键**，客户端直接写 `GLM-5.3` / `Qwen4-Max` 即可，不必记别名。
+别名（`gmodel` 等）仍兼容，**且大小写不敏感**（`glm-5.3` / `Glm-5.3` 都能路由）。
+`/code/v1/models` 的 `id` 是真实模型名，`_alias` 给出对应的引擎别名。
+
+| 入口模型名 | 引擎别名 | 倍率 | 实测延迟 |
 |---|---|---|---|
-| `auto` | Auto | 0.3 | 4.7s |
-| `ultimate` / `fast` / `efficient` | 抽象档位 | 2 / 0.6 / 0.1 | 9.4s / 5.0s / 6.1s |
-| `gmodel_latest` / `gmodel` / `gfmodel` | GLM-5.4 / GLM-5.3 / GLM-5.3-Flash | 0.8 / 0.8 / 0.1 | 4.7s / 6.6s / 15.5s |
-| `dmodel` / `dfmodel` | DeepSeek-V4-Pro / DeepSeek-Flash | 0.5 / 0.1 | 14.8s / 9.0s |
-| `qmodel_latest` / `qmodel_38max` / `qfmodel` | Qwen4-Max / Qwen3.8-Max / Qwen3.8-Flash | 0.4 / 0.2 / 0.04 | 36.3s / 10.4s / 5.8s |
-| `kmodel_latest` / `kmodel` | Kimi-K3.1-Pro / Kimi-K2.8-Preview | 1 / 0.8 | 11.1s / 9.2s |
-| `mmodel_latest` / `mmodel` | MiniMax-M4 / MiniMax-M3.1-Flash | 0.2 / 0.1 | 5.2s / 8.7s |
-| `smodel` / `cmodel` | Sonus / Cantus | 8 / 4 | 未测（倍率过高） |
-| `jmodel` / `xmodel` | Step-5 / MiMo-V2.6-Pro | 0.3 / 0.1 | 4.6s / 7.4s |
+| `Auto` ★ | `auto` | 0.3 | 4.7s |
+| `Ultimate` / `Fast` / `Efficient` | `ultimate` / `fast` / `efficient` | 2 / 0.6 / 0.1 | 9.4s / 5.0s / 6.1s |
+| `GLM-5.4` / `GLM-5.3` / `GLM-5.3-Flash` | `gmodel_latest` / `gmodel` / `gfmodel` | 0.8 / 0.8 / 0.1 | 4.7s / 6.6s / 15.5s |
+| `DeepSeek-V4-Pro` / `DeepSeek-Flash` | `dmodel` / `dfmodel` | 0.5 / 0.1 | 14.8s / 9.0s |
+| `Qwen4-Max` / `Qwen3.8-Max` / `Qwen3.8-Flash` | `qmodel_latest` / `qmodel_38max` / `qfmodel` | 0.4 / 0.2 / 0.04 | 36.3s / 10.4s / 5.8s |
+| `Kimi-K3.1-Pro` / `Kimi-K2.8-Preview` | `kmodel_latest` / `kmodel` | 1 / 0.8 | 11.1s / 9.2s |
+| `MiniMax-M4` / `MiniMax-M3.1-Flash` | `mmodel_latest` / `mmodel` | 0.2 / 0.1 | 5.2s / 8.7s |
+| `Sonus` / `Cantus` | `smodel` / `cmodel` | 8 / 4 | 未测（倍率过高） |
+| `Step-5` / `MiMo-V2.6-Pro` | `jmodel` / `xmodel` | 0.3 / 0.1 | 4.6s / 7.4s |
 
 共 **20 个**（cli 1.1.71 实测，18 个已跑通）。延迟是单次短请求的端到端时间，含引擎
-启动与思考阶段，仅供量级参考。
+启动与思考阶段，仅供量级参考。`Auto` / `Ultimate` / `Fast` / `Efficient` 是抽象档位，
+由引擎自选底层模型，响应里不会暴露具体是哪个。
 
 **`performance` 与 `qmodel` 在本版 cli 已不存在**：传了返回
 `404 not_found`（1.5ms 内快速拒绝，不是上游超时）。旧文档列过这两个别名，已移除。

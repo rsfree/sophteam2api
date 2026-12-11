@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/rsfree/sophteam2api/internal/code"
 )
 
 func TestFlattenMessagesFoldsToolResults(t *testing.T) {
@@ -334,5 +336,52 @@ func TestChatStreamErrorAndDoneAreSentAtMostOnce(t *testing.T) {
 	}
 	if got := strings.Count(body, "data: [DONE]"); got != 1 {
 		t.Fatalf("[DONE] 帧数 = %d，期望 1：%s", got, body)
+	}
+}
+
+// ── 入口模型重定向 ─────────────────────────
+
+func testCatalog() []code.Model {
+	return []code.Model{
+		{Value: "auto", DisplayName: "Auto", PriceFactor: 0.3, IsDefault: true},
+		{Value: "gmodel", DisplayName: "GLM-5.3", PriceFactor: 0.8},
+		{Value: "qmodel_latest", DisplayName: "Qwen4-Max", PriceFactor: 0.4},
+		{Value: "qfmodel", DisplayName: "Qwen3.8-Flash", PriceFactor: 0.04},
+	}
+}
+
+func TestMatchModelRealName(t *testing.T) {
+	cases := map[string]string{
+		"GLM-5.3":   "gmodel",        // 真实名
+		"glm-5.3":   "gmodel",        // 小写
+		"Glm-5.3":   "gmodel",        // 混合大小写
+		"GLM-5.3 ":  "gmodel",        // 带空格
+		"Qwen4-Max": "qmodel_latest", // 真实名
+		"qwen4-max": "qmodel_latest",
+		"gmodel":    "gmodel", // 别名本身
+		"GMODEL":    "gmodel", // 别名大写
+		"Auto":      "auto",
+		"auto":      "auto",
+		"不存在的模型":    "不存在的模型", // 未知原样返回，不编造兜底
+	}
+	for in, want := range cases {
+		if got := matchModel(testCatalog(), in); got != want {
+			t.Errorf("matchModel(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+}
+
+func TestMatchModelEmpty(t *testing.T) {
+	if got := matchModel(testCatalog(), "  "); got != "  " {
+		t.Fatalf("空模型名应原样返回，实际 %q", got)
+	}
+}
+
+func TestDisplayOrValue(t *testing.T) {
+	if got := displayOrValue(code.Model{Value: "gmodel", DisplayName: "GLM-5.3"}); got != "GLM-5.3" {
+		t.Fatalf("有显示名时应用显示名，实际 %q", got)
+	}
+	if got := displayOrValue(code.Model{Value: "gmodel"}); got != "gmodel" {
+		t.Fatalf("无显示名时应退回别名，实际 %q", got)
 	}
 }
