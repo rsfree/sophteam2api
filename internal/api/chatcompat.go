@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -457,8 +458,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"message":       message,
 			"finish_reason": "stop",
 		}},
-		// 引擎的真实扣费与耗时：token 恒 0 故不进 usage，用扩展字段承载。
-		"_engine": engineMetaMap(out.Engine),
+		"usage": usageMap(out.Engine.Ratio, out.Content),
+		// 引擎的真实扣费与耗时。
+		"_engine":          engineMetaMap(out.Engine),
+		"_usage_estimated": true,
 	}
 	w.Header().Set("X-Sophteam-Permission-Mode", s.Chat.permission())
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -514,6 +517,10 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		return true
 	}
 
+	// content 与 ratio 必须早于 sendDone 声明：收尾时要靠它们估算 usage。
+	var content strings.Builder
+	var ratio float64
+
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{
 			"id": id, "object": "chat.completion.chunk", "created": created, "model": displayModel, "_alias": alias,
@@ -540,6 +547,20 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 			return true
 		}
 		doneSent = true
+		// OpenAI 流式的约定：finish 之后补一个只带 usage 的 chunk。
+		// 引擎不回报 token，这里给估算值并明确标注。
+		if content.Len() > 0 || ratio > 0 {
+			pt, ct, tt := estimateTokens(ratio, content.String())
+			if !send(map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": created,
+				"model": displayModel, "_alias": alias,
+				"choices":          []map[string]any{},
+				"usage":            map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt},
+				"_usage_estimated": true,
+			}) {
+				return false
+			}
+		}
 		if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
 			return false
 		}
@@ -551,7 +572,6 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		return
 	}
 
-	var content strings.Builder
 	toolIdx := 0
 	finished := false
 	seenToolCalls := map[string]bool{}
@@ -642,6 +662,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 					}
 				case "result":
 					finished = true
+					ratio = ev.Ratio
 					frame := chunk(map[string]any{}, "stop")
 					frame["_engine"] = engineMetaMap(engineMeta{
 						Credits:    ev.Credits,
@@ -887,4 +908,43 @@ func matchModel(models []code.Model, name string) string {
 		}
 	}
 	return name
+}
+
+// estimateTokens 估算 token 用量。
+//
+// 引擎不回报 token（result 事件的 usage 全为 0），但给了 context_usage_ratio：
+// 实测该比例与输入字符数线性相关，1e6 对应约 1M token 的上下文窗口，其中
+// 约 1110 token 是固定的系统开销（agent 人设 + 工具定义）。
+//
+// completion 按字符折算：CJK 与全角符号 2 字符/token，其余 4 字符/token。
+// 这是估算，误差可达 ±30%（代码、数字的 token 密度与自然语言不同），
+// 因此响应里总是同时下发 _usage_estimated: true，计费请用 _engine.credits。
+func estimateTokens(ratio float64, completion string) (prompt, comp, total int) {
+	if ratio > 0 {
+		prompt = int(math.Round(ratio * 1e6))
+	}
+	var cjk, other int
+	for _, r := range completion {
+		if r >= 0x2E80 {
+			cjk++
+		} else {
+			other++
+		}
+	}
+	comp = cjk/2 + other/4
+	if comp == 0 && completion != "" {
+		comp = 1
+	}
+	total = prompt + comp
+	return
+}
+
+// usageMap 构造 OpenAI 风格的 usage 对象。
+func usageMap(ratio float64, completion string) map[string]any {
+	p, c, t := estimateTokens(ratio, completion)
+	return map[string]any{
+		"prompt_tokens":     p,
+		"completion_tokens": c,
+		"total_tokens":      t,
+	}
 }
