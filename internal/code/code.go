@@ -441,3 +441,107 @@ func isResult(line []byte) bool {
 	}
 	return json.Unmarshal(line, &probe) == nil && probe.Type == "result"
 }
+
+// Model 引擎上报的可用模型。
+type Model struct {
+	Value       string  `json:"value"`
+	DisplayName string  `json:"displayName"`
+	PriceFactor float64 `json:"priceFactor"`
+	Scene       string  `json:"scene,omitempty"`
+	IsDefault   bool    `json:"isDefault,omitempty"`
+}
+
+// Catalog 只做 initialize 握手，取 available_models_update 后立即结束，
+// 不发送用户消息，因此不产生模型调用与额度消耗。
+func (r *Runner) Catalog(ctx context.Context) ([]Model, error) {
+	if r.cfg.SAT == nil || !r.cfg.SAT.LoggedIn() {
+		return nil, fmt.Errorf("未登录：需先完成设备授权")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if _, _, err := r.cfg.SAT.SATExpiring(ctx); err != nil {
+		return nil, err
+	}
+
+	dir, err := os.MkdirTemp("", "sophteam-catalog-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	payloadPath := filepath.Join(dir, "payload.json")
+	if err := os.WriteFile(payloadPath, []byte(`{"type":"serviceAccount","serviceAccountTokenProvider":"host"}`), 0o600); err != nil {
+		return nil, err
+	}
+
+	args := []string{
+		"--print", "--output-format", "stream-json", "--input-format", "stream-json",
+		"--cwd", firstNonEmpty(r.cfg.DefaultWorkDir, "/tmp"),
+		"--config-dir", filepath.Join(dir, "config"),
+		"--permission-mode", "dont_ask",
+	}
+	cmd := exec.CommandContext(ctx, r.cfg.EnginePath, args...)
+	cmd.Dir = firstNonEmpty(r.cfg.DefaultWorkDir, "/tmp")
+	cmd.Env = engineEnv(payloadPath, os.Environ())
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	_ = cmd.Start()
+	defer func() {
+		_ = stdin.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}()
+
+	var mu sync.Mutex
+	write := func(b []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = stdin.Write(append(b, '\n'))
+	}
+	initID := "cat-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	initReq, _ := json.Marshal(map[string]any{
+		"type":       "control_request",
+		"request_id": initID,
+		"request": map[string]any{
+			"type":                           "initialize",
+			"modelPolicyProvider":            false,
+			"supportsCatalogReadyInitialize": true,
+			"supportsAvailableModelsUpdate":  true,
+			"supportsCommandsChanged":        false,
+			"initializeTimeoutMs":            15000,
+		},
+	})
+	write(initReq)
+
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 256<<10), 8<<20)
+	for sc.Scan() {
+		line := append([]byte(nil), sc.Bytes()...)
+		if reply, ok := r.answerControl(ctx, line); ok {
+			write(reply)
+			continue
+		}
+		var evt struct {
+			Type    string  `json:"type"`
+			Subtype string  `json:"subtype"`
+			Models  []Model `json:"models"`
+		}
+		if json.Unmarshal(line, &evt) != nil {
+			continue
+		}
+		if evt.Type == "system" && evt.Subtype == "available_models_update" && len(evt.Models) > 0 {
+			return evt.Models, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("取模型目录超时: %w", err)
+	}
+	return nil, fmt.Errorf("引擎未上报模型目录")
+}

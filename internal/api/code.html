@@ -154,6 +154,26 @@ function frameHandler(frame){
   handle(d);
 }
 
+async function loadModels(){
+  const sel = $('#model');
+  try{
+    const r = await fetch('/panel/api/code/models', {headers: authHeader()});
+    if (r.status===401) return;
+    const d = await r.json();
+    if (!d.models){ return; }
+    const cur = sel.value;
+    sel.innerHTML = '';
+    for (const m of d.models){
+      const o = document.createElement('option');
+      o.value = m.value;
+      o.textContent = (m.displayName||m.value) + (m.priceFactor!=null ? '  ×'+m.priceFactor : '');
+      if (m.isDefault) o.selected = true;
+      sel.append(o);
+    }
+    if (cur) sel.value = cur;
+  }catch(e){}
+}
+
 let current = null;
 function handle(d){
   if (d.type==='system' && d.subtype==='init'){
@@ -162,8 +182,6 @@ function handle(d){
     return;
   }
   if (d.type==='system' && d.subtype==='available_models_update'){
-    const dl = $('#models'); dl.innerHTML='';
-    (d.models||[]).forEach(m => { const o=document.createElement('option'); o.value=m.value||m.modelId; dl.append(o); });
     return;
   }
   if (d.type==='assistant'){
@@ -229,7 +247,8 @@ $('#key').onclick = async () => {
   const v = prompt('管理密钥（SOPHTEAM_ADMIN_KEY）', KEY);
   if (v!=null){ KEY=v.trim(); localStorage.setItem('sophteam_admin', KEY); refresh(); }
 };
-refresh();
+$('#reload').onclick = loadModels;
+refresh().then(()=>loadModels());
 </script>
 </body>
 </html>

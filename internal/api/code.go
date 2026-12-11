@@ -54,14 +54,12 @@ func (s *Server) codeModels(w http.ResponseWriter, r *http.Request) {
 	if !s.codeGuard(w, r) {
 		return
 	}
-	out, err := s.Code.ListModels(r.Context())
+	models, err := s.Code.Catalog(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out)
+	writeJSON(w, http.StatusOK, map[string]any{"models": models, "count": len(models)})
 }
 
 // codeRun 以 SSE 逐行转发引擎事件；每条事件的 data 是引擎原始 JSON。

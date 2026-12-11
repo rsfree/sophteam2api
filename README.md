@@ -302,8 +302,23 @@ curl -N -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/
 open http://127.0.0.1:8788/code
 ```
 
-**实测**：2 轮任务 7.6 秒完成，消耗 0.29 credits；模型用 `auto`（Code 场景的目录里没有
-`GLM-5.2`，强行指定会 `500`）。
+**模型目录**：`GET */code/models` 用一次 initialize 握手取 `available_models_update`，
+不发用户消息、不消耗额度，返回 22 个模型（实测）：
+
+| 别名 | 显示名 | 倍率 |
+|---|---|---|
+| `auto` | Auto | 0.3 |
+| `ultimate` / `fast` / `performance` / `efficient` | 抽象档位 | 2 / 0.6 / 1.1 / 0.1 |
+| `gmodel_latest` / `gmodel` / `gfmodel` | GLM-5.4 / GLM-5.3 / GLM-5.3-Flash | 0.8 / 0.8 / 0.1 |
+| `dmodel` / `dfmodel` | DeepSeek-V4-Pro / DeepSeek-Flash | 0.5 / 0.1 |
+| `qmodel_latest` / `qmodel_38max` / `qfmodel` / `qmodel` | Qwen4-Max / Qwen3.8-Max / Qwen3.8-Flash / Qwen3.7-Plus | 0.4 / 0.2 / 0.04 / 0.1 |
+| `kmodel_latest` / `kmodel` | Kimi-K3.1-Pro / Kimi-K2.8-Preview | 1 / 0.8 |
+| `mmodel_latest` / `mmodel` | MiniMax-M4 / MiniMax-M3.1-Flash | 0.2 / 0.1 |
+| `smodel` / `cmodel` | Sonus / Cantus | 8 / 4 |
+| `jmodel` / `xmodel` | Step-5 / MiMo-V2.6-Pro | 0.3 / 0.1 |
+
+传 `-m` 时用**别名**（如 `gmodel`），不是显示名；显示名会 500。
+实测：`auto` 2 轮 7.6s / 0.29 credits；`gmodel`（GLM-5.3）1 轮 5.6s / 1.91 credits。
 
 **注意**：引擎带文件写入与命令执行工具，`permission_mode` 默认 `dont_ask`（自动放行）。
 只做问答时请在 prompt 里显式要求只读，或把权限模式改成更保守的值。
