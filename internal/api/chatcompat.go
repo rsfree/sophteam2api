@@ -32,6 +32,9 @@ type chatMessage struct {
 	Content    json.RawMessage `json:"content"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 	Name       string          `json:"name,omitempty"`
+	// ToolCalls 只出现在 assistant 消息上。保留它是为了把「有调用、无结果」的
+	// 未闭环历史写进投影文本，否则模型会重复调用同一个工具。
+	ToolCalls []toolCall `json:"tool_calls,omitempty"`
 }
 
 type chatRequest struct {
@@ -564,6 +567,21 @@ func flattenMessages(msgs []chatMessage) (string, error) {
 		case "assistant":
 			b.WriteString("助手：")
 			b.WriteString(text)
+			// 有调用、无结果的未闭环历史必须留下痕迹：
+			// 静默丢弃会让模型以为没调用过，重复执行同一个工具。
+			if len(m.ToolCalls) > 0 {
+				b.WriteString("\n（曾调用：")
+				for i, tc := range m.ToolCalls {
+					if i > 0 {
+						b.WriteString("；")
+					}
+					b.WriteString(tc.Function.Name)
+					b.WriteString("(")
+					b.WriteString(tc.Function.Arguments)
+					b.WriteString(")")
+				}
+				b.WriteString("，结果未回传）")
+			}
 			b.WriteString("\n\n")
 		case "tool", "function":
 			b.WriteString("（工具返回：")

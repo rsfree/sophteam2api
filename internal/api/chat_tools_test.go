@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,5 +167,235 @@ func TestDriveTurnClosedEventsWithoutTerminal(t *testing.T) {
 	out := driveTurn(context.Background(), sess, nil)
 	if out.Err == nil {
 		t.Fatal("缺终态必须报错，不得伪造 stop")
+	}
+}
+
+// ── 输出帧契约 ────────────────────────────
+
+// 流式工具调用必须按 role → content → tool_calls → finish=tool_calls → [DONE] 输出，
+// 且每帧是合法 JSON：客户端按帧解析，顺序错会拼不出调用。
+func TestWriteToolTurnCallsStreamFrameOrder(t *testing.T) {
+	calls := []toolCall{
+		{ID: "1", Type: "function"},
+		{ID: "2", Type: "function"},
+	}
+	calls[0].Function.Name = "read"
+	calls[0].Function.Arguments = `{"path":"a"}`
+	calls[1].Function.Name = "run"
+	calls[1].Function.Arguments = `{"cmd":"ls"}`
+
+	rec := httptest.NewRecorder()
+	(&Server{}).writeToolTurnCalls(rec, true, "auto", "我先看下", calls)
+
+	var kinds []string
+	var toolFrames []map[string]any
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		payload, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		if payload == "[DONE]" {
+			kinds = append(kinds, "done")
+			continue
+		}
+		var frame map[string]any
+		if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+			t.Fatalf("SSE 帧不是合法 JSON: %v / %s", err, payload)
+		}
+		delta := frame["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+		switch {
+		case delta["role"] != nil:
+			kinds = append(kinds, "role")
+		case delta["content"] != nil:
+			kinds = append(kinds, "content")
+		case delta["tool_calls"] != nil:
+			kinds = append(kinds, "tool_calls")
+			toolFrames = append(toolFrames, delta)
+		}
+		finish := frame["choices"].([]any)[0].(map[string]any)["finish_reason"]
+		if finish == "tool_calls" {
+			kinds = append(kinds, "finish")
+		}
+	}
+	want := []string{"role", "content", "tool_calls", "tool_calls", "finish", "done"}
+	if strings.Join(kinds, ",") != strings.Join(want, ",") {
+		t.Fatalf("帧序 = %v，期望 %v", kinds, want)
+	}
+	// index 必须自增且唯一：客户端靠它把参数片段归位。
+	for i, f := range toolFrames {
+		tc := f["tool_calls"].([]any)[0].(map[string]any)
+		if int(tc["index"].(float64)) != i {
+			t.Fatalf("第 %d 帧 index = %v", i, tc["index"])
+		}
+		if tc["function"].(map[string]any)["arguments"] == nil {
+			t.Fatal("arguments 必须是完整字符串，不能省略")
+		}
+	}
+}
+
+func TestWriteToolTurnCallsNonStreamShape(t *testing.T) {
+	var c toolCall
+	c.ID = "1"
+	c.Type = "function"
+	c.Function.Name = "echo"
+	c.Function.Arguments = `{"text":"hi"}`
+
+	rec := httptest.NewRecorder()
+	(&Server{}).writeToolTurnCalls(rec, false, "auto", "", []toolCall{c})
+
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	choice := body["choices"].([]any)[0].(map[string]any)
+	if choice["finish_reason"] != "tool_calls" {
+		t.Fatalf("finish_reason = %v", choice["finish_reason"])
+	}
+	msg := choice["message"].(map[string]any)
+	if msg["role"] != "assistant" {
+		t.Fatalf("role = %v", msg["role"])
+	}
+	if _, ok := msg["content"].(string); !ok {
+		t.Fatal("content 必须是字符串（空串而非 null）")
+	}
+	tcs := msg["tool_calls"].([]any)
+	if len(tcs) != 1 {
+		t.Fatalf("tool_calls 数 = %d", len(tcs))
+	}
+	fn := tcs[0].(map[string]any)["function"].(map[string]any)
+	if fn["name"] != "echo" || fn["arguments"] != `{"text":"hi"}` {
+		t.Fatalf("function 字段异常: %v", fn)
+	}
+}
+
+// ── 请求侧边界 ────────────────────────────
+
+func TestToolChoiceNoneDisablesTools(t *testing.T) {
+	if !toolChoiceNone(json.RawMessage(`"none"`)) {
+		t.Fatal("tool_choice=none 必须被识别")
+	}
+	if toolChoiceNone(json.RawMessage(`"auto"`)) {
+		t.Fatal("auto 不能误判成 none")
+	}
+	if toolChoiceNone(json.RawMessage(`{"type":"function","function":{"name":"x"}}`)) {
+		t.Fatal("对象形态不是 none")
+	}
+}
+
+func TestParseToolsFromFunctionsField(t *testing.T) {
+	// 旧版 functions 字段与 tools 同构，应能直接走同一条路。
+	legacy := json.RawMessage(`[{"name":"echo","description":"回显","parameters":{"type":"object","properties":{}}}]`)
+	tools, err := parseTools(firstNonEmptyRaw(nil, legacy))
+	if err != nil {
+		t.Fatalf("functions 兼容失败: %v", err)
+	}
+	if len(tools) != 1 || tools[0].Name != "echo" {
+		t.Fatalf("解析异常: %+v", tools)
+	}
+}
+
+func TestFirstNonEmptyRawPrefersTools(t *testing.T) {
+	got := firstNonEmptyRaw(json.RawMessage(`[{"a":1}]`), json.RawMessage(`[{"b":2}]`))
+	if string(got) != `[{"a":1}]` {
+		t.Fatalf("应优先 tools，实际 %s", got)
+	}
+	if got := firstNonEmptyRaw(nil, nil); got != nil {
+		t.Fatalf("都为 nil 时应返回 nil，实际 %s", got)
+	}
+}
+
+func TestDriveTurnCtxCancel(t *testing.T) {
+	sess, _, _, _ := newDriveSession()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out := driveTurn(ctx, sess, nil)
+	if out.Err == nil {
+		t.Fatal("取消必须返回错误，不能当成成功")
+	}
+}
+
+// ── 脏历史自愈（适配契约） ─────────────────
+
+// 孤儿结果：找不到挂起会话的工具结果必须折叠成文本，不能 404。
+func TestFoldOrphanToolResultsFoldsUnknown(t *testing.T) {
+	msgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"继续"`)},
+		{Role: "tool", ToolCallID: "gone", Content: json.RawMessage(`"结果A"`)},
+	}
+	out, folded := foldOrphanToolResults(msgs)
+	if folded != 1 {
+		t.Fatalf("折叠数 = %d，期望 1", folded)
+	}
+	if out[1].Role != "user" {
+		t.Fatalf("孤儿结果应变成 user 文本，实际 role=%s", out[1].Role)
+	}
+	if !strings.Contains(string(out[1].Content), "（工具返回：结果A）") {
+		t.Fatalf("折叠内容异常: %s", out[1].Content)
+	}
+}
+
+// 命中挂起会话的结果必须原样保留，否则回填轮拿不到 tool_call_id。
+func TestFoldOrphanToolResultsKeepsLive(t *testing.T) {
+	toolsPool.mu.Lock()
+	toolsPool.byID["live"] = &toolSession{}
+	toolsPool.mu.Unlock()
+	t.Cleanup(func() {
+		toolsPool.mu.Lock()
+		delete(toolsPool.byID, "live")
+		toolsPool.mu.Unlock()
+	})
+
+	msgs := []chatMessage{{Role: "tool", ToolCallID: "live", Content: json.RawMessage(`"x"`)}}
+	out, folded := foldOrphanToolResults(msgs)
+	if folded != 0 || out[0].Role != "tool" {
+		t.Fatalf("有效回填被误折叠: folded=%d role=%s", folded, out[0].Role)
+	}
+}
+
+// 同一 id 重复声明：只有第一次能命中会话，其余按孤儿折叠。
+func TestFoldOrphanToolResultsDedupesSameID(t *testing.T) {
+	toolsPool.mu.Lock()
+	toolsPool.byID["dup"] = &toolSession{}
+	toolsPool.mu.Unlock()
+	t.Cleanup(func() {
+		toolsPool.mu.Lock()
+		delete(toolsPool.byID, "dup")
+		toolsPool.mu.Unlock()
+	})
+
+	msgs := []chatMessage{
+		{Role: "tool", ToolCallID: "dup", Content: json.RawMessage(`"first"`)},
+		{Role: "tool", ToolCallID: "dup", Content: json.RawMessage(`"second"`)},
+	}
+	out, folded := foldOrphanToolResults(msgs)
+	if folded != 1 {
+		t.Fatalf("应只折叠第二个，实际 %d", folded)
+	}
+	if out[0].Role != "tool" || out[1].Role != "user" {
+		t.Fatalf("去重后角色异常: %s / %s", out[0].Role, out[1].Role)
+	}
+}
+
+// 未闭环调用：有 tool_calls 但没有结果，必须写进投影文本留痕。
+func TestFlattenMessagesRecordsUnclosedToolCalls(t *testing.T) {
+	var tc toolCall
+	tc.ID = "1"
+	tc.Type = "function"
+	tc.Function.Name = "read"
+	tc.Function.Arguments = `{"path":"a"}`
+
+	msgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"看一下"`)},
+		{Role: "assistant", Content: json.RawMessage(`""`), ToolCalls: []toolCall{tc}},
+	}
+	out, err := flattenMessages(msgs)
+	if err != nil {
+		t.Fatalf("flatten: %v", err)
+	}
+	if !strings.Contains(out, "曾调用") || !strings.Contains(out, "read") {
+		t.Fatalf("未闭环调用被静默丢弃: %s", out)
+	}
+	if !strings.Contains(out, "结果未回传") {
+		t.Fatalf("应标明结果缺失: %s", out)
 	}
 }

@@ -37,16 +37,23 @@ const (
 	toolSessionTTL = 10 * time.Minute
 )
 
-type openAITool struct {
-	Type     string `json:"type"`
-	Function struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		Parameters  json.RawMessage `json:"parameters"`
-	} `json:"function"`
+type openAIFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
 }
 
-// parseTools 把 OpenAI tools 转成 MCP 工具定义。
+// openAITool 同时兼容两种线格式：
+//
+//	tools:     {"type":"function","function":{"name":...}}
+//	functions: {"name":...,"description":...,"parameters":...}   ← 旧字段，少一层
+type openAITool struct {
+	Type     string          `json:"type"`
+	Function *openAIFunction `json:"function"`
+	openAIFunction
+}
+
+// parseTools 把 OpenAI tools / 旧版 functions 转成 MCP 工具定义。
 // parameters 是 JSON Schema，与 MCP 的 inputSchema 同构，逐字节透传。
 func parseTools(raw json.RawMessage) ([]mcp.Tool, error) {
 	if len(raw) == 0 || string(raw) == "null" {
@@ -58,18 +65,22 @@ func parseTools(raw json.RawMessage) ([]mcp.Tool, error) {
 	}
 	out := make([]mcp.Tool, 0, len(list))
 	for _, t := range list {
-		// 只支持 type=function；其它类型（内置 web_search 等）显式拒绝，
-		// 静默忽略会让客户端以为工具已生效。
-		if t.Type != "" && t.Type != "function" {
+		fn := t.Function
+		if fn == nil {
+			// 旧版 functions 形态：字段直接平铺。
+			fn = &t.openAIFunction
+		} else if t.Type != "" && t.Type != "function" {
+			// 只支持 type=function；其它类型（内置 web_search 等）显式拒绝，
+			// 静默忽略会让客户端以为工具已生效。
 			return nil, fmt.Errorf("不支持的工具类型: %s", t.Type)
 		}
-		if strings.TrimSpace(t.Function.Name) == "" {
+		if strings.TrimSpace(fn.Name) == "" {
 			return nil, fmt.Errorf("工具缺少 name")
 		}
 		out = append(out, mcp.Tool{
-			Name:        t.Function.Name,
-			Description: t.Function.Description,
-			InputSchema: t.Function.Parameters,
+			Name:        fn.Name,
+			Description: fn.Description,
+			InputSchema: fn.Parameters,
 		})
 	}
 	return out, nil
@@ -100,6 +111,36 @@ func lastToolMessages(msgs []chatMessage) []chatMessage {
 		out = append([]chatMessage{msgs[i]}, out...)
 	}
 	return out
+}
+
+// foldOrphanToolResults 把找不到挂起会话的工具结果折叠成用户文本。
+//
+// 这是 agent CLI 上下文压缩、工具中断后的典型脏历史：直接回 404 会让用户
+// 只能弃会话。按适配契约，孤儿结果折叠成文本不丢语义，模型能准确复述。
+// 同一 id 重复出现时只有第一次可能命中，其余按孤儿处理。
+func foldOrphanToolResults(msgs []chatMessage) ([]chatMessage, int) {
+	seen := map[string]bool{}
+	out := make([]chatMessage, 0, len(msgs))
+	folded := 0
+	for _, m := range msgs {
+		if m.Role != "tool" && m.Role != "function" {
+			out = append(out, m)
+			continue
+		}
+		id := strings.TrimSpace(m.ToolCallID)
+		duplicate := id != "" && seen[id]
+		if id != "" {
+			seen[id] = true
+		}
+		if !duplicate && id != "" && toolsPool.peek(id) != nil {
+			out = append(out, m)
+			continue
+		}
+		quoted, _ := json.Marshal("（工具返回：" + contentText(m.Content) + "）")
+		out = append(out, chatMessage{Role: "user", Content: quoted})
+		folded++
+	}
+	return out, folded
 }
 
 // toolCallID 把 MCP 的 JSON-RPC id 规范成 OpenAI 的 tool_call_id 字符串。
@@ -149,6 +190,13 @@ func (p *toolPool) take(id string) *toolSession {
 	delete(p.byID, id)
 	ts.at = time.Now()
 	return ts
+}
+
+// peek 只读查询，不消耗。用于判定某个 tool 消息是不是孤儿。
+func (p *toolPool) peek(id string) *toolSession {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.byID[id]
 }
 
 func (p *toolPool) release(ts *toolSession) {
@@ -305,6 +353,12 @@ func applyEvents(line []byte, emit func(string)) (turnEnd, error) {
 // chatWithTools 处理带工具声明或工具回填的请求。
 func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatRequest, model, prompt string, tools []mcp.Tool) {
 	ctx := r.Context()
+
+	// 先把找不到挂起会话的工具结果折叠成文本：脏历史（上下文压缩、工具中断）
+	// 直接回 404 会让用户只能弃会话，折叠不丢语义。
+	if msgs, folded := foldOrphanToolResults(req.Messages); folded > 0 {
+		req.Messages = msgs
+	}
 
 	// 回填轮：按 tool_call_id 找回会话并写入结果。
 	if backfill := lastToolMessages(req.Messages); len(backfill) > 0 {
