@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -73,6 +74,11 @@ const (
 	toolResultTextPrefix = "（工具返回："
 	toolResultTextSuffix = "）"
 )
+
+// toolResultMaxRunes 是工具结果下发的统一上限。
+// 流式与非流式对同一请求必须给出一致结果，不能因 stream 取值不同而裁剪不同长度。
+// 4000 rune 约等于一屏代码加命令输出，单帧 4KB 对 SSE 无压力。
+const toolResultMaxRunes = 4000
 
 func writePublicError(w http.ResponseWriter, status int, typ, code, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -198,11 +204,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
 		ignored = append(ignored, "max_tokens")
 	}
+	// 内部元数据一律不进响应：被忽略的参数与 usage 估算来源只写服务端日志。
 	if len(ignored) > 0 {
-		w.Header().Set("X-Sophteam-Ignored-Params", strings.Join(ignored, ","))
+		log.Printf("[chat] model=%s ignored_params=%s", model, strings.Join(ignored, ","))
 	}
-	// usage 来源必须可判别：引擎只给 credits 与 context_usage_ratio。
-	w.Header().Set("X-Sophteam-Usage", "estimated")
 
 	// 工作目录不是 Chat Completions 的标准参数，用显式头传递。
 	workdir := strings.TrimSpace(r.Header.Get("X-Sophteam-Workdir"))
@@ -365,75 +370,80 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, model, promp
 				}
 				return
 			}
-			ev := parseEngine(line)
+			evs := parseEngine(line)
 			if finished {
-				if ev.Kind == "error" && !sendUpstreamError() {
-					return
+				// 终态之后只关心错误事实，其余一律丢弃。
+				for _, ev := range evs {
+					if ev.Kind == "error" && !sendUpstreamError() {
+						return
+					}
 				}
 				continue
 			}
-			switch ev.Kind {
-			case "text":
-				content.WriteString(ev.Text)
-				if !send(chunk(map[string]any{"content": ev.Text}, nil)) {
-					return
-				}
-			case "tool_use":
-				if seenToolCalls[ev.ToolID] {
-					continue
-				}
-				seenToolCalls[ev.ToolID] = true
-				delta := map[string]any{"tool_calls": []map[string]any{{
-					"index": toolIdx,
-					"id":    ev.ToolID,
-					"type":  "function",
-					"function": map[string]any{
-						"name":      ev.Tool,
-						"arguments": ev.Args,
-					},
-				}}}
-				toolIdx++
-				if !send(chunk(delta, nil)) {
-					return
-				}
-			case "tool_result":
-				if !seenToolCalls[ev.ToolID] {
-					folded := foldedToolResultText(truncate(ev.Result, 2000))
-					content.WriteString(folded)
-					if !send(chunk(map[string]any{"content": folded}, nil)) {
+			for _, ev := range evs {
+				switch ev.Kind {
+				case "text":
+					content.WriteString(ev.Text)
+					if !send(chunk(map[string]any{"content": ev.Text}, nil)) {
 						return
 					}
-					continue
-				}
-				if !send(chunk(map[string]any{"tool_result": map[string]any{
-					"tool_call_id": ev.ToolID,
-					"content":      truncate(ev.Result, 2000),
-					"is_error":     ev.IsError,
-				}}, nil)) {
+				case "tool_use":
+					if seenToolCalls[ev.ToolID] {
+						continue
+					}
+					seenToolCalls[ev.ToolID] = true
+					delta := map[string]any{"tool_calls": []map[string]any{{
+						"index": toolIdx,
+						"id":    ev.ToolID,
+						"type":  "function",
+						"function": map[string]any{
+							"name":      ev.Tool,
+							"arguments": ev.Args,
+						},
+					}}}
+					toolIdx++
+					if !send(chunk(delta, nil)) {
+						return
+					}
+				case "tool_result":
+					if !seenToolCalls[ev.ToolID] {
+						folded := foldedToolResultText(truncate(ev.Result, toolResultMaxRunes))
+						content.WriteString(folded)
+						if !send(chunk(map[string]any{"content": folded}, nil)) {
+							return
+						}
+						continue
+					}
+					if !send(chunk(map[string]any{"tool_result": map[string]any{
+						"tool_call_id": ev.ToolID,
+						"content":      truncate(ev.Result, toolResultMaxRunes),
+						"is_error":     ev.IsError,
+					}}, nil)) {
+						return
+					}
+				case "refused":
+					if !sendError(publicError{Error: publicErrorBody{
+						Message: msgFilter, Type: "invalid_request_error", Param: nil, Code: "content_filter",
+					}}) {
+						return
+					}
+					if !sendDone() {
+						return
+					}
 					return
-				}
-			case "refused":
-				if !sendError(publicError{Error: publicErrorBody{
-					Message: msgFilter, Type: "invalid_request_error", Param: nil, Code: "content_filter",
-				}}) {
-					return
-				}
-				if !sendDone() {
-					return
-				}
-				return
-			case "error":
-				finished = true
-				if !sendUpstreamError() {
-					return
-				}
-			case "result":
-				finished = true
-				usage := tokenEstimate(prompt, content.String(), ev.Ratio)
-				final := chunk(map[string]any{}, "stop")
-				final["usage"] = usageBody(usage)
-				if !send(final) {
-					return
+				case "error":
+					finished = true
+					if !sendUpstreamError() {
+						return
+					}
+				case "result":
+					finished = true
+					usage := tokenEstimate(prompt, content.String(), ev.Ratio)
+					final := chunk(map[string]any{}, "stop")
+					final["usage"] = usageBody(usage)
+					if !send(final) {
+						return
+					}
 				}
 			}
 		}
@@ -448,38 +458,39 @@ func collectCompletion(prompt string, events <-chan []byte, errs <-chan error) (
 	finished := false
 	seen := map[string]bool{}
 	for line := range events {
-		ev := parseEngine(line)
-		switch ev.Kind {
-		case "text":
-			b.WriteString(ev.Text)
-		case "tool_use":
-			if seen[ev.ToolID] {
-				continue
+		for _, ev := range parseEngine(line) {
+			switch ev.Kind {
+			case "text":
+				b.WriteString(ev.Text)
+			case "tool_use":
+				if seen[ev.ToolID] {
+					continue
+				}
+				seen[ev.ToolID] = true
+				var tc toolCall
+				tc.ID = ev.ToolID
+				tc.Type = "function"
+				tc.Function.Name = ev.Tool
+				tc.Function.Arguments = ev.Args
+				out.ToolCalls = append(out.ToolCalls, tc)
+			case "tool_result":
+				if !seen[ev.ToolID] {
+					b.WriteString(foldedToolResultText(truncate(ev.Result, toolResultMaxRunes)))
+					continue
+				}
+				out.ToolResults = append(out.ToolResults, toolResult{
+					ToolCallID: ev.ToolID,
+					Content:    truncate(ev.Result, toolResultMaxRunes),
+					IsError:    ev.IsError,
+				})
+			case "refused":
+				return out, errRefused
+			case "error":
+				return out, errEngine
+			case "result":
+				finished = true
+				ratio = ev.Ratio
 			}
-			seen[ev.ToolID] = true
-			var tc toolCall
-			tc.ID = ev.ToolID
-			tc.Type = "function"
-			tc.Function.Name = ev.Tool
-			tc.Function.Arguments = ev.Args
-			out.ToolCalls = append(out.ToolCalls, tc)
-		case "tool_result":
-			if !seen[ev.ToolID] {
-				b.WriteString(foldedToolResultText(truncate(ev.Result, 4000)))
-				continue
-			}
-			out.ToolResults = append(out.ToolResults, toolResult{
-				ToolCallID: ev.ToolID,
-				Content:    truncate(ev.Result, 4000),
-				IsError:    ev.IsError,
-			})
-		case "refused":
-			return out, errRefused
-		case "error":
-			return out, errEngine
-		case "result":
-			finished = true
-			ratio = ev.Ratio
 		}
 	}
 	if err := <-errs; err != nil {

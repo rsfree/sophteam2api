@@ -39,8 +39,8 @@ func TestParseEngineEvent(t *testing.T) {
 	cases := []struct {
 		name string
 		in   string
-		kind string
-		text string
+		want string // 逗号分隔的 Kind 序列
+		text string // 首个 text 事件的内容
 	}{
 		{"assistant 文本", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"答案"}]}}`, "text", "答案"},
 		{"只有思考", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}`, "", ""},
@@ -50,10 +50,146 @@ func TestParseEngineEvent(t *testing.T) {
 		{"非 JSON", `oops`, "", ""},
 	}
 	for _, c := range cases {
-		ev := parseEngine([]byte(c.in))
-		if ev.Kind != c.kind || ev.Text != c.text {
-			t.Errorf("%s: got (%q,%q)，期望 (%q,%q)", c.name, ev.Kind, ev.Text, c.kind, c.text)
+		evs := parseEngine([]byte(c.in))
+		kinds := make([]string, 0, len(evs))
+		var firstText string
+		for _, ev := range evs {
+			kinds = append(kinds, ev.Kind)
+			if firstText == "" && ev.Kind == "text" {
+				firstText = ev.Text
+			}
 		}
+		if got := strings.Join(kinds, ","); got != c.want {
+			t.Errorf("%s: Kind 序列 %q，期望 %q", c.name, got, c.want)
+		}
+		if firstText != c.text {
+			t.Errorf("%s: 文本 %q，期望 %q", c.name, firstText, c.text)
+		}
+	}
+}
+
+// 同一条 assistant 消息里的铺垫文本与 tool_use 都是事实。
+// 早期单事件实现只要存在 tool_use 就会丢弃同条消息的 text，这里钉住该回归。
+func TestParseEngineKeepsTextBeforeToolUse(t *testing.T) {
+	line := []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"我先看下文件"},{"type":"tool_use","id":"call-1","name":"Read","input":{"path":"a.go"}}]}}`)
+	evs := parseEngine(line)
+	if len(evs) != 2 {
+		t.Fatalf("事件数 = %d，期望 2：%+v", len(evs), evs)
+	}
+	if evs[0].Kind != "text" || evs[0].Text != "我先看下文件" {
+		t.Fatalf("首事件应为铺垫文本：%+v", evs[0])
+	}
+	if evs[1].Kind != "tool_use" || evs[1].ToolID != "call-1" || evs[1].Tool != "Read" {
+		t.Fatalf("次事件应为工具调用：%+v", evs[1])
+	}
+	if evs[1].Args != `{"path":"a.go"}` {
+		t.Fatalf("工具参数未透传：%q", evs[1].Args)
+	}
+}
+
+// 并行工具调用：同一条消息内的每个 tool_use 都要下发，单事件实现只留最后一个。
+func TestParseEngineKeepsAllToolUses(t *testing.T) {
+	line := []byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call-1","name":"shell","input":{"cmd":"pwd"}},{"type":"tool_use","id":"call-2","name":"Read","input":{"path":"a.go"}}]}}`)
+	evs := parseEngine(line)
+	if len(evs) != 2 {
+		t.Fatalf("事件数 = %d，期望 2：%+v", len(evs), evs)
+	}
+	if evs[0].ToolID != "call-1" || evs[1].ToolID != "call-2" {
+		t.Fatalf("工具调用顺序或 id 出错：%+v", evs)
+	}
+}
+
+// 同一条 user 消息可以携带多个工具结果，不能只取第一个。
+func TestParseEngineKeepsAllToolResults(t *testing.T) {
+	line := []byte(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call-1","content":"/tmp"},{"type":"tool_result","tool_use_id":"call-2","content":"package main","is_error":true}]}}`)
+	evs := parseEngine(line)
+	if len(evs) != 2 {
+		t.Fatalf("事件数 = %d，期望 2：%+v", len(evs), evs)
+	}
+	if evs[0].ToolID != "call-1" || evs[1].ToolID != "call-2" {
+		t.Fatalf("工具结果顺序或 id 出错：%+v", evs)
+	}
+	if !evs[1].IsError {
+		t.Fatalf("is_error 未透传：%+v", evs[1])
+	}
+}
+
+// 流式与非流式对同一工具结果必须裁到同一长度，不能因 stream 取值不同而不同。
+func TestToolResultTruncationConsistent(t *testing.T) {
+	long := strings.Repeat("字", toolResultMaxRunes+500)
+	toolUse := []byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call-1","name":"shell","input":{}}]}}`)
+	toolResultLine, err := json.Marshal(map[string]any{
+		"type": "user",
+		"message": map[string]any{"content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "call-1", "content": long},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("构造工具结果: %v", err)
+	}
+	terminal := []byte(`{"type":"result","is_error":false}`)
+
+	// 非流式
+	evCh := make(chan []byte, 3)
+	errCh := make(chan error, 1)
+	evCh <- toolUse
+	evCh <- toolResultLine
+	evCh <- terminal
+	close(evCh)
+	errCh <- nil
+	close(errCh)
+	out, err := collectCompletion("p", evCh, errCh)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(out.ToolResults) != 1 {
+		t.Fatalf("工具结果数 = %d，期望 1：%+v", len(out.ToolResults), out.ToolResults)
+	}
+	nonStream := len([]rune(out.ToolResults[0].Content))
+
+	// 流式
+	evCh2 := make(chan []byte, 3)
+	errCh2 := make(chan error, 1)
+	evCh2 <- toolUse
+	evCh2 <- toolResultLine
+	evCh2 <- terminal
+	close(evCh2)
+	errCh2 <- nil
+	close(errCh2)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	(&Server{}).chatStream(rec, req, "model", "p", evCh2, errCh2)
+
+	stream := -1
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		payload, ok := strings.CutPrefix(line, "data: ")
+		if !ok || !strings.Contains(payload, `"tool_result"`) {
+			continue
+		}
+		var frame struct {
+			Choices []struct {
+				Delta struct {
+					ToolResult *struct {
+						Content string `json:"content"`
+					} `json:"tool_result"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal([]byte(payload), &frame) != nil || len(frame.Choices) == 0 {
+			continue
+		}
+		if tr := frame.Choices[0].Delta.ToolResult; tr != nil {
+			stream = len([]rune(tr.Content))
+		}
+	}
+	if stream < 0 {
+		t.Fatalf("流式未下发 tool_result 帧：%s", rec.Body.String())
+	}
+	if stream != nonStream {
+		t.Fatalf("流式截断 %d ≠ 非流式截断 %d", stream, nonStream)
+	}
+	if want := toolResultMaxRunes + 1; nonStream != want { // truncate 截断后追加一个省略号
+		t.Fatalf("截断长度 = %d，期望 %d", nonStream, want)
 	}
 }
 

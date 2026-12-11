@@ -24,9 +24,15 @@ type engineUsage struct {
 	CompletionTokens int
 }
 
-// parseEngine 只认四种事实：assistant 文本、tool_use、tool_result、result。
+// parseEngine 把一行引擎 JSON 拆成零到多个可下发事件。
+//
+// 返回切片而非单值，是因为一条 message 天然可能承载多个事实：
+// assistant 可以同时有「铺垫文本 + 一个或多个 tool_use」，user 可以同时有多个
+// tool_result。压成单事件会让其中一部分被静默丢弃（早期版本就丢了同条消息的
+// 文本和第二个及以后的工具调用），因此这里按 content 数组顺序逐个产出。
+//
 // 思考块（thinking）不进正文，避免把推理过程当答案返回给客户端。
-func parseEngine(line []byte) engineEventCompact {
+func parseEngine(line []byte) []engineEventCompact {
 	var probe struct {
 		Type      string `json:"type"`
 		IsError   bool   `json:"is_error"`
@@ -50,52 +56,64 @@ func parseEngine(line []byte) engineEventCompact {
 		} `json:"message"`
 	}
 	if json.Unmarshal(line, &probe) != nil {
-		return engineEventCompact{}
+		return nil
 	}
 	switch probe.Type {
 	case "assistant":
+		var out []engineEventCompact
 		var text strings.Builder
-		var ev engineEventCompact
+		flushText := func() {
+			if text.Len() == 0 {
+				return
+			}
+			out = append(out, engineEventCompact{Kind: "text", Text: text.String()})
+			text.Reset()
+		}
 		for _, c := range probe.Message.Content {
 			switch c.Type {
 			case "text":
 				text.WriteString(c.Text)
 			case "tool_use":
-				ev.Kind = "tool_use"
-				ev.ToolID = c.ID
-				ev.Tool = c.Name
-				ev.Args = string(c.Input)
-				if ev.Args == "" || ev.Args == "null" {
-					ev.Args = "{}"
+				// 文字在前、调用在后：先冲掉铺垫文本，再下发工具调用，
+				// 顺序与 content 数组一致。
+				flushText()
+				args := string(c.Input)
+				if args == "" || args == "null" {
+					args = "{}"
 				}
+				out = append(out, engineEventCompact{
+					Kind:   "tool_use",
+					ToolID: c.ID,
+					Tool:   c.Name,
+					Args:   args,
+				})
 			}
 		}
-		if ev.Kind == "" && text.Len() > 0 {
-			ev.Kind = "text"
-			ev.Text = text.String()
-		}
-		return ev
+		flushText()
+		return out
 	case "user":
+		var out []engineEventCompact
 		for _, c := range probe.Message.Content {
 			if c.Type == "tool_result" {
-				return engineEventCompact{
+				out = append(out, engineEventCompact{
 					Kind:    "tool_result",
 					ToolID:  c.ToolUseID,
 					Result:  rawText(c.Content),
 					IsError: c.IsError,
-				}
+				})
 			}
 		}
+		return out
 	case "result":
 		if probe.IsError {
 			if probe.ErrorCode == 406 {
-				return engineEventCompact{Kind: "refused"}
+				return []engineEventCompact{{Kind: "refused"}}
 			}
-			return engineEventCompact{Kind: "error"}
+			return []engineEventCompact{{Kind: "error"}}
 		}
-		return engineEventCompact{Kind: "result", Ratio: probe.Usage.ContextRatio}
+		return []engineEventCompact{{Kind: "result", Ratio: probe.Usage.ContextRatio}}
 	}
-	return engineEventCompact{}
+	return nil
 }
 
 func rawText(raw json.RawMessage) string {
