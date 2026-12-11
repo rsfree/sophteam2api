@@ -208,6 +208,9 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 | `SOPHTEAM_MODEL_BLOCK_TTL` | `86400` | 模型未开通的跳过时长（秒） |
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
 | `SOPHTEAM_MODEL_ALIASES` | 空 | 别名映射，`gmodel=GLM-5.3,fast=GLM-5.2`；非法条目自动丢弃 |
+| `SOPHTEAM_REQLOG_SIZE` | `2000` | 请求明细保留条数（内存环形缓冲，不落盘） |
+| `SOPHTEAM_CACHE_TTL` | `0` | 非流式响应缓存秒数；0 = 关闭 |
+| `SOPHTEAM_CACHE_SIZE` | `500` | 缓存条目上限 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_TIMEOUT` | `600` | 上游超时（秒） |
 | `SOPHTEAM_SESSION_TOKEN` / `_REFRESH_TOKEN` | 空 | Web 会话凭证（福利 / 余额 / 用量共用）；也可在面板填写 |

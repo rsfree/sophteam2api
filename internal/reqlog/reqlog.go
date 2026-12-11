@@ -1,0 +1,210 @@
+// Package reqlog 记录请求级明细，用于回答「这次调用用了哪个号、为什么失败」。
+//
+// 池的台账只有聚合数字（requests / errors / tokens），排障时无法定位单次请求。
+// 这里保留最近 N 条明细（内存环形缓冲），不落盘——明细含模型名与错误文本，
+// 落盘会放大隐私面，且排查只需要最近窗口。
+package reqlog
+
+import (
+	"sort"
+	"sync"
+	"time"
+)
+
+// Entry 单次上游调用的明细。
+type Entry struct {
+	At           time.Time `json:"at"`
+	AccountID    string    `json:"account_id"`
+	AccountLabel string    `json:"account_label,omitempty"`
+	Model        string    `json:"model"`
+	Path         string    `json:"path"`
+	Status       int       `json:"status"`
+	LatencyMS    int64     `json:"latency_ms"`
+	PromptTokens int       `json:"prompt_tokens"`
+	OutputTokens int       `json:"output_tokens"`
+	Stream       bool      `json:"stream"`
+	CacheHit     bool      `json:"cache_hit,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	// Attempts 换号次数：>1 说明首次选号失败后重试过。
+	Attempts int `json:"attempts,omitempty"`
+}
+
+// Filter 查询过滤条件，空值表示不限。
+type Filter struct {
+	Model     string
+	AccountID string
+	OnlyError bool
+}
+
+// Stats 聚合统计。
+type Stats struct {
+	Total        int64            `json:"total"`
+	OK           int64            `json:"ok"`
+	Failed       int64            `json:"failed"`
+	CacheHits    int64            `json:"cache_hits"`
+	Tokens       int64            `json:"tokens"`
+	AvgLatencyMS int64            `json:"avg_latency_ms"`
+	ByModel      map[string]int64 `json:"by_model"`
+	ByAccount    map[string]int64 `json:"by_account"`
+	ByStatus     map[int]int64    `json:"by_status"`
+	// ModelTokens 按模型累计 token，用于判断额度花在哪。
+	ModelTokens map[string]int64 `json:"model_tokens"`
+}
+
+// Log 环形缓冲。并发安全。
+type Log struct {
+	mu      sync.Mutex
+	entries []Entry
+	head    int
+	filled  bool
+	max     int
+
+	// 累计计数不随环形覆盖丢失，聚合查询要能回答「总共多少」而不只是「最近多少」。
+	total    int64
+	ok       int64
+	failed   int64
+	cacheHit int64
+	tokens   int64
+	latency  int64
+	byModel  map[string]int64
+	byAcct   map[string]int64
+	byStatus map[int]int64
+	mdlTok   map[string]int64
+}
+
+// New 构造缓冲。max <= 0 时取默认 2000 条。
+func New(max int) *Log {
+	if max <= 0 {
+		max = 2000
+	}
+	return &Log{
+		entries:  make([]Entry, max),
+		max:      max,
+		byModel:  map[string]int64{},
+		byAcct:   map[string]int64{},
+		byStatus: map[int]int64{},
+		mdlTok:   map[string]int64{},
+	}
+}
+
+// Add 记录一条明细。
+func (l *Log) Add(e Entry) {
+	if e.At.IsZero() {
+		e.At = time.Now()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.entries[l.head] = e
+	l.head = (l.head + 1) % l.max
+	if l.head == 0 {
+		l.filled = true
+	}
+
+	l.total++
+	l.latency += e.LatencyMS
+	tok := int64(e.PromptTokens + e.OutputTokens)
+	l.tokens += tok
+	if e.CacheHit {
+		l.cacheHit++
+	}
+	if e.Status >= 200 && e.Status < 400 {
+		l.ok++
+	} else {
+		l.failed++
+	}
+	if e.Model != "" {
+		l.byModel[e.Model]++
+		l.mdlTok[e.Model] += tok
+	}
+	if e.AccountID != "" {
+		l.byAcct[e.AccountID]++
+	}
+	l.byStatus[e.Status]++
+}
+
+// Recent 按时间倒序返回最近明细。limit <= 0 时返回全部保留项。
+func (l *Log) Recent(limit int, f Filter) []Entry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	n := l.head
+	if l.filled {
+		n = l.max
+	}
+	out := make([]Entry, 0, n)
+	// 从最新往回扫，天然是时间倒序
+	for i := 0; i < n; i++ {
+		idx := (l.head - 1 - i + l.max*2) % l.max
+		e := l.entries[idx]
+		if e.At.IsZero() {
+			continue
+		}
+		if f.Model != "" && e.Model != f.Model {
+			continue
+		}
+		if f.AccountID != "" && e.AccountID != f.AccountID {
+			continue
+		}
+		if f.OnlyError && e.Status >= 200 && e.Status < 400 {
+			continue
+		}
+		out = append(out, e)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// Stats 返回累计聚合。
+func (l *Log) Stats() Stats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	s := Stats{
+		Total:       l.total,
+		OK:          l.ok,
+		Failed:      l.failed,
+		CacheHits:   l.cacheHit,
+		Tokens:      l.tokens,
+		ByModel:     map[string]int64{},
+		ByAccount:   map[string]int64{},
+		ByStatus:    map[int]int64{},
+		ModelTokens: map[string]int64{},
+	}
+	if l.total > 0 {
+		s.AvgLatencyMS = l.latency / l.total
+	}
+	for k, v := range l.byModel {
+		s.ByModel[k] = v
+	}
+	for k, v := range l.byAcct {
+		s.ByAccount[k] = v
+	}
+	for k, v := range l.byStatus {
+		s.ByStatus[k] = v
+	}
+	for k, v := range l.mdlTok {
+		s.ModelTokens[k] = v
+	}
+	return s
+}
+
+// TopModels 按调用量倒序返回模型名，便于面板直接展示。
+func (s Stats) TopModels(n int) []string {
+	keys := make([]string, 0, len(s.ByModel))
+	for k := range s.ByModel {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if s.ByModel[keys[i]] != s.ByModel[keys[j]] {
+			return s.ByModel[keys[i]] > s.ByModel[keys[j]]
+		}
+		return keys[i] < keys[j]
+	})
+	if n > 0 && len(keys) > n {
+		keys = keys[:n]
+	}
+	return keys
+}

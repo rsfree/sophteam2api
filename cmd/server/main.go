@@ -22,6 +22,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/proxy"
+	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/sat"
 	"github.com/rsfree/sophteam2api/internal/sessions"
 	"github.com/rsfree/sophteam2api/internal/upstream"
@@ -98,6 +99,12 @@ func main() {
 
 	handler := proxy.New(p, cfg.Upstream, cfg.LocalKey, cfg.Allowlist, cfg.MaxRetry, cfg.Timeout)
 	handler.Aliases = cfg.Aliases
+	reqLog := reqlog.New(envInt("SOPHTEAM_REQLOG_SIZE", 2000))
+	handler.ReqLog = reqLog
+	handler.Cache = proxy.NewCache(
+		time.Duration(envInt("SOPHTEAM_CACHE_TTL", 0))*time.Second,
+		envInt("SOPHTEAM_CACHE_SIZE", 500),
+	)
 
 	// 福利中心：签到 / 任务 / 邀请 / 交互会话。
 	// 交互会话执行器走号池真实调用，确保上报的每一秒都对应一次成功的模型请求。
@@ -171,6 +178,7 @@ func main() {
 		TeamClient: teamClient,
 		SAT:        satSvc,
 		Code:       codeRunner,
+		ReqLog:     reqLog,
 	}
 
 	mux := http.NewServeMux()
@@ -183,6 +191,8 @@ func main() {
 			"upstream": cfg.Upstream,
 			"pool":     p.Stats(),
 			"sessions": sessionStats,
+			"cache":    handler.Cache.Stats(),
+			"reqlog":   reqLog.Stats(),
 			"uptime":   int(time.Since(apiSrv.StartedAt).Seconds()),
 			"counters": map[string]any{
 				"requests":        handler.Requests,

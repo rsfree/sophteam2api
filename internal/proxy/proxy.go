@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/pool"
+	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/upstream"
 )
 
@@ -25,7 +26,11 @@ type Handler struct {
 	Allowlist map[string]bool
 	// Aliases 别名 → 上游真实模型名。别名让客户端可以用简短稳定的名字，
 	// 也让「换套餐/换模型」不必改客户端代码。
-	Aliases  map[string]string
+	Aliases map[string]string
+	// ReqLog 请求级明细；nil = 不记录。
+	ReqLog *reqlog.Log
+	// Cache 非流式响应缓存；nil 或 TTL=0 表示关闭。
+	Cache    *responseCache
 	MaxRetry int
 	Timeout  time.Duration
 	Client   *http.Client
@@ -173,6 +178,18 @@ func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 
 // ServeV1 代理 /v1/* 全部路径。
 func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	rec := reqlog.Entry{At: start, Path: r.URL.Path}
+	// 用 defer 统一落账，避免换号/早退分支漏记。rec.Status == 0 表示
+	// 请求在到达上游前就被本地拒绝（未授权 / 读体失败），不计入明细。
+	defer func() {
+		if h.ReqLog == nil || rec.Status == 0 {
+			return
+		}
+		rec.LatencyMS = time.Since(start).Milliseconds()
+		h.ReqLog.Add(rec)
+	}()
+
 	if !h.Authorized(r) {
 		writeError(w, http.StatusUnauthorized, "invalid local api key", "invalid_api_key")
 		return
@@ -186,8 +203,36 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 	// 别名先解析成上游真实模型名：选号、白名单校验、上游请求都要用真名。
 	body, model := rewriteModel(body, h.Aliases)
 	if model != "" && h.Allowlist != nil && !h.Allowlist[model] {
+		rec.Model, rec.Status = model, http.StatusForbidden
+		rec.Error = "model_not_allowed"
 		writeError(w, http.StatusForbidden, fmt.Sprintf("模型 %q 不在白名单内", model), "model_not_allowed")
 		return
+	}
+	rec.Model = model
+
+	// 只缓存确定性的非流式补全请求。流式无法缓存（客户端期待增量到达），
+	// 其余路径（models、billing 等）本身就没有缓存价值。
+	cacheable := h.Cache.Enabled() && r.Method == http.MethodPost &&
+		strings.Contains(r.URL.Path, "/chat/completions")
+	var ckey string
+	if cacheable {
+		var probe struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		if probe.Stream {
+			cacheable = false
+		} else {
+			ckey = cacheKey(body)
+			if hit, ok := h.Cache.get(ckey); ok {
+				rec.Status, rec.CacheHit = http.StatusOK, true
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("x-sophteam-cache", "hit")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(hit)
+				return
+			}
+		}
 	}
 
 	querySuffix := ""
@@ -217,6 +262,7 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 
 		// 基址按账号取：同一请求换号时，目标入口可能随账号切换。
 		target := h.baseFor(acct) + r.URL.Path + querySuffix
+		rec.AccountID, rec.AccountLabel, rec.Attempts = acct.ID, acct.Label, attempt+1
 		resp, release, err := h.roundTrip(r, target, body, acct)
 		if err != nil {
 			h.Pool.Release(acct)
@@ -238,6 +284,8 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 				h.Retries++
 				continue
 			}
+			rec.Status = resp.StatusCode
+			rec.Error = truncateErr(string(payload))
 			copyHeaders(w.Header(), resp.Header)
 			if act.Cooldown != "" {
 				w.Header().Set("x-sophteam-pool-action", act.Cooldown)
@@ -272,6 +320,7 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 			release()
 			h.Pool.Release(acct)
 			h.Pool.NoteSuccess(acct, model, pool.Usage{})
+			rec.Status, rec.Stream = resp.StatusCode, true
 			return
 		}
 
@@ -279,14 +328,31 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 		_ = resp.Body.Close()
 		release()
 		h.Pool.Release(acct)
-		h.Pool.NoteSuccess(acct, model, parseUsage(payload))
+		u := parseUsage(payload)
+		h.Pool.NoteSuccess(acct, model, u)
+		rec.Status = resp.StatusCode
+		rec.PromptTokens, rec.OutputTokens = int(u.PromptTokens), int(u.CompletionTokens)
+		if cacheable && resp.StatusCode == http.StatusOK {
+			h.Cache.put(ckey, payload)
+			w.Header().Set("x-sophteam-cache", "miss")
+		}
 		copyHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(payload)
 		return
 	}
 
+	rec.Status, rec.Error = http.StatusServiceUnavailable, "pool_exhausted"
 	writeError(w, http.StatusServiceUnavailable, "号池暂无可用账号承接该模型", "pool_exhausted")
+}
+
+// truncateErr 把上游错误体压到可读长度：明细是排障用的，不需要整页 HTML。
+func truncateErr(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 240 {
+		return s[:240] + "…"
+	}
+	return s
 }
 
 // roundTrip 发出上游请求。

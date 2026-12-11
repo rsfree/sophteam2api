@@ -224,3 +224,82 @@ func TestServeModelsAnnotatesStatusAndAliases(t *testing.T) {
 		t.Fatalf("别名条目异常: %v", al)
 	}
 }
+
+// ── 响应缓存 ────────────────────────────
+
+func TestCacheHitAndMiss(t *testing.T) {
+	var upstreamCalls int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer up.Close()
+
+	h := newProxyForTest(t, up.URL)
+	h.Cache = NewCache(time.Minute, 10)
+
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	// 第一次：miss，打上游
+	rec1 := httptest.NewRecorder()
+	h.ServeV1(rec1, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	if rec1.Code != 200 || upstreamCalls != 1 {
+		t.Fatalf("首次请求 code=%d calls=%d", rec1.Code, upstreamCalls)
+	}
+	if rec1.Header().Get("x-sophteam-cache") != "miss" {
+		t.Fatalf("首次应标 miss，实际 %q", rec1.Header().Get("x-sophteam-cache"))
+	}
+	// 第二次：hit，不打上游
+	rec2 := httptest.NewRecorder()
+	h.ServeV1(rec2, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	if rec2.Header().Get("x-sophteam-cache") != "hit" {
+		t.Fatalf("第二次应标 hit，实际 %q", rec2.Header().Get("x-sophteam-cache"))
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("命中后不应再打上游，实际 calls=%d", upstreamCalls)
+	}
+	if rec2.Body.String() != rec1.Body.String() {
+		t.Fatal("命中响应体应与首次一致")
+	}
+}
+
+// 流式请求不能被缓存：客户端期待增量到达。
+func TestCacheSkipsStream(t *testing.T) {
+	var calls int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	h := newProxyForTest(t, up.URL)
+	h.Cache = NewCache(time.Minute, 10)
+	body := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	for i := 0; i < 2; i++ {
+		h.ServeV1(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	}
+	if calls != 2 {
+		t.Fatalf("流式请求不应命中缓存，上游调用 %d 次（期望 2）", calls)
+	}
+}
+
+// TTL=0 即关闭：默认不改变行为。
+func TestCacheDisabledByDefault(t *testing.T) {
+	var calls int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer up.Close()
+	h := newProxyForTest(t, up.URL)
+	h.Cache = NewCache(0, 10)
+	body := `{"model":"m","messages":[]}`
+	for i := 0; i < 2; i++ {
+		h.ServeV1(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	}
+	if calls != 2 {
+		t.Fatalf("TTL=0 应完全不缓存，上游调用 %d 次", calls)
+	}
+}

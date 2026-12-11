@@ -6,12 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
+	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/sat"
 	"github.com/rsfree/sophteam2api/internal/sessions"
 	"github.com/rsfree/sophteam2api/internal/upstream"
@@ -37,6 +39,8 @@ type Server struct {
 	SAT *sat.Service
 	// Code 编码代理（官方 SophCode 引擎）
 	Code *code.Runner
+	// ReqLog 请求级明细（排障用）；nil = 未启用
+	ReqLog *reqlog.Log
 }
 
 // 面板路径。与 workbuddy2api 对齐：页面在 /panel/，接口在 /panel/api/*。
@@ -80,6 +84,7 @@ func (s *Server) registerCore(mux *http.ServeMux, p string) {
 	mux.HandleFunc("GET "+p+"/models", s.models)
 	mux.HandleFunc("GET "+p+"/billing", s.billing)
 	mux.HandleFunc("GET "+p+"/usage", s.usage)
+	mux.HandleFunc("GET "+p+"/requests", s.requests)
 	mux.HandleFunc("GET "+p+"/plan", s.plan)
 }
 
@@ -444,4 +449,36 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 		delete(out, "errors")
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// requests 返回请求级明细与累计聚合。
+//
+// 池的台账只有聚合数字，排障时无法定位单次请求；这里回答
+// 「这次调用用了哪个号、换了几次号、为什么失败」。
+func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	if s.ReqLog == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "entries": []any{}})
+		return
+	}
+	q := r.URL.Query()
+	limit := 100
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 2000 {
+		limit = n
+	}
+	f := reqlog.Filter{
+		Model:     q.Get("model"),
+		AccountID: q.Get("account"),
+		OnlyError: q.Get("errors") == "1",
+	}
+	st := s.ReqLog.Stats()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":    true,
+		"entries":    s.ReqLog.Recent(limit, f),
+		"stats":      st,
+		"top_models": st.TopModels(10),
+	})
 }
