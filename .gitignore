@@ -29,3 +29,6 @@ recon/flows/
 deploy/**/.env
 deploy/**/artifacts/
 deploy/**/data/
+
+# 本地构建产物（含部署用的 linux-amd64 二进制）
+artifacts/
