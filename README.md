@@ -80,6 +80,14 @@ print(client.chat.completions.create(
 | POST | `/v1/responses` | OpenAI Responses API |
 | GET | `/v1/models` | 模型目录；配置白名单时自动过滤，附 `_pool` 实测矩阵 |
 | * | `/v1/{path}` | 其余路径原样透传 |
+| POST | `/sat/v1/chat/completions` | SAT 通道（设备授权 + 运行租约），与号池链路并行 |
+| GET | `/sat/v1/models` | SAT 通道的模型目录 |
+| GET | `*/sat` | SAT 状态：登录态 / 租约 / 凭证到期 |
+| POST | `*/sat/device` | 申请设备码（返回授权链接与 user_code） |
+| POST | `*/sat/device/poll` | 兑换设备码（pending 时返回 `status: pending`） |
+| POST | `*/sat/login` | 阻塞式兑换（内部轮询，`wait_seconds` 默认 120） |
+| POST | `*/sat/refresh` \| `/sat/lease` \| `/sat/token` | 手动续期 / 取租约 / 取当前 SAT |
+| DELETE | `*/sat/lease` | 释放租约 |
 | GET | `/panel/` | 号池管理面板（HTML） |
 | * | `/panel/api/*` | 号池管理 API（JSON） |
 | GET | `/panel/api/welfare` | 福利中心总览（签到状态 / 任务进度 / 交互会话 / 今日配额） |
@@ -234,6 +242,41 @@ curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: applicatio
 把福利码拼进 `?invite=` 链接会被判 `growth_code_not_found`。详见 [`recon/GROWTH-INVITE.md`](recon/GROWTH-INVITE.md)。
 
 **不做的事**：批量注册、代收验证码、跨会话自动绑码。链的长度只能等于真实手机号数量。
+
+## 5.7 SAT 通道（设备授权 + 租约）
+
+用途：不依赖桌面客户端取得推理凭证。链路与官方 headless CLI 完全一致：
+
+```
+POST /api/open-apis/sophcode-cli/auth/device        -> device_code + user_code（匿名可调）
+   浏览器打开 https://sophnet.com/authorize.html?user_code=XXXX 确认（唯一人工步骤）
+POST /api/open-apis/sophcode-cli/auth/device/token  -> access_token / refresh_token
+POST /api/open-apis/sophcode-cli/auth/refresh       -> 轮换（一次性，只有本服务持有）
+POST /api/open-apis/sophcode-cli/runtime/leases     -> leaseId / leaseEpoch
+POST .../runtime/leases/{id}/qoder-token            -> 短期 SAT
+POST {relayBase}/v1/chat/completions  Bearer <SAT>
+```
+
+三步走通：
+
+```bash
+curl -X POST -H "Authorization: Bearer $ADMIN" http://127.0.0.1:8788/panel/api/sat/device
+# 浏览器确认后：
+curl -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+     -d '{"device_code":"<上一步返回>","wait_seconds":180}' \
+     http://127.0.0.1:8788/panel/api/sat/login
+
+curl -s http://127.0.0.1:8788/sat/v1/chat/completions \
+  -H "Authorization: Bearer sk-sophteam" -H "Content-Type: application/json" \
+  -d '{"model":"GLM-5.2","messages":[{"role":"user","content":"你好"}]}'
+```
+
+**设计要点**
+
+- SAT 按需签发并缓存到过期前 60 秒；上游返回 401 时作废缓存、重签并重试一次。
+- 租约心跳暂由请求驱动（无请求不续租）；`DELETE */sat/lease` 可主动释放。
+- 凭证链与福利中心的 Web 会话完全独立：两套 refresh token，各自续期互不影响。
+- 与号池的边界：`/v1/*` 走 `stkp-` 密钥池，`/sat/v1/*` 走设备授权，互不干扰。
 
 ## 6. 行为约定
 
