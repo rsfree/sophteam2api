@@ -490,6 +490,11 @@ commit message 含 `[skip release]` 时分支推送跳过发版；tag 推送不�
 
 ## 8. 已知限制
 
+- **`/code` 通道只能在 macOS 宿主上跑。** SophCode 引擎是 `Sophteam.app` 内置的
+  darwin 二进制（`Contents/Resources/engine/sophcode-engine`），Linux 上没有对应产物。
+  Linux 部署（如 ai-prod）上 `engine_ready=false`，`/code/v1/*` 一律返回
+  `503 service_unavailable`；`/v1/*` 推理代理不受影响。
+  需要编码代理时把服务跑在 macOS 上（本地或一台 Mac 宿主）。
 - 上游 `stkp-` 密钥的可用模型由 **Token Plan（Coding Plan）套餐**决定。未纳入套餐的模型返回
   `403 MODEL_NOT_IN_TOKEN_PLAN`，属于账号授权范围，与本服务无关。
 - `/v1/models` 返回的是平台全量目录，与「该密钥实际可调用」的集合不一致。
