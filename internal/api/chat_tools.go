@@ -530,9 +530,8 @@ func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, te
 				"message":       map[string]any{"role": "assistant", "content": text},
 				"finish_reason": "stop",
 			}},
-		}
-		if em := engineMetaMapIfAny(meta); em != nil {
-			resp["_engine"] = em
+			// 工具路径此前漏了 usage：客户端在这里拿不到任何用量信息。
+			"usage": usageMap(meta, text, model),
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -562,10 +561,16 @@ func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, te
 	if text != "" {
 		frame(map[string]any{"content": text}, nil)
 	}
-	last := chunkOf(map[string]any{}, "stop")
-	if em := engineMetaMapIfAny(meta); em != nil {
-		last["_engine"] = em
+	// 流式末帧前补标准 usage chunk（此位置此前放的是 _engine 扩展字段）。
+	if u := usageMap(meta, text, model); len(u) > 0 {
+		if b, err := json.Marshal(map[string]any{
+			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+			"choices": []map[string]any{}, "usage": u,
+		}); err == nil {
+			fmt.Fprintf(w, "data: %s\n\n", b)
+		}
 	}
+	last := chunkOf(map[string]any{}, "stop")
 	if b, err := json.Marshal(last); err == nil {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 	}
@@ -585,9 +590,7 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 				"message":       msg,
 				"finish_reason": "tool_calls",
 			}},
-		}
-		if em := engineMetaMapIfAny(meta); em != nil {
-			resp["_engine"] = em
+			"usage": usageMap(meta, text, model),
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -623,10 +626,15 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 			"function": map[string]any{"name": c.Function.Name, "arguments": c.Function.Arguments},
 		}}}, nil)
 	}
-	last := chunkOf(map[string]any{}, "tool_calls")
-	if em := engineMetaMapIfAny(meta); em != nil {
-		last["_engine"] = em
+	if u := usageMap(meta, text, model); len(u) > 0 {
+		if b, err := json.Marshal(map[string]any{
+			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+			"choices": []map[string]any{}, "usage": u,
+		}); err == nil {
+			fmt.Fprintf(w, "data: %s\n\n", b)
+		}
 	}
+	last := chunkOf(map[string]any{}, "tool_calls")
 	if b, err := json.Marshal(last); err == nil {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 	}
