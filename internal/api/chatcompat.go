@@ -698,14 +698,6 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 	finished := false
 	seen := map[string]bool{}
 	for line := range events {
-		// 临时诊断：任何含 usage/tokens 的原始行都打出来，用于确认引擎
-		// 是否在 result 之外的地方藏了 token 计数。
-		if raw := string(line); strings.Contains(raw, `"usage"`) || strings.Contains(raw, `"tokens"`) {
-			if len(raw) > 700 {
-				raw = raw[:700] + "…"
-			}
-			log.Printf("[code] RAW_TOKEN_BEARING %s", raw)
-		}
 		for _, ev := range parseEngine(line) {
 			switch ev.Kind {
 			case "text":
