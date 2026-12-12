@@ -196,6 +196,9 @@ type engineMeta struct {
 	NumTurns   int
 	DurationMS int64
 	Ratio      float64
+	// 引擎自报的 token 数。实测多数情况为 0，因此只在 >0 时采信。
+	InputTokens  int
+	OutputTokens int
 }
 
 func engineMetaMap(m engineMeta) map[string]any {
@@ -453,7 +456,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"message":       message,
 			"finish_reason": finishReason(truncated),
 		}},
-		"usage": usageMap(out.Engine.Ratio, out.Content, model),
+		"usage": usageMap(out.Engine, out.Content, model),
 	}
 	// 扣费与耗时只写日志：客户端响应头保持干净。
 	if out.Engine.Credits > 0 || out.Engine.DurationMS > 0 {
@@ -725,11 +728,17 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 				return out, errEngine
 			case "result":
 				finished = true
+				// 诊断：引擎是否真的自报了 token（实测多为 0，留一行日志便于
+				// 上游开始回报时能立即发现）。
+				log.Printf("[code] result usage in=%d out=%d ratio=%.6f credits=%.6f",
+					ev.InputTokens, ev.OutputTokens, ev.Ratio, ev.Credits)
 				out.Engine = engineMeta{
-					Credits:    ev.Credits,
-					NumTurns:   ev.NumTurns,
-					DurationMS: ev.DurationMS,
-					Ratio:      ev.Ratio,
+					Credits:      ev.Credits,
+					NumTurns:     ev.NumTurns,
+					DurationMS:   ev.DurationMS,
+					Ratio:        ev.Ratio,
+					InputTokens:  ev.InputTokens,
+					OutputTokens: ev.OutputTokens,
 				}
 			}
 		}
@@ -948,8 +957,19 @@ func estimateTokens(ratio float64, completion, alias string) (prompt, comp, tota
 }
 
 // usageMap 构造 OpenAI 风格的 usage 对象。
-func usageMap(ratio float64, completion, alias string) map[string]any {
-	p, c, t := estimateTokens(ratio, completion, alias)
+//
+// 引擎若自报了 input/output token（实测极少），直接用真值；否则回退到
+// 按 context_usage_ratio 与字符数的估算。这样一旦上游开始回报 token，
+// 无需改代码就能自动变准。
+func usageMap(meta engineMeta, completion, alias string) map[string]any {
+	if meta.InputTokens > 0 || meta.OutputTokens > 0 {
+		return map[string]any{
+			"prompt_tokens":     meta.InputTokens,
+			"completion_tokens": meta.OutputTokens,
+			"total_tokens":      meta.InputTokens + meta.OutputTokens,
+		}
+	}
+	p, c, t := estimateTokens(meta.Ratio, completion, alias)
 	return map[string]any{
 		"prompt_tokens":     p,
 		"completion_tokens": c,

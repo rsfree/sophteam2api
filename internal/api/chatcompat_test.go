@@ -429,7 +429,7 @@ func TestEstimateTokens(t *testing.T) {
 }
 
 func TestUsageMapShape(t *testing.T) {
-	m := usageMap(0.002, "你好", "gmodel")
+	m := usageMap(engineMeta{Ratio: 0.002}, "你好", "gmodel")
 	for _, k := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
 		if _, ok := m[k]; !ok {
 			t.Fatalf("缺少字段 %s", k)

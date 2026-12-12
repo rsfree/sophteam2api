@@ -7,14 +7,18 @@ import (
 
 // engineEventCompact 是从引擎 JSON 行里抽出的事实。
 type engineEventCompact struct {
-	Kind    string // text / tool_use / tool_result / result / refused / error
-	Text    string
-	ToolID  string
-	Tool    string
-	Args    string
-	Result  string
-	IsError bool
-	Ratio   float64
+	Kind string // text / tool_use / tool_result / result / refused / error
+	// InputTokens/OutputTokens 来自 result.usage。引擎是否真的填充未知，
+	// 调用方必须用 >0 判断，不能假使有值。
+	InputTokens  int
+	OutputTokens int
+	Text         string
+	ToolID       string
+	Tool         string
+	Args         string
+	Result       string
+	IsError      bool
+	Ratio        float64
 	// Credits / DurationMS / NumTurns 只在 result 事件上有效。
 	// 引擎不回报 token（input/output 恒 0），但会给出真实扣费 credits，
 	// 这是唯一可对账的成本口径，必须透出而不是只写日志。
@@ -114,11 +118,13 @@ func parseEngine(line []byte) []engineEventCompact {
 			return []engineEventCompact{{Kind: "error"}}
 		}
 		return []engineEventCompact{{
-			Kind:       "result",
-			Ratio:      probe.Usage.ContextRatio,
-			Credits:    probe.TotalCredits,
-			DurationMS: probe.DurationMS,
-			NumTurns:   probe.NumTurns,
+			Kind:         "result",
+			Ratio:        probe.Usage.ContextRatio,
+			Credits:      probe.TotalCredits,
+			DurationMS:   probe.DurationMS,
+			NumTurns:     probe.NumTurns,
+			InputTokens:  probe.Usage.InputTokens,
+			OutputTokens: probe.Usage.OutputTokens,
 		}}
 	}
 	return nil
