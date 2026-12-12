@@ -13,7 +13,7 @@ name: sophteam2api
 services:
   app:
     build: .
-    image: sophteam2api:0.3.31
+    image: sophteam2api:0.3.32
     restart: unless-stopped
     env_file: .env
     environment:
