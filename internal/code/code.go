@@ -77,6 +77,14 @@ type Request struct {
 	// 纯聊天场景下这样做能省掉引擎主动扫描工作区的开销（实测有一轮因此
 	// 花了 104s），客户端声明的 MCP 工具不受影响。
 	DisableTools bool `json:"disable_tools,omitempty"`
+	// Thinking 是思考模式：auto / adaptive / enabled / disabled
+	// （引擎 --thinking 的四个合法值）。
+	Thinking string `json:"thinking,omitempty"`
+	// ThinkingBudget 是固定思考 token 预算，引擎侧隐含 thinking=enabled。
+	ThinkingBudget int `json:"thinking_budget,omitempty"`
+	// ReasoningEffort 是思考强度档位：low / medium / high / max
+	// （SDK 的 EffortLevel；max 为本引擎独有，OpenAI 只到 high）。
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 
 	// Images 是随提示一起下发的图片块。引擎协议支持 base64 与 url 两种源
 	// （见 SDK 的 ImageContentBlock），因此不需要落盘成附件再传 --attachment。
@@ -146,6 +154,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 	if req.DisableTools || r.cfg.DisableTools {
 		args = append(args, "--tools", "")
 	}
+	args = append(args, thinkingArgs(req.Thinking, req.ThinkingBudget, req.ReasoningEffort)...)
 	if req.SessionID != "" {
 		if req.Resume {
 			args = append(args, "--resume", req.SessionID)
@@ -632,4 +641,22 @@ func contentBlocks(prompt string, images []ImageBlock) []any {
 		blocks = append(blocks, img)
 	}
 	return blocks
+}
+
+// thinkingArgs 把思考控制参数转成引擎参数。
+//
+// 三个参数都为空时返回 nil —— 不传任何相关 flag，引擎行为与改动前完全一致，
+// 避免给未使用该能力的调用方引入行为变化。
+func thinkingArgs(mode string, budget int, effort string) []string {
+	var out []string
+	if mode != "" {
+		out = append(out, "--thinking", mode)
+	}
+	if budget > 0 {
+		out = append(out, "--thinking-budget", strconv.Itoa(budget))
+	}
+	if effort != "" {
+		out = append(out, "--reasoning-effort", effort)
+	}
+	return out
 }

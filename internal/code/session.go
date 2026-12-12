@@ -105,6 +105,7 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 	if model != "" {
 		args = append(args, "--model", model)
 	}
+	args = append(args, thinkingArgs(req.Thinking, req.ThinkingBudget, req.ReasoningEffort)...)
 	// MCP 工具要显式放行：dont_ask 模式下未列入 --allowed-tools 的工具
 	// 会被判为「需要审批但无法弹窗」而直接拒绝。
 	for _, t := range req.MCPTools {

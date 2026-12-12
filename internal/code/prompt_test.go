@@ -104,3 +104,29 @@ func TestContentBlocks(t *testing.T) {
 		}
 	}
 }
+
+// 三个参数都为空时必须不产生任何 flag —— 否则未使用该能力的调用方
+// 会遭遇行为变化。
+func TestThinkingArgsEmpty(t *testing.T) {
+	if got := thinkingArgs("", 0, ""); got != nil {
+		t.Fatalf("空参数应返回 nil，实际 %v", got)
+	}
+}
+
+func TestThinkingArgsOrder(t *testing.T) {
+	got := thinkingArgs("enabled", 2048, "high")
+	want := []string{"--thinking", "enabled", "--thinking-budget", "2048", "--reasoning-effort", "high"}
+	if len(got) != len(want) {
+		t.Fatalf("参数个数 = %d，期望 %d（%v）", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 项 = %q，期望 %q", i, got[i], want[i])
+		}
+	}
+	// 只给 budget 时不应凭空补 --thinking（引擎自己隐含 enabled）
+	only := thinkingArgs("", 512, "")
+	if len(only) != 2 || only[0] != "--thinking-budget" {
+		t.Fatalf("仅 budget 时应只有 2 项，实际 %v", only)
+	}
+}

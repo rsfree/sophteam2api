@@ -399,12 +399,16 @@ func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatR
 	// 会话必须脱离 HTTP 请求的生命周期：本轮返回后客户端还要执行工具再回填，
 	// 用 r.Context() 会在响应写出时取消，把引擎一起杀掉（write |1: file already closed）。
 	// 生命周期交给 Session 自己的超时与 Close。
+	think, _ := parseThink(&req) // 外层 chatCompletions 已校验
 	sess, err := s.Code.RunSession(context.Background(), code.Request{
-		Prompt:         prompt,
-		Model:          model,
-		PermissionMode: s.Chat.permission(),
-		WorkDir:        workdir,
-		MCPTools:       tools,
+		Prompt:          prompt,
+		Model:           model,
+		PermissionMode:  s.Chat.permission(),
+		WorkDir:         workdir,
+		MCPTools:        tools,
+		Thinking:        think.Mode,
+		ThinkingBudget:  think.Budget,
+		ReasoningEffort: think.Effort,
 	})
 	if err != nil {
 		s.chatMapEngineError(w, err)

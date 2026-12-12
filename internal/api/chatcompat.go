@@ -57,6 +57,13 @@ type chatRequest struct {
 	TopP                *float64        `json:"top_p,omitempty"`
 	Stop                json.RawMessage `json:"stop,omitempty"`
 	N                   *int            `json:"n,omitempty"`
+	// ReasoningEffort 是 OpenAI 标准的思考强度档位：
+	// minimal / low / medium / high（另接受引擎原生的 max）。
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
+	// Thinking 兼容两种写法：
+	//   "enabled" / "disabled" / "auto" / "adaptive"
+	//   {"type":"enabled","budget_tokens":2048}
+	Thinking json.RawMessage `json:"thinking,omitempty"`
 }
 
 type publicError struct {
@@ -352,6 +359,12 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
 	}
+	// 思考参数非法时直接 400：静默忽略会让调用方以为设置生效了，
+	// 而这类参数的差异只体现在延迟和费用上，用户很难自己发现。
+	if _, err := parseThink(&req); err != nil {
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+		return
+	}
 
 	entryModel := strings.TrimSpace(req.Model)
 	// 入口暴露真实模型名（GLM-5.3），引擎只认别名（gmodel）：这里做重定向。
@@ -414,12 +427,16 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 权限模式由服务端策略固定：调用方无权借此打开写/执行能力。
+	think, _ := parseThink(&req) // 已在上文校验过，此处不会出错
 	runReq := code.Request{
-		Prompt:         prompt,
-		Model:          model,
-		Images:         resolveImageURLs(extractImages(req.Messages)),
-		PermissionMode: s.Chat.permission(),
-		WorkDir:        workdir,
+		Prompt:          prompt,
+		Model:           model,
+		Images:          resolveImageURLs(extractImages(req.Messages)),
+		PermissionMode:  s.Chat.permission(),
+		WorkDir:         workdir,
+		Thinking:        think.Mode,
+		ThinkingBudget:  think.Budget,
+		ReasoningEffort: think.Effort,
 	}
 	events, errs, err := s.Code.Stream(r.Context(), runReq)
 	if err != nil {
@@ -1233,4 +1250,89 @@ func (l outputLimits) hitStop(content string) bool {
 		}
 	}
 	return false
+}
+
+// thinkSpec 是解析后的思考控制参数，直接映射到引擎的三个 flag。
+type thinkSpec struct {
+	Mode   string // auto / adaptive / enabled / disabled
+	Budget int    // >0 时引擎隐含 enabled
+	Effort string // low / medium / high / max
+}
+
+// maxThinkBudget 是思考预算的防护上限。引擎未声明上限，这里取 128K ——
+// 超过常规上下文窗口一半的预算没有实际意义，但会显著拉高延迟与费用。
+const maxThinkBudget = 128000
+
+var (
+	validThinkModes = map[string]bool{"auto": true, "adaptive": true, "enabled": true, "disabled": true}
+	// 引擎 EffortLevel 是 low/medium/high/max。OpenAI 的 minimal 语义是
+	// 「几乎不思考」，映射到引擎最低档 low —— 引擎没有更低的档位。
+	effortAlias = map[string]string{"minimal": "low"}
+	validEffort = map[string]bool{"low": true, "medium": true, "high": true, "max": true}
+)
+
+// parseThink 解析 reasoning_effort 与 thinking。
+//
+// 两者都缺省时返回零值，调用方据此不传任何 flag（保持旧行为）。
+func parseThink(req *chatRequest) (thinkSpec, error) {
+	var sp thinkSpec
+
+	if req.ReasoningEffort != nil {
+		v := strings.ToLower(strings.TrimSpace(*req.ReasoningEffort))
+		if v != "" {
+			if alias, ok := effortAlias[v]; ok {
+				v = alias
+			}
+			if !validEffort[v] {
+				return sp, fmt.Errorf("invalid reasoning_effort %q", v)
+			}
+			sp.Effort = v
+		}
+	}
+
+	if len(req.Thinking) > 0 {
+		// 字符串形式
+		var mode string
+		if json.Unmarshal(req.Thinking, &mode) == nil {
+			mode = strings.ToLower(strings.TrimSpace(mode))
+			if mode != "" {
+				if !validThinkModes[mode] {
+					return sp, fmt.Errorf("invalid thinking %q", mode)
+				}
+				sp.Mode = mode
+			}
+		} else {
+			var obj struct {
+				Type         string `json:"type"`
+				BudgetTokens int    `json:"budget_tokens"`
+				Budget       int    `json:"budget"`
+			}
+			if err := json.Unmarshal(req.Thinking, &obj); err != nil {
+				return sp, fmt.Errorf("invalid thinking object")
+			}
+			if t := strings.ToLower(strings.TrimSpace(obj.Type)); t != "" {
+				if !validThinkModes[t] {
+					return sp, fmt.Errorf("invalid thinking.type %q", t)
+				}
+				sp.Mode = t
+			}
+			b := obj.BudgetTokens
+			if b == 0 {
+				b = obj.Budget
+			}
+			if b < 0 || b > maxThinkBudget {
+				return sp, fmt.Errorf("thinking budget %d out of range", b)
+			}
+			sp.Budget = b
+		}
+	}
+
+	// thinking=disabled 与 reasoning_effort 相互矛盾（一个要求不思考、
+	// 一个要求高强度思考）。以更明确的 disabled 为准并记日志，避免把
+	// 矛盾参数直接丢给引擎导致行为不可预测。
+	if sp.Mode == "disabled" && sp.Effort != "" {
+		log.Printf("[chat] thinking=disabled 覆盖 reasoning_effort=%s", sp.Effort)
+		sp.Effort = ""
+	}
+	return sp, nil
 }

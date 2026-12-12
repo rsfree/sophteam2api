@@ -689,3 +689,56 @@ func TestHitStop(t *testing.T) {
 		t.Fatal("不应命中")
 	}
 }
+
+// ── 思考强度 ───────────────────────────────
+
+func TestParseThink(t *testing.T) {
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name       string
+		req        chatRequest
+		wantMode   string
+		wantBudget int
+		wantEffort string
+		wantErr    bool
+	}{
+		{"缺省 → 零值（不传任何 flag）", chatRequest{}, "", 0, "", false},
+		{"effort=low", chatRequest{ReasoningEffort: str("low")}, "", 0, "low", false},
+		{"effort 大写归一", chatRequest{ReasoningEffort: str("HIGH")}, "", 0, "high", false},
+		{"effort=max（引擎原生）", chatRequest{ReasoningEffort: str("max")}, "", 0, "max", false},
+		{"minimal 映射到 low", chatRequest{ReasoningEffort: str("minimal")}, "", 0, "low", false},
+		{"effort 非法", chatRequest{ReasoningEffort: str("turbo")}, "", 0, "", true},
+		{"effort 空串视为未传", chatRequest{ReasoningEffort: str("  ")}, "", 0, "", false},
+		{"thinking 字符串 disabled", chatRequest{Thinking: json.RawMessage(`"disabled"`)}, "disabled", 0, "", false},
+		{"thinking 字符串 adaptive", chatRequest{Thinking: json.RawMessage(`"adaptive"`)}, "adaptive", 0, "", false},
+		{"thinking 非法字符串", chatRequest{Thinking: json.RawMessage(`"sometimes"`)}, "", 0, "", true},
+		{"thinking 对象 + budget_tokens",
+			chatRequest{Thinking: json.RawMessage(`{"type":"enabled","budget_tokens":2048}`)}, "enabled", 2048, "", false},
+		{"thinking 对象 + budget 别名",
+			chatRequest{Thinking: json.RawMessage(`{"type":"enabled","budget":1024}`)}, "enabled", 1024, "", false},
+		{"budget 越界", chatRequest{Thinking: json.RawMessage(`{"type":"enabled","budget_tokens":999999}`)}, "", 0, "", true},
+		{"budget 负数", chatRequest{Thinking: json.RawMessage(`{"type":"enabled","budget_tokens":-1}`)}, "", 0, "", true},
+		{"disabled 压过 effort", chatRequest{
+			ReasoningEffort: str("high"), Thinking: json.RawMessage(`"disabled"`)}, "disabled", 0, "", false},
+		{"effort + enabled 共存", chatRequest{
+			ReasoningEffort: str("high"), Thinking: json.RawMessage(`"enabled"`)}, "enabled", 0, "high", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseThink(&c.req)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("期望报错，实际 %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("意外报错: %v", err)
+			}
+			if got.Mode != c.wantMode || got.Budget != c.wantBudget || got.Effort != c.wantEffort {
+				t.Fatalf("= %+v，期望 mode=%q budget=%d effort=%q",
+					got, c.wantMode, c.wantBudget, c.wantEffort)
+			}
+		})
+	}
+}
