@@ -55,10 +55,13 @@ func TestHardCreditCooldown(t *testing.T) {
 	// 不能断言「至少 1 小时」：冷却对齐全平台重置时刻（北京时间 04:00
 	// = UTC 20:00），在该时刻前一小时内运行时距重置本就不足 1 小时，
 	// CI 曾因此在 UTC 03:41 误报。改为校验「精确对齐 + 在未来」。
+	// 冷却按运行环境的本地时区对齐全平台重置时刻（次日 04:00）。
+	// 生产容器是 CST、CI 是 UTC，所以这里必须用 time.Local 断言，
+	// 写死时区会让两边其中之一必然失败。
 	until := a.CooldownUntil
-	bj := until.In(time.FixedZone("CST", 8*3600))
-	if bj.Hour() != 4 || bj.Minute() != 0 || bj.Second() != 0 {
-		t.Fatalf("冷却应对齐北京时间 04:00，得到 %v（北京 %v）", until, bj)
+	local := until.In(time.Local)
+	if local.Hour() != 4 || local.Minute() != 0 || local.Second() != 0 {
+		t.Fatalf("冷却应对齐本地 04:00，得到 %v（本地 %v）", until, local)
 	}
 	if !until.After(time.Now()) {
 		t.Fatalf("冷却时间必须在未来，得到 %v", until)
