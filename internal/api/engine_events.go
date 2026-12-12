@@ -62,6 +62,7 @@ type resultProbe struct {
 		Content []struct {
 			Type      string          `json:"type"`
 			Text      string          `json:"text"`
+			Thinking  string          `json:"thinking"`
 			ID        string          `json:"id"`
 			Name      string          `json:"name"`
 			Input     json.RawMessage `json:"input"`
@@ -90,6 +91,13 @@ func parseEngine(line []byte) []engineEventCompact {
 		}
 		for _, c := range probe.Message.Content {
 			switch c.Type {
+			case "thinking":
+				// 推理过程单独成事件，由上层决定映射成 reasoning_content
+				// 还是丢弃（此前一律丢弃，客户端拿不到思考）。
+				flushText()
+				if t := strings.TrimSpace(c.Thinking); t != "" {
+					out = append(out, engineEventCompact{Kind: "thinking", Text: t})
+				}
 			case "text":
 				text.WriteString(c.Text)
 			case "tool_use":

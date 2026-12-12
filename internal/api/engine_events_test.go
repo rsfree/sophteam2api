@@ -38,3 +38,20 @@ func TestSumModelUsage(t *testing.T) {
 		t.Fatalf("空事件 input = %d，期望 0", got)
 	}
 }
+
+// 思考块必须单独成事件，不能混进正文。
+func TestParseEngineThinking(t *testing.T) {
+	line := []byte(`{"type":"assistant","message":{"content":[
+		{"type":"thinking","thinking":"先想一下"},
+		{"type":"text","text":"答案"}]}}`)
+	evs := parseEngine(line)
+	if len(evs) != 2 {
+		t.Fatalf("事件数 = %d，期望 2", len(evs))
+	}
+	if evs[0].Kind != "thinking" || evs[0].Text != "先想一下" {
+		t.Fatalf("首事件应是想考块: %+v", evs[0])
+	}
+	if evs[1].Kind != "text" || evs[1].Text != "答案" {
+		t.Fatalf("次事件应是正文: %+v", evs[1])
+	}
+}

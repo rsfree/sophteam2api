@@ -45,8 +45,8 @@ func TestParseEngineEvent(t *testing.T) {
 		want string // 逗号分隔的 Kind 序列
 		text string // 首个 text 事件的内容
 	}{
-		{"assistant 文本", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"答案"}]}}`, "text", "答案"},
-		{"只有思考", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}`, "", ""},
+		{"assistant 文本", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"答案"}]}}`, "thinking,text", "答案"},
+		{"只有思考", `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}`, "thinking", ""},
 		{"成功终态", `{"type":"result","subtype":"success","is_error":false}`, "result", ""},
 		{"拒答 406", `{"type":"result","is_error":true,"error_code":406}`, "refused", ""},
 		{"其他错误", `{"type":"result","is_error":true,"error_code":500}`, "error", ""},

@@ -440,6 +440,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	limits := parseOutputLimits(&req)
 	content, truncated := limits.truncate(out.Content)
 	message := map[string]any{"role": "assistant", "content": content}
+	// 思考过程按 DeepSeek 的约定放进 reasoning_content；没有思考时不加这个键，
+	// 避免客户端把它当成空字符串处理。
+	if r := strings.TrimSpace(out.Reasoning); r != "" {
+		message["reasoning_content"] = r
+	}
 	if len(out.ToolCalls) > 0 {
 		message["tool_calls"] = out.ToolCalls
 	}
@@ -485,6 +490,7 @@ type toolResult struct {
 
 type completionResult struct {
 	Content     string
+	Reasoning   string
 	ToolCalls   []toolCall
 	ToolResults []toolResult
 	Engine      engineMeta
@@ -606,6 +612,10 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 			}
 			for _, ev := range evs {
 				switch ev.Kind {
+				case "thinking":
+					if !send(chunk(map[string]any{"reasoning_content": ev.Text}, nil)) {
+						return
+					}
 				case "text":
 					// 客户端设了输出限制时逐段裁剪并停推。引擎那边仍会把内容
 					// 生成完（费用已发生），但客户端看到的长度与停止词符合预期。
@@ -695,11 +705,14 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 func collectCompletion(events <-chan []byte, errs <-chan error) (completionResult, error) {
 	var out completionResult
 	var b strings.Builder
+	var reasoning strings.Builder
 	finished := false
 	seen := map[string]bool{}
 	for line := range events {
 		for _, ev := range parseEngine(line) {
 			switch ev.Kind {
+			case "thinking":
+				reasoning.WriteString(ev.Text)
 			case "text":
 				b.WriteString(ev.Text)
 			case "tool_use":
@@ -751,6 +764,7 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 		return out, errInterrupted
 	}
 	out.Content = b.String()
+	out.Reasoning = reasoning.String()
 	return out, nil
 }
 
