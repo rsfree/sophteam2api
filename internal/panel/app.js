@@ -224,8 +224,11 @@ function showView(v) {
   loadView(v);
 }
 
+let pendingView = null;
 async function loadView(v, force) {
-  if (refreshing && !force) return;
+  // 上一次加载还在跑时切换页签：记下最后一次意图，结束后补加载。
+  // 直接 return 会让新页签永远空白——用户看不到任何提示，只会以为面板坏了。
+  if (refreshing && !force) { pendingView = v; return; }
   refreshing = true;
   try {
     if (v === 'accounts') await loadAccounts();
@@ -242,6 +245,9 @@ async function loadView(v, force) {
     if (!(e && e.status === 401)) toast(e.message || '加载失败', 'err');
   } finally {
     refreshing = false;
+    const next = pendingView;
+    pendingView = null;
+    if (next && next !== v) setTimeout(() => loadView(next, true), 0);
   }
 }
 
@@ -470,7 +476,7 @@ function renderWelfare() {
     ['连续签到', (s.continuous_days || 0) + ' 天', s.continuous_days >= 3 ? 'good' : ''],
     ['今日签到', s.today_checked_in ? '已完成' : '未签到', s.today_checked_in ? 'good' : 'warn'],
     ['今日可得', fmt((s.today_reward || 0) + (s.today_milestone || 0)), ''],
-    ['累计获得', fmt(s.total_earned) + ' · ' + cny(s.total_earned), ''],
+    ['累计获得 ' + cny(s.total_earned), fmt(s.total_earned), ''],
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
 
@@ -1127,7 +1133,7 @@ async function loadCode() {
     `<label class="fld"><span class="lb">引擎路径</span><div class="url">${esc(c.engine || '-')}</div></label>` +
     `<label class="fld"><span class="lb">默认工作目录</span><div class="url">${esc(c.default_workdir || '-')}</div></label>` +
     `</div>` +
-    `<div class="sub">这条链路消耗 SOPHTEAM_CODE 额度（100 元赠金），与 /v1 的 stkp / 按量是两套账。` +
+    `<div class="sub">这条链路按引擎侧 credits 计量（实测每次 0.002–0.03），结算归到 SOPHTEAM_CODE 额度；与 /v1 的 stkp / 按量是两套账。` +
     `权限模式 dont_ask 会自动放行文件写入与命令执行，只做问答请在 prompt 里显式要求只读。</div>`;
 }
 
