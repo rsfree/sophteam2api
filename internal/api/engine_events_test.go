@@ -1,0 +1,40 @@
+package api
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+// modelUsage 是 token 的真值来源；顶层 usage 恒 0，只在缺失时兜底。
+func TestSumModelUsage(t *testing.T) {
+	var p resultProbe
+	if err := json.Unmarshal([]byte(`{"modelUsage":{
+		"gmodel":{"inputTokens":1113,"outputTokens":12,"cacheReadInputTokens":900}
+	}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if got := sumModelUsage(p, func(i, o int) int { return i }); got != 1113 {
+		t.Fatalf("input = %d，期望 1113", got)
+	}
+	if got := sumModelUsage(p, func(i, o int) int { return o }); got != 12 {
+		t.Fatalf("output = %d，期望 12", got)
+	}
+
+	// 无 modelUsage 时回退到顶层 usage
+	var q resultProbe
+	if err := json.Unmarshal([]byte(`{"usage":{"input_tokens":50,"output_tokens":5}}`), &q); err != nil {
+		t.Fatal(err)
+	}
+	if got := sumModelUsage(q, func(i, o int) int { return i }); got != 50 {
+		t.Fatalf("回退 input = %d，期望 50", got)
+	}
+	if got := sumModelUsage(q, func(i, o int) int { return o }); got != 5 {
+		t.Fatalf("回退 output = %d，期望 5", got)
+	}
+
+	// 全空 → 0（触发上游 usageMap 的估算回退）
+	var r resultProbe
+	if got := sumModelUsage(r, func(i, o int) int { return i }); got != 0 {
+		t.Fatalf("空事件 input = %d，期望 0", got)
+	}
+}

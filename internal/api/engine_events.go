@@ -35,32 +35,45 @@ type engineEventCompact struct {
 // 文本和第二个及以后的工具调用），因此这里按 content 数组顺序逐个产出。
 //
 // 思考块（thinking）不进正文，避免把推理过程当答案返回给客户端。
+// resultProbe 是引擎 result / assistant / user 等事件的解析目标。
+// 抽成命名类型是为了让 sumModelUsage 等处能复用同一个形状。
+type resultProbe struct {
+	Type      string `json:"type"`
+	IsError   bool   `json:"is_error"`
+	ErrorCode int    `json:"error_code"`
+	Usage     struct {
+		InputTokens  int     `json:"input_tokens"`
+		OutputTokens int     `json:"output_tokens"`
+		ContextRatio float64 `json:"context_usage_ratio"`
+	} `json:"usage"`
+	// modelUsage 是按模型聚合的用量（SDK 的 ModelUsage）。顶层 usage 实测
+	// 恒为 0，真值在这里——之前只读 usage 导致 token 永远拿不到。
+	ModelUsage map[string]struct {
+		InputTokens              int     `json:"inputTokens"`
+		OutputTokens             int     `json:"outputTokens"`
+		CacheReadInputTokens     int     `json:"cacheReadInputTokens"`
+		CacheCreationInputTokens int     `json:"cacheCreationInputTokens"`
+		CostUSD                  float64 `json:"costUSD"`
+	} `json:"modelUsage"`
+	TotalCredits float64 `json:"total_credits"`
+	DurationMS   int64   `json:"duration_ms"`
+	NumTurns     int     `json:"num_turns"`
+	Message      struct {
+		Content []struct {
+			Type      string          `json:"type"`
+			Text      string          `json:"text"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
+			ToolUseID string          `json:"tool_use_id"`
+			Content   json.RawMessage `json:"content"`
+			IsError   bool            `json:"is_error"`
+		} `json:"content"`
+	} `json:"message"`
+}
+
 func parseEngine(line []byte) []engineEventCompact {
-	var probe struct {
-		Type      string `json:"type"`
-		IsError   bool   `json:"is_error"`
-		ErrorCode int    `json:"error_code"`
-		Usage     struct {
-			InputTokens  int     `json:"input_tokens"`
-			OutputTokens int     `json:"output_tokens"`
-			ContextRatio float64 `json:"context_usage_ratio"`
-		} `json:"usage"`
-		TotalCredits float64 `json:"total_credits"`
-		DurationMS   int64   `json:"duration_ms"`
-		NumTurns     int     `json:"num_turns"`
-		Message      struct {
-			Content []struct {
-				Type      string          `json:"type"`
-				Text      string          `json:"text"`
-				ID        string          `json:"id"`
-				Name      string          `json:"name"`
-				Input     json.RawMessage `json:"input"`
-				ToolUseID string          `json:"tool_use_id"`
-				Content   json.RawMessage `json:"content"`
-				IsError   bool            `json:"is_error"`
-			} `json:"content"`
-		} `json:"message"`
-	}
+	var probe resultProbe
 	if json.Unmarshal(line, &probe) != nil {
 		return nil
 	}
@@ -123,8 +136,8 @@ func parseEngine(line []byte) []engineEventCompact {
 			Credits:      probe.TotalCredits,
 			DurationMS:   probe.DurationMS,
 			NumTurns:     probe.NumTurns,
-			InputTokens:  probe.Usage.InputTokens,
-			OutputTokens: probe.Usage.OutputTokens,
+			InputTokens:  sumModelUsage(probe, func(m int, c int) int { return m }),
+			OutputTokens: sumModelUsage(probe, func(m int, c int) int { return c }),
 		}}
 	}
 	return nil
@@ -150,4 +163,22 @@ func rawText(raw json.RawMessage) string {
 		return b.String()
 	}
 	return ""
+}
+
+// sumModelUsage 汇总 modelUsage 里的输入/输出 token。
+//
+// 优先用 modelUsage（SDK 的 ModelUsage 按模型给出真实计数），顶层 usage
+// 只是兜底——实测它恒为 0，真值只在 modelUsage 里。
+//
+// 我们的 /code 每请求都是新会话，因此会话累计值等于本轮用量。
+func sumModelUsage(probe resultProbe, pick func(in, out int) int) int {
+	if len(probe.ModelUsage) > 0 {
+		var in, out int
+		for _, m := range probe.ModelUsage {
+			in += m.InputTokens
+			out += m.OutputTokens
+		}
+		return pick(in, out)
+	}
+	return pick(probe.Usage.InputTokens, probe.Usage.OutputTokens)
 }
