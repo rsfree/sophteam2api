@@ -16,7 +16,7 @@
 | POST | `/api/sys/checkin/task/claim` | `taskKey`（query） | 领取任务奖励 |
 | POST | `/api/sys/checkin/interact/report` | `durationSeconds`、`clientType=web`、可选 `botId`/`sessionId`（query） | 上报 bot 交互时长 |
 | GET | `/api/sys/checkin/token/transactions` | `page`、`size` | 福利 token 流水（Spring Page） |
-| POST | `/api/sys/checkin/token/withdraw` | - | 提现（未实现，风险高） |
+| POST | `/api/sys/checkin/token/withdraw` | **无参数即「全部提现」**（见 §6.5） | 提现到组织余额，不可逆 |
 | GET | `/api/sys/user/invite/code` | - | 本人邀请码 / 链接 |
 | GET | `/api/sys/user/invite/statistics/info` | - | 邀请统计 |
 | GET | `/api/sys/user/invite/list` | `pageNum`、`pageSize` | 受邀请人列表 |
@@ -109,6 +109,36 @@ GET /api/sys/user/invite/code/bind/judge
 - 金额字段可为 `null`，解析时必须用指针或兜底 0
 - `bind` 实测对老账号返回 `500 服务器繁忙`（上游限制，非参数错误）
 - 绑定不可逆，面板要求显式 `confirm=true`
+
+## 6.5 提现（2026-12-12 实测一次，代价已付）
+
+```
+POST /api/sys/checkin/token/withdraw   body {}
+ -> {"tokensWithdrawn":230000,"cnyAmount":0.4600,"tokenBalanceAfter":0,
+     "cnyBalanceAfter":-0.62,"tokensPerCny":500000}
+```
+
+- **兑换比例：500,000 tokens = ¥1**（服务端直接回 `tokensPerCny`）
+- 🔴 **空 body = 全部提现**。`amount` 不是必填；缺省即清空余额。
+  也就是说资金类接口不能靠「空请求」探语义——这是本条最贵的教训（230K 一次清空）。
+- 提现进**组织余额**，不是现金：`currentBalance 98.92 → 99.38`、`currentDebt 1.08 → 0.62`，
+  实际效果是抵扣欠费。
+- 流水：`type=WITHDRAW`、`amount=-230000`、`balanceAfter=0`、
+  `description="提现 230000 Token → ¥0.4600"`；`tokenSummary.totalWithdrawn` 同步 +230000。
+- 没有反向接口，`totalWithdrawn` 只增不减。
+
+价值换算（按 500K:1）：
+
+| 来源 | tokens | 折合 |
+|---|---|---|
+| 每日签到 | 100,000 | ¥0.20 |
+| 连续 3 天里程碑 | 100,000 | ¥0.20 |
+| 交互 3 分钟 | 30,000 | ¥0.06 |
+| 交互 10 分钟 | 150,000 | ¥0.30 |
+| 交互 30 分钟 | 600,000 | ¥1.20 |
+| 充值 ¥100 赠 | 7,000,000 | ¥14.00（回报率 14%） |
+
+结论：福利 token 是「签到积分」量级，日常收益以「分」计；真正的杠杆只有充值返利。
 
 ## 7. 会话刷新
 
