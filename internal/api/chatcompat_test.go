@@ -720,8 +720,12 @@ func TestParseThink(t *testing.T) {
 		{"budget 负数", chatRequest{Thinking: json.RawMessage(`{"type":"enabled","budget_tokens":-1}`)}, "", 0, "", true},
 		{"disabled 压过 effort", chatRequest{
 			ReasoningEffort: str("high"), Thinking: json.RawMessage(`"disabled"`)}, "disabled", 0, "", false},
-		{"effort + enabled 共存", chatRequest{
-			ReasoningEffort: str("high"), Thinking: json.RawMessage(`"enabled"`)}, "enabled", 0, "high", false},
+		{"effort + enabled 共存（enabled 无 budget 降级 adaptive）", chatRequest{
+			ReasoningEffort: str("high"), Thinking: json.RawMessage(`"enabled"`)}, "adaptive", 0, "high", false},
+		{"thinking 字符串 enabled 降级 adaptive",
+			chatRequest{Thinking: json.RawMessage(`"enabled"`)}, "adaptive", 0, "", false},
+		{"thinking 对象 enabled 无 budget 降级 adaptive",
+			chatRequest{Thinking: json.RawMessage(`{"type":"enabled"}`)}, "adaptive", 0, "", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

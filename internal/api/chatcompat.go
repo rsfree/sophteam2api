@@ -428,6 +428,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	// 权限模式由服务端策略固定：调用方无权借此打开写/执行能力。
 	think, _ := parseThink(&req) // 已在上文校验过，此处不会出错
+	if think.Mode != "" || think.Budget > 0 || think.Effort != "" {
+		log.Printf("[chat] model=%s thinking=%s budget=%d effort=%s",
+			model, think.Mode, think.Budget, think.Effort)
+	}
 	runReq := code.Request{
 		Prompt:          prompt,
 		Model:           model,
@@ -1328,11 +1332,18 @@ func parseThink(req *chatRequest) (thinkSpec, error) {
 	}
 
 	// thinking=disabled 与 reasoning_effort 相互矛盾（一个要求不思考、
-	// 一个要求高强度思考）。以更明确的 disabled 为准并记日志，避免把
-	// 矛盾参数直接丢给引擎导致行为不可预测。
+	// 一个要求高强度思考）。以更明确的 disabled 为准，避免把矛盾参数
+	// 直接丢给引擎导致行为不可预测。
 	if sp.Mode == "disabled" && sp.Effort != "" {
-		log.Printf("[chat] thinking=disabled 覆盖 reasoning_effort=%s", sp.Effort)
 		sp.Effort = ""
+	}
+
+	// 引擎的 enabled 模式在缺 budget 时会返回 502：实测 "enabled" 与
+	// {"type":"enabled"} 都是 HTTP 502，加上 budget_tokens 则正常。
+	// 无预算的 enabled 语义正是「开启思考、深度自适应」，与 adaptive 等价，
+	// 因此降级为 adaptive，而不是把这个上游缺陷透成 502。
+	if sp.Mode == "enabled" && sp.Budget == 0 {
+		sp.Mode = "adaptive"
 	}
 	return sp, nil
 }
