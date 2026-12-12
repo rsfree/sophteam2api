@@ -456,7 +456,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"message":       message,
 			"finish_reason": finishReason(truncated),
 		}},
-		"usage": usageMap(out.Engine, out.Content, model),
+		// usage 必须基于截断后的内容：否则客户端看到 40 字符的输出却被告知用了 99 token。
+		"usage": usageMap(out.Engine, content, model),
 	}
 	// 扣费与耗时只写日志：客户端响应头保持干净。
 	if out.Engine.Credits > 0 || out.Engine.DurationMS > 0 {
