@@ -15,10 +15,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rsfree/sophteam2api/internal/code"
 )
@@ -398,10 +398,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
 		ignored = append(ignored, "max_tokens")
 	}
-	// 内部元数据（忽略参数、usage 来源）不进响应体，但「哪些参数被忽略」
-	// 必须让客户端可见，否则 set 了 temperature 的调用方会以为它生效了。
+	// 引擎不接受采样类参数，这里只留服务端日志，不向客户端暴露任何
+	// 自定义响应头（响应表面严格保持 OpenAI 原样）。
 	if len(ignored) > 0 {
-		w.Header().Set("X-Sophteam-Ignored-Params", strings.Join(ignored, ","))
 		log.Printf("[chat] model=%s ignored_params=%s", model, strings.Join(ignored, ","))
 	}
 
@@ -426,7 +425,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Stream {
-		s.chatStream(w, r, displayModel, model, events, errs)
+		s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), events, errs)
 		return
 	}
 
@@ -435,7 +434,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.chatMapEngineError(w, err)
 		return
 	}
-	message := map[string]any{"role": "assistant", "content": out.Content}
+	limits := parseOutputLimits(&req)
+	content, truncated := limits.truncate(out.Content)
+	message := map[string]any{"role": "assistant", "content": content}
 	if len(out.ToolCalls) > 0 {
 		message["tool_calls"] = out.ToolCalls
 	}
@@ -450,16 +451,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		"choices": []map[string]any{{
 			"index":         0,
 			"message":       message,
-			"finish_reason": "stop",
+			"finish_reason": finishReason(truncated),
 		}},
 		"usage": usageMap(out.Engine.Ratio, out.Content, model),
 	}
-	w.Header().Set("X-Sophteam-Permission-Mode", s.Chat.permission())
-	if out.Engine.Credits > 0 {
-		w.Header().Set("X-Sophteam-Credits", strconv.FormatFloat(out.Engine.Credits, 'f', -1, 64))
-	}
-	if out.Engine.DurationMS > 0 {
-		w.Header().Set("X-Sophteam-Duration-Ms", strconv.FormatInt(out.Engine.DurationMS, 10))
+	// 扣费与耗时只写日志：客户端响应头保持干净。
+	if out.Engine.Credits > 0 || out.Engine.DurationMS > 0 {
+		log.Printf("[chat] model=%s credits=%.6f duration_ms=%d turns=%d",
+			displayModel, out.Engine.Credits, out.Engine.DurationMS, out.Engine.NumTurns)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -491,7 +490,7 @@ type completionResult struct {
 // 工具调用与结果分别是 tool_calls 与扩展的 tool_result，收到 result 才给 finish_reason。
 // chatStream 推流。displayModel 是回显给客户端的名字（客户端自己写的），
 // alias 是引擎实际使用的别名，随首帧以 _alias 下发。
-func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel, alias string, events <-chan []byte, errs <-chan error) {
+func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel, alias string, limits outputLimits, events <-chan []byte, errs <-chan error) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writePublicError(w, http.StatusInternalServerError, "server_error", "internal_error", msgInternal)
@@ -517,6 +516,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 	// content 与 ratio 必须早于 sendDone 声明：收尾时要靠它们估算 usage。
 	var content strings.Builder
 	var ratio float64
+	var limited bool
 
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{
@@ -603,9 +603,28 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 			for _, ev := range evs {
 				switch ev.Kind {
 				case "text":
-					content.WriteString(ev.Text)
-					if !send(chunk(map[string]any{"content": ev.Text}, nil)) {
-						return
+					// 客户端设了输出限制时逐段裁剪并停推。引擎那边仍会把内容
+					// 生成完（费用已发生），但客户端看到的长度与停止词符合预期。
+					piece := ev.Text
+					if limits.MaxRunes > 0 {
+						remain := limits.MaxRunes - utf8.RuneCountInString(content.String())
+						if remain <= 0 {
+							limited = true
+							continue
+						}
+						if rs := []rune(piece); len(rs) > remain {
+							piece = string(rs[:remain])
+							limited = true
+						}
+					}
+					content.WriteString(piece)
+					if limits.hitStop(content.String()) {
+						limited = true
+					}
+					if piece != "" {
+						if !send(chunk(map[string]any{"content": piece}, nil)) {
+							return
+						}
 					}
 				case "tool_use":
 					if seenToolCalls[ev.ToolID] {
@@ -659,9 +678,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 				case "result":
 					finished = true
 					ratio = ev.Ratio
-					// 流式响应头早已发出，credits 改用 trailer 不可行，
-					// 只能丢弃在 body 之外——这是规范约束下的取舍。
-					if !send(chunk(map[string]any{}, "stop")) {
+					if !send(chunk(map[string]any{}, finishReason(limited))) {
 						return
 					}
 				}
@@ -909,7 +926,7 @@ func matchModel(models []code.Model, name string) string {
 //
 // completion 按字符折算：CJK 与全角符号 2 字符/token，其余 4 字符/token。
 // 这是估算，误差可达 ±30%（代码、数字的 token 密度与自然语言不同），
-// 计费请以响应头 X-Sophteam-Credits 为准（body 内不注入扩展字段）。
+// 扣费只能看服务端日志（credits=...），响应头与 body 均不暴露。
 func estimateTokens(ratio float64, completion, alias string) (prompt, comp, total int) {
 	if ratio > 0 {
 		prompt = int(math.Round(ratio * usageScale(alias)))
@@ -1104,4 +1121,81 @@ func fetchImage(raw string) (code.ImageBlock, bool) {
 			Data:      base64.StdEncoding.EncodeToString(data),
 		},
 	}, true
+}
+
+// outputLimits 是客户端要求的输出约束。
+//
+// 引擎不支持请求级的生成控制（SDK 里的 maxOutputTokens 只是模型能力声明），
+// 所以这里只能事后裁剪：钱照花，但客户端拿到的长度与停止词符合预期。
+type outputLimits struct {
+	MaxRunes int // 0 表示不限
+	Stops    []string
+}
+
+// parseOutputLimits 解析 max_tokens / max_completion_tokens / stop。
+// token 与字符的换算取 CJK 常见密度 2 字符/token。
+func parseOutputLimits(req *chatRequest) outputLimits {
+	var l outputLimits
+	if req.MaxTokens != nil && *req.MaxTokens > 0 {
+		l.MaxRunes = *req.MaxTokens * 2
+	} else if req.MaxCompletionTokens != nil && *req.MaxCompletionTokens > 0 {
+		l.MaxRunes = *req.MaxCompletionTokens * 2
+	}
+	if len(req.Stop) > 0 {
+		var one string
+		if json.Unmarshal(req.Stop, &one) == nil {
+			if one != "" {
+				l.Stops = []string{one}
+			}
+		} else {
+			var many []string
+			if json.Unmarshal(req.Stop, &many) == nil {
+				for _, x := range many {
+					if x != "" {
+						l.Stops = append(l.Stops, x)
+					}
+				}
+			}
+		}
+	}
+	return l
+}
+
+// truncate 按停止词与长度上限裁剪，返回是否发生了截断。
+func (l outputLimits) truncate(content string) (string, bool) {
+	cut := false
+	for _, s := range l.Stops {
+		if i := strings.Index(content, s); i >= 0 {
+			content = content[:i]
+			cut = true
+			break
+		}
+	}
+	if l.MaxRunes > 0 {
+		if r := []rune(content); len(r) > l.MaxRunes {
+			content = string(r[:l.MaxRunes])
+			cut = true
+		}
+	}
+	return content, cut
+}
+
+// finishReason 给出终止原因：被客户端限制截断时用标准值 length。
+func finishReason(truncated bool) string {
+	if truncated {
+		return "length"
+	}
+	return "stop"
+}
+
+// hitStop 判断已累计的内容里是否出现了停止词。
+// 流式下已经推送的片段无法撤回，只能停止后续输出——与 OpenAI 流式的
+// 行为一致（停止词本身仍可能已经到达客户端）。
+func (l outputLimits) hitStop(content string) bool {
+	for _, s := range l.Stops {
+		if s != "" && strings.Contains(content, s) {
+			return true
+		}
+	}
+	return false
 }

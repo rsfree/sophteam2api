@@ -161,7 +161,7 @@ func TestToolResultTruncationConsistent(t *testing.T) {
 	close(errCh2)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "model", evCh2, errCh2)
+	(&Server{}).chatStream(rec, req, "model", "model", outputLimits{}, evCh2, errCh2)
 
 	stream := -1
 	for _, line := range strings.Split(rec.Body.String(), "\n") {
@@ -285,7 +285,7 @@ func TestChatStreamFoldsOrphanToolResults(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "model", events, errs)
+	(&Server{}).chatStream(rec, req, "model", "model", outputLimits{}, events, errs)
 	body := rec.Body.String()
 	if !strings.Contains(body, `"content":"（工具返回：孤儿输出）"`) {
 		t.Fatalf("SSE 正文未包含折叠结果：%s", body)
@@ -308,7 +308,7 @@ func TestChatStreamDeduplicatesToolUse(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "model", events, errs)
+	(&Server{}).chatStream(rec, req, "model", "model", outputLimits{}, events, errs)
 	body := rec.Body.String()
 	if got := strings.Count(body, `"tool_calls"`); got != 1 {
 		t.Fatalf("tool_calls 帧数 = %d，期望 1：%s", got, body)
@@ -330,7 +330,7 @@ func TestChatStreamErrorAndDoneAreSentAtMostOnce(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	(&Server{}).chatStream(rec, req, "model", "model", events, errs)
+	(&Server{}).chatStream(rec, req, "model", "model", outputLimits{}, events, errs)
 	body := rec.Body.String()
 	if got := strings.Count(body, `"message":"`+msgUpstream+`"`); got != 1 {
 		t.Fatalf("error 帧数 = %d，期望 1：%s", got, body)
@@ -612,5 +612,80 @@ func TestResolveImageURLsParallel(t *testing.T) {
 		if out[i-1].Source.Type != "base64" {
 			t.Fatalf("第 %d 张未内联", i)
 		}
+	}
+}
+
+// ── 输出参数控制 ───────────────────────────
+
+func TestParseOutputLimits(t *testing.T) {
+	mt := 10
+	mct := 20
+	cases := []struct {
+		name     string
+		req      chatRequest
+		wantRune int
+		wantStop int
+	}{
+		{"无限制", chatRequest{}, 0, 0},
+		{"max_tokens", chatRequest{MaxTokens: &mt}, 20, 0},
+		{"max_completion_tokens", chatRequest{MaxCompletionTokens: &mct}, 40, 0},
+		{"stop 单值", chatRequest{Stop: json.RawMessage(`"\n\n"`)}, 0, 1},
+		{"stop 数组", chatRequest{Stop: json.RawMessage(`["a","b"]`)}, 0, 2},
+		{"stop 空数组", chatRequest{Stop: json.RawMessage(`[]`)}, 0, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l := parseOutputLimits(&c.req)
+			if l.MaxRunes != c.wantRune {
+				t.Errorf("MaxRunes = %d，期望 %d", l.MaxRunes, c.wantRune)
+			}
+			if len(l.Stops) != c.wantStop {
+				t.Errorf("Stops = %v，期望 %d 个", l.Stops, c.wantStop)
+			}
+		})
+	}
+}
+
+func TestOutputLimitsTruncate(t *testing.T) {
+	// 长度截断
+	l := outputLimits{MaxRunes: 5}
+	got, cut := l.truncate("一二三四五六七八")
+	if got != "一二三四五" || !cut {
+		t.Fatalf("长度截断 = %q cut=%v", got, cut)
+	}
+	// 停止词截断
+	l = outputLimits{Stops: []string{"。"}}
+	got, cut = l.truncate("你好。世界")
+	if got != "你好" || !cut {
+		t.Fatalf("停止词截断 = %q cut=%v", got, cut)
+	}
+	// 未触发
+	if got, cut := (outputLimits{MaxRunes: 100}).truncate("短"); got != "短" || cut {
+		t.Fatalf("不应截断: %q %v", got, cut)
+	}
+	// 停止词优先于长度：先按 stop 切，再判长度
+	l = outputLimits{MaxRunes: 2, Stops: []string{"。"}}
+	got, cut = l.truncate("你好。世界")
+	if got != "你好" || !cut {
+		t.Fatalf("组合截断 = %q cut=%v", got, cut)
+	}
+}
+
+func TestFinishReason(t *testing.T) {
+	if finishReason(true) != "length" {
+		t.Fatal("截断应返回 length")
+	}
+	if finishReason(false) != "stop" {
+		t.Fatal("未截断应返回 stop")
+	}
+}
+
+func TestHitStop(t *testing.T) {
+	l := outputLimits{Stops: []string{"END"}}
+	if !l.hitStop("abc END def") {
+		t.Fatal("应命中停止词")
+	}
+	if l.hitStop("abc def") {
+		t.Fatal("不应命中")
 	}
 }
