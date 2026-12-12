@@ -203,7 +203,16 @@ func TestWriteToolTurnCallsStreamFrameOrder(t *testing.T) {
 		if err := json.Unmarshal([]byte(payload), &frame); err != nil {
 			t.Fatalf("SSE 帧不是合法 JSON: %v / %s", err, payload)
 		}
-		delta := frame["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+		// usage 帧按 OpenAI 约定带空的 choices 数组，这里要跳过，
+		// 否则下面的 [0] 会越界。
+		choices, _ := frame["choices"].([]any)
+		if len(choices) == 0 {
+			if _, ok := frame["usage"]; ok {
+				kinds = append(kinds, "usage")
+			}
+			continue
+		}
+		delta := choices[0].(map[string]any)["delta"].(map[string]any)
 		switch {
 		case delta["role"] != nil:
 			kinds = append(kinds, "role")
@@ -218,7 +227,8 @@ func TestWriteToolTurnCallsStreamFrameOrder(t *testing.T) {
 			kinds = append(kinds, "finish")
 		}
 	}
-	want := []string{"role", "content", "tool_calls", "tool_calls", "finish", "done"}
+	// 末帧前有一个标准 usage chunk（choices 为空数组）
+	want := []string{"role", "content", "tool_calls", "tool_calls", "usage", "finish", "done"}
 	if strings.Join(kinds, ",") != strings.Join(want, ",") {
 		t.Fatalf("帧序 = %v，期望 %v", kinds, want)
 	}
