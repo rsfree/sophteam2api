@@ -240,11 +240,33 @@ type SchedulerView struct {
 // View 面板总览。
 type View struct {
 	Session   *SessionView  `json:"interact"`
-	Snapshot  *Snapshot     `json:"snapshot"`
-	Quota     ReportResult  `json:"quota"`
-	Scheduler SchedulerView `json:"scheduler"`
-	Model     string        `json:"model"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	// WebSession 是「福利 / 账单 / 套餐」共用的那套 Web 会话 JWT 的状态。
+	// 与 interact（交互会话）是两回事：前者是登录凭证，后者是上报时长的任务。
+	// 面板的「会话凭证」提示读这个字段；缺失时会永远显示「未配置」。
+	WebSession WebSessionView `json:"session"`
+	Snapshot   *Snapshot      `json:"snapshot"`
+	Quota      ReportResult   `json:"quota"`
+	Scheduler  SchedulerView  `json:"scheduler"`
+	Model      string         `json:"model"`
+	UpdatedAt  time.Time      `json:"updated_at"`
+}
+
+// WebSessionView Web 会话凭证的可展示状态（不含 token 本身）。
+type WebSessionView struct {
+	HasAccess  bool      `json:"has_access"`
+	HasRefresh bool      `json:"has_refresh"`
+	ExpiresAt  time.Time `json:"expires_at,omitzero"`
+	AccessTail string    `json:"access_tail,omitempty"`
+}
+
+// WebSession 汇总当前会话凭证状态；token 只吐尾 4 位，便于人眼核对。
+func (s *Service) WebSession() WebSessionView {
+	access, refresh, exp := s.client.Tokens()
+	v := WebSessionView{HasAccess: access != "", HasRefresh: refresh != "", ExpiresAt: exp}
+	if len(access) > 4 {
+		v.AccessTail = access[len(access)-4:]
+	}
+	return v
 }
 
 // Status 拉取上游快照并合并本地状态。
@@ -268,12 +290,13 @@ func (s *Service) Status(ctx context.Context) (*View, error) {
 	model := s.cfg.Model
 	s.mu.Unlock()
 	return &View{
-		Session:   s.SessionStatus(),
-		Snapshot:  snap,
-		Quota:     q,
-		Scheduler: sv,
-		Model:     model,
-		UpdatedAt: s.cfg.Now(),
+		Session:    s.SessionStatus(),
+		WebSession: s.WebSession(),
+		Snapshot:   snap,
+		Quota:      q,
+		Scheduler:  sv,
+		Model:      model,
+		UpdatedAt:  s.cfg.Now(),
 	}, nil
 }
 

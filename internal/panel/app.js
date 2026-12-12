@@ -461,18 +461,23 @@ function renderWelfare() {
   const s = d.snapshot || {}, q = d.quota || {}, sch = d.scheduler || {};
   const sess = d.session || {};
 
+  // 福利 token 的兑换比例已实测：500,000 tokens = ¥1（见 recon/WELFARE-API.md §6.5）。
+  // 只展示折算值，不提供提现入口——上游接口「无参数即全部提现」，做成按钮等于埋雷。
+  const TOKENS_PER_CNY = 500000;
+  const cny = v => '¥' + ((Number(v) || 0) / TOKENS_PER_CNY).toFixed(2);
   $('wfStats').innerHTML = [
-    ['Token 余额', fmt(s.balance), ''],
+    ['Token 余额 ' + cny(s.balance), fmt(s.balance), ''],
     ['连续签到', (s.continuous_days || 0) + ' 天', s.continuous_days >= 3 ? 'good' : ''],
     ['今日签到', s.today_checked_in ? '已完成' : '未签到', s.today_checked_in ? 'good' : 'warn'],
     ['今日可得', fmt((s.today_reward || 0) + (s.today_milestone || 0)), ''],
-    ['累计领取', fmt(sch.claimed_total), ''],
+    ['累计获得', fmt(s.total_earned) + ' · ' + cny(s.total_earned), ''],
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
 
   $('wfQuotaHint').textContent = '今日交互 ' + fmt(q.today_total) + ' / ' + fmt(q.daily_limit) + ' 秒' +
     ' · 自动签到 ' + (sch.auto_check_in ? ('每天 ' + String(sch.check_in_hour).padStart(2, '0') + ':00') : '关闭') +
-    ' · 每 ' + Math.round((sch.claim_interval_sec || 0) / 60) + ' 分钟自动领取';
+    ' · 每 ' + Math.round((sch.claim_interval_sec || 0) / 60) + ' 分钟自动领取' +
+    (s.total_withdrawn ? ' · 已提现 ' + cny(s.total_withdrawn) : '');
 
   const exp = sess.expires_at ? fmtTime(sess.expires_at) : '';
   $('wfSessionNote').textContent = sess.has_refresh ? ('含 refresh · ' + (exp ? '到期 ' + exp : '未到期'))
@@ -810,6 +815,63 @@ function renderAnyTable(list) {
   return `<div class="tbl-wrap"><table class="acc" style="min-width:0"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
+// 用量接口返回的是「一行一个指标」的宽表：metric + longValue/decimalValue。
+// 通用表渲染只会把字段名和 null 原样铺出来——用户看不到真正的数字。
+// 这里按指标口径收敛成三列：指标 / 值 / 记录数（+ 统计起点），其余维度表做字段名翻译。
+const USAGE_METRICS = {
+  cost: ['费用', v => '¥' + Number(v).toFixed(4)],
+  cost_usd: ['费用（USD）', v => '$' + Number(v).toFixed(4)],
+  input_tokens: ['输入 tokens', v => fmt(v)],
+  output_tokens: ['输出 tokens', v => fmt(v)],
+  input_cached_tokens: ['缓存命中 tokens', v => fmt(v)],
+  token: ['总 tokens', v => fmt(v)],
+  requests: ['请求数', v => fmt(v)],
+};
+const USAGE_LABELS = {
+  metric: '指标', recordCount: '记录数', periodStartTime: '统计起点',
+  modelFamily: '模型', apikeyId: '密钥 ID', name: '名称', userId: '用户 ID',
+  nickname: '昵称', projectId: '项目', orgId: '组织', resourceUuid: '资源',
+  llmType: '模型类型', easyllmType: '类型', periodRange: '周期', valueType: '值类型',
+};
+
+function usageCell(o) {
+  if (o.decimalValue != null) return o.decimalValue;
+  if (o.longValue != null) return o.longValue;
+  return null;
+}
+
+function renderUsageTable(list, kind) {
+  if (!Array.isArray(list) || !list.length) {
+    return `<div class="empty"><div class="big">暂无数据</div>${kind === 'detail' ? '明细为空：可能还没产生计费调用' : ''}</div>`;
+  }
+  const rows = list.slice(0, 50).map(o => {
+    const out = {};
+    if (o.metric) {
+      const [label, format] = USAGE_METRICS[o.metric] || [o.metric, v => fmt(v)];
+      const v = usageCell(o);
+      out['指标'] = label;
+      out['值'] = v == null ? '-' : format(v);
+      if (o.recordCount != null) out['记录数'] = fmt(o.recordCount);
+      if (o.periodStartTime) out['统计起点'] = fmtTime(o.periodStartTime);
+      return out;
+    }
+    for (const [k, v] of Object.entries(o)) {
+      if (v == null || v === '') continue;
+      out[USAGE_LABELS[k] || k] = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    }
+    return out;
+  });
+  const cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
+  const keep = cols.filter(c => rows.some(r => r[c] != null && r[c] !== '-' && r[c] !== ''));
+  if (!keep.length) return '<div class="empty">暂无数据</div>';
+  const head = keep.map(c => `<th>${esc(c)}</th>`).join('');
+  const body = rows.map(r => '<tr>' + keep.map(c => {
+    const text = r[c] == null ? '-' : String(r[c]);
+    return `<td class="mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(text)}">${esc(text)}</td>`;
+  }).join('') + '</tr>').join('');
+  return `<div class="tbl-wrap"><table class="acc" style="min-width:0"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
 async function loadUsage() {
   const kind = $('blKind').value;
   const ps = $('blPageSize').value || '20';
@@ -825,7 +887,7 @@ async function loadUsage() {
     const list = Array.isArray(d) ? d : (d && Array.isArray(d.content) ? d.content : []);
     const total = (d && d.page && (d.page.total ?? d.page.totalElements)) ?? (Array.isArray(d) ? d.length : list.length);
     $('blUsageMeta').textContent = kind + ' · 共 ' + fmt(total) + ' 条';
-    $('blUsage').innerHTML = renderAnyTable(list);
+    $('blUsage').innerHTML = renderUsageTable(list, kind);
   } catch (e) {
     $('blUsageMeta').textContent = '';
     toast(e.message || '查询失败', 'err');
