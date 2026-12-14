@@ -295,6 +295,7 @@ GET  /api/orgs/{orgId}/balance|token-plan/*  -> 余额 / 套餐（失败不阻�
 | `SOPHTEAM_MODEL_BLOCK_TTL` | `86400` | 模型未开通的跳过时长（秒） |
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
 | `SOPHTEAM_MODEL_ALIASES` | 空 | 别名映射，`gmodel=GLM-5.3,fast=GLM-5.2`；非法条目自动丢弃 |
+| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | `/code/v1` 是否接受 `LOCAL_KEY`（默认只认 `ADMIN_KEY`）；打开前务必确认只读模式与工作目录限制 |
 | `SOPHTEAM_CHAT_PERMISSION` | `plan` | `/code/v1` 固定权限模式；`plan` = 只读（禁写、无 Bash） |
 | `SOPHTEAM_CHAT_WORKROOT` | 空 | 允许的工作目录根；空 = 拒绝 `X-Sophteam-Workdir` |
 | `SOPHTEAM_CHAT_MAX_PRICE` | `0` | 拒绝 priceFactor 超限的模型；0 = 不限，建议 4 |
@@ -554,6 +555,7 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 
 | 约束 | 默认 | 作用 |
 |---|---|---|
+| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | 打开后 `/code/v1` 也接受下游 `LOCAL_KEY`；`/panel/api/code/run`（dont_ask）始终只认 ADMIN |
 | `SOPHTEAM_CHAT_PERMISSION` | `plan` | 只读投影。实测 `plan` 下引擎禁写文件、不暴露 Bash；`default` 仍可执行命令 |
 | `SOPHTEAM_CHAT_WORKROOT` | 空 | 空 = 拒绝任何 `X-Sophteam-Workdir` 头；非空时必须是解析软链后仍在根内的目录 |
 | `SOPHTEAM_STATE_KEY` | 空 | 32 字节密钥，配了之后 `pool.json` 只存 `api_key_enc`（AES-256-GCM） |

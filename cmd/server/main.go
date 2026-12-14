@@ -85,10 +85,11 @@ type config struct {
 	CodeTimeout           time.Duration
 
 	// /code/v1 投影策略（安全与成本边界）
-	ChatWorkRoot   string
-	ChatPermission string
-	ChatMaxPrice   float64
-	ChatRPM        int
+	ChatWorkRoot      string
+	CodeAllowLocalKey bool
+	ChatPermission    string
+	ChatMaxPrice      float64
+	ChatRPM           int
 
 	// StateKey 是 pool.json 里 api_key 的加密密钥（32 字节，base64 传入）。
 	// 为空时保持旧的明文落盘行为并告警，避免升级即断号。
@@ -201,20 +202,21 @@ func main() {
 	})
 
 	apiSrv := &api.Server{
-		Pool:       p,
-		AdminKey:   cfg.AdminKey,
-		LocalKey:   cfg.LocalKey,
-		Upstream:   cfg.Upstream,
-		Client:     &http.Client{Timeout: 60 * time.Second},
-		StartedAt:  time.Now(),
-		Welfare:    welfareSvc,
-		Platform:   platformSrv,
-		Sessions:   sessionStore,
-		TeamClient: teamClient,
-		SAT:        satSvc,
-		Code:       codeRunner,
-		Onboard:    onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
-		ReqLog:     reqLog,
+		Pool:              p,
+		AdminKey:          cfg.AdminKey,
+		LocalKey:          cfg.LocalKey,
+		Upstream:          cfg.Upstream,
+		Client:            &http.Client{Timeout: 60 * time.Second},
+		StartedAt:         time.Now(),
+		Welfare:           welfareSvc,
+		Platform:          platformSrv,
+		Sessions:          sessionStore,
+		TeamClient:        teamClient,
+		SAT:               satSvc,
+		Code:              codeRunner,
+		Onboard:           onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
+		ReqLog:            reqLog,
+		CodeAllowLocalKey: cfg.CodeAllowLocalKey,
 		Chat: api.ChatPolicy{
 			WorkRoot:   cfg.ChatWorkRoot,
 			Permission: cfg.ChatPermission,
@@ -357,10 +359,11 @@ func loadConfig() config {
 		CodeTimeout:           time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
 
 		// /code/v1 投影：默认不开放工作目录头、强制只读、不限价不限流。
-		ChatWorkRoot:   envOr("SOPHTEAM_CHAT_WORKROOT", ""),
-		ChatPermission: envOr("SOPHTEAM_CHAT_PERMISSION", "plan"),
-		ChatMaxPrice:   envFloat("SOPHTEAM_CHAT_MAX_PRICE", 0),
-		ChatRPM:        envInt("SOPHTEAM_CHAT_RPM", 0),
+		ChatWorkRoot:      envOr("SOPHTEAM_CHAT_WORKROOT", ""),
+		CodeAllowLocalKey: envBool("SOPHTEAM_CODE_ALLOW_LOCAL_KEY", false),
+		ChatPermission:    envOr("SOPHTEAM_CHAT_PERMISSION", "plan"),
+		ChatMaxPrice:      envFloat("SOPHTEAM_CHAT_MAX_PRICE", 0),
+		ChatRPM:           envInt("SOPHTEAM_CHAT_RPM", 0),
 	}
 	// 推理中继默认跟随主上游；两者是同一条链路的两个门牌。
 	c.SATRelay = upstream.Normalize(envOr("SOPHTEAM_SAT_RELAY_BASE", c.Upstream))

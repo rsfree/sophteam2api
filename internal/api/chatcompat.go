@@ -257,7 +257,7 @@ func RegisterChatCompat(mux *http.ServeMux, s *Server) {
 // chatPolicyInfo 把投影策略公开给客户端：页面据此决定是否显示工作目录输入框，
 // 调用方也能在发请求前知道哪些模型会被成本上限挡住。策略本身不可被客户端修改。
 func (s *Server) chatPolicyInfo(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
+	if !s.authorizedCode(r) {
 		writePublicError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", msgAuth)
 		return
 	}
@@ -296,7 +296,7 @@ func (s *Server) codeCatalog(ctx context.Context) ([]code.Model, error) {
 }
 
 func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
+	if !s.authorizedCode(r) {
 		writePublicError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", msgAuth)
 		return
 	}
@@ -380,7 +380,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		s.ReqLog.Add(rec)
 	}()
-	if !s.authorized(r) {
+	if !s.authorizedCode(r) {
 		writePublicError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", msgAuth)
 		return
 	}

@@ -44,6 +44,9 @@ type Server struct {
 	Onboard *onboard.Client
 	// Chat 是 /code/v1 投影策略（工作目录根、只读权限模式、成本上限、限流）。
 	Chat ChatPolicy
+	// CodeAllowLocalKey 允许 /code* 同时接受 LOCAL_KEY（默认 false：只认 ADMIN_KEY）。
+	// 引擎自带 Bash/Write，放开等于把「调模型」升级成「能在容器里执行命令」。
+	CodeAllowLocalKey bool
 	// ReqLog 请求级明细（排障用）；nil = 未启用
 	ReqLog *reqlog.Log
 }
@@ -94,6 +97,19 @@ func (s *Server) registerCore(mux *http.ServeMux, p string) {
 	mux.HandleFunc("GET "+p+"/plan", s.plan)
 }
 
+// callerToken 取出下游密钥（Authorization: Bearer 或 x-api-key）。
+func callerToken(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	token := ""
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+		token = strings.TrimSpace(auth[7:])
+	}
+	if token == "" {
+		token = strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
+	return token
+}
+
 func (s *Server) authorized(r *http.Request) bool {
 	expect := s.AdminKey
 	if expect == "" {
@@ -106,15 +122,26 @@ func (s *Server) authorized(r *http.Request) bool {
 		}
 		return host == "127.0.0.1" || host == "::1" || host == "localhost"
 	}
-	auth := r.Header.Get("Authorization")
-	token := ""
-	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
-		token = strings.TrimSpace(auth[7:])
+	return callerToken(r) == expect
+}
+
+// authorizedLocal 只校验下游调用密钥（LOCAL_KEY）。未配置时一律拒绝：
+// 「没设 key」不能等价于「谁都能用 code 通道」。
+func (s *Server) authorizedLocal(r *http.Request) bool {
+	if s.LocalKey == "" {
+		return false
 	}
-	if token == "" {
-		token = strings.TrimSpace(r.Header.Get("x-api-key"))
+	return callerToken(r) == s.LocalKey
+}
+
+// authorizedCode 是 /code 通道（/code/v1/*）的鉴权口径：
+// 默认只认 ADMIN_KEY；SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true 时才接受 LOCAL_KEY。
+// 面板管理面与 /panel/api/code/run（dont_ask）始终只认 ADMIN_KEY。
+func (s *Server) authorizedCode(r *http.Request) bool {
+	if s.authorized(r) {
+		return true
 	}
-	return token == expect
+	return s.CodeAllowLocalKey && s.authorizedLocal(r)
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
