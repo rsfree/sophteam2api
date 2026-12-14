@@ -1478,7 +1478,7 @@ function renderCodePoolEvents() {
   box.innerHTML = evs.length
     ? evs.map(e => {
         const t = e.at ? new Date(e.at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
-        const tag = ({ pick: '选号', ok: '成功', fail: '失败', exhausted: '无可用', add: '新增', remove: '删除', toggle: '启停', reset: '清冷却' })[e.kind] || e.kind;
+        const tag = ({ pick: '选号', ok: '成功', fail: '失败', exhausted: '无可用', add: '新增', remove: '删除', toggle: '启停', reset: '清冷却', keepalive: '保活' })[e.kind] || e.kind;
         return '<div style="margin:2px 0;color:' + (color[e.level] || 'var(--ink-2)') + '">' +
           '<span class="mono" style="color:var(--ink-3)">' + esc(t) + '</span> ' +
           '<b>[' + esc(tag) + ']</b> ' +

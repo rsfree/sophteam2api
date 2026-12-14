@@ -653,3 +653,79 @@ func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 	p.mu.Unlock()
 	return "", 0, errors.New("Code 池无可用账号（未登录 / 已禁用 / 全部冷却）")
 }
+
+// keepAliveRefresher 可选接口：能主动用 refresh_token 续期 access_token 的 Provider（*sat.Service 实现）。
+type keepAliveRefresher interface {
+	Refresh(ctx context.Context) error
+}
+
+// KeepAliveOnce 对所有启用且已登录的账号做一次保活检查：
+// access_token 已过期或将在 lead 内过期 → 调 Refresh 续期（refresh_token 轮换并落盘）；
+// 未临近过期的不动（不打扰、不轮换）。结果写进事件流。
+func (p *Pool) KeepAliveOnce(ctx context.Context, lead time.Duration) (refreshed, skipped, failed int) {
+	p.mu.Lock()
+	accts := append([]*Account(nil), p.accounts...)
+	p.mu.Unlock()
+	now := time.Now()
+	for _, a := range accts {
+		if !a.Enabled || a.svc == nil || !a.svc.LoggedIn() {
+			continue
+		}
+		ref, ok := a.svc.(keepAliveRefresher)
+		if !ok {
+			continue
+		}
+		st := a.svc.Status()
+		expStr, _ := st["access_token_expires_at"].(string)
+		expired, _ := st["access_token_expired"].(bool)
+		need := expired || expStr == ""
+		if !need {
+			if t, err := time.Parse(time.RFC3339, expStr); err == nil {
+				need = t.Sub(now) <= lead
+			} else {
+				need = true
+			}
+		}
+		if !need {
+			skipped++
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := ref.Refresh(cctx)
+		cancel()
+		if err != nil {
+			failed++
+			p.mu.Lock()
+			p.record("error", "keepalive", a, "保活续期失败："+err.Error())
+			p.mu.Unlock()
+			p.logf("[codepool] 保活续期失败 %s(%s): %v", a.Label, a.ID, err)
+			continue
+		}
+		refreshed++
+		p.mu.Lock()
+		p.record("info", "keepalive", a, "保活：access_token 自动续期成功")
+		p.mu.Unlock()
+		p.logf("[codepool] 保活续期成功 %s(%s)", a.Label, a.ID)
+	}
+	return
+}
+
+// StartKeepAlive 后台保活循环：每 interval 检查一次（ctx 取消即退出）。
+// 仅在 access_token 过期或距过期 ≤ lead 时才真正续期。
+func (p *Pool) StartKeepAlive(ctx context.Context, interval, lead time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				p.KeepAliveOnce(ctx, lead)
+			}
+		}
+	}()
+}

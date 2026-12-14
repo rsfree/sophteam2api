@@ -215,6 +215,13 @@ func main() {
 	if err := codePool.Load(); err != nil {
 		log.Printf("[codepool] 载入账号索引失败: %v", err)
 	}
+	// Code 池后台保活：每 interval 检查一次，access_token 临近过期（≤lead）或已过期才用 refresh_token 续期。
+	kaInterval := envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE", 30*time.Minute)
+	kaLead := envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD", 15*time.Minute)
+	if kaInterval > 0 {
+		codePool.StartKeepAlive(context.Background(), kaInterval, kaLead)
+		log.Printf("[codepool] 保活已启动 interval=%s lead=%s", kaInterval, kaLead)
+	}
 
 	satProxy := sat.NewProxy(satSvc, cfg.LocalKey, cfg.Allowlist, cfg.Timeout)
 	satProxy.Logf = log.Printf
@@ -620,4 +627,18 @@ func withRecover(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// envDuration 读取 Go duration 格式的环境变量（如 "30m"、"0" 禁用），未设置或解析失败时用默认值。
+func envDuration(key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Printf("[config] %s=%q 不是合法 duration，用默认 %s", key, v, def)
+		return def
+	}
+	return d
 }

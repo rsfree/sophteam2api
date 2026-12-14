@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeProv struct {
@@ -116,5 +117,58 @@ func TestEventsRecorded(t *testing.T) {
 	}
 	if evs[0].At.IsZero() || evs[0].Message == "" {
 		t.Fatalf("事件字段不完整: %+v", evs[0])
+	}
+}
+
+type refreshProv struct {
+	fakeProv
+	expiresIn  time.Duration
+	refreshed  int
+	refreshErr error
+}
+
+func (r *refreshProv) Status() map[string]any {
+	exp := time.Now().Add(r.expiresIn).UTC().Format(time.RFC3339)
+	return map[string]any{"logged_in": r.logged, "access_token_expires_at": exp, "access_token_expired": r.expiresIn <= 0}
+}
+func (r *refreshProv) Refresh(ctx context.Context) error {
+	r.refreshed++
+	if r.refreshErr != nil {
+		return r.refreshErr
+	}
+	r.expiresIn = time.Hour
+	return nil
+}
+
+func TestKeepAliveRefreshesOnlyWhenNearExpiry(t *testing.T) {
+	soon := &refreshProv{fakeProv: fakeProv{logged: true, tok: "a"}, expiresIn: 5 * time.Minute}
+	fresh := &refreshProv{fakeProv: fakeProv{logged: true, tok: "b"}, expiresIn: 50 * time.Minute}
+	bad := &refreshProv{fakeProv: fakeProv{logged: true, tok: "c"}, expiresIn: -time.Minute, refreshErr: errors.New("refresh_token 已吊销")}
+	pool := New("", satZeroTpl(), soon, "主账号")
+	if _, err := pool.Add("fresh", fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Add("bad", bad); err != nil {
+		t.Fatal(err)
+	}
+	ref, skip, fail := pool.KeepAliveOnce(context.Background(), 15*time.Minute)
+	if ref != 1 || skip != 1 || fail != 1 {
+		t.Fatalf("refreshed=%d skipped=%d failed=%d, 期望 1/1/1", ref, skip, fail)
+	}
+	if soon.refreshed != 1 || fresh.refreshed != 0 || bad.refreshed != 1 {
+		t.Fatalf("调用次数 soon=%d fresh=%d bad=%d", soon.refreshed, fresh.refreshed, bad.refreshed)
+	}
+	evs := pool.Events(0)
+	foundOK, foundErr := false, false
+	for _, e := range evs {
+		if e.Kind == "keepalive" && e.Level == "info" {
+			foundOK = true
+		}
+		if e.Kind == "keepalive" && e.Level == "error" {
+			foundErr = true
+		}
+	}
+	if !foundOK || !foundErr {
+		t.Fatalf("保活事件缺失: ok=%v err=%v", foundOK, foundErr)
 	}
 }
