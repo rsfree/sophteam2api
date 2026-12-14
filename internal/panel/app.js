@@ -224,6 +224,7 @@ function showView(v) {
   if (location.hash.slice(1) !== v) history.replaceState(null, '', '#' + v);
   clearTimeout(welfareTimer); welfareTimer = null;
   clearTimeout(logsTimer); logsTimer = null;
+  clearTimeout(cpTimer); cpTimer = null;
   stopSatPoll();
   loadView(v);
 }
@@ -1344,8 +1345,10 @@ async function loadCodeModels() {
 
 /* ── Code 池（多账号 SAT 凭证） ──────────────────────────────────── */
 let cpData = null;
+let cpTimer = null;
 
 async function loadCodePool() {
+  clearTimeout(cpTimer); cpTimer = null;
   cpData = await api('/code/accounts', { quiet: true });
   const st = cpData.stats || {};
   $('cpStats').innerHTML = [
@@ -1356,6 +1359,8 @@ async function loadCodePool() {
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
   renderCodePoolRows();
+  // 在「Code 池」页签上时每 8 秒自动刷新（冷却到期/换号命中会自己变）
+  if (view === 'codes') cpTimer = setTimeout(() => { if (view === 'codes') loadCodePool().catch(() => {}); }, 8000);
 }
 
 function renderCodePoolRows() {
