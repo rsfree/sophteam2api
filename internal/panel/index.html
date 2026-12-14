@@ -591,6 +591,19 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
         </div>
       </div>
       <div class="box">
+        <header><h3>用 Web 会话生成 code 凭证 <span class="hint">设备授权自动确认 · 不需要人工点授权页</span></h3></header>
+        <div class="pad">
+          <label class="fld"><span class="lb">Web 会话 access_token（官网登录后 localStorage 里的 token）</span><textarea id="cctToken" rows="2" placeholder="eyJ…"></textarea></label>
+          <div class="inline" style="margin-top:8px">
+            <label class="inline" style="gap:4px"><input type="checkbox" id="cctSave" style="width:auto" checked> <span class="sub">同时写入 SAT（替换当前 /code 登录）</span></label>
+            <button class="primary" id="cctGo">生成 code 凭证</button>
+            <span class="sub" id="cctNote"></span>
+          </div>
+          <div class="sub" style="margin-top:6px">凭证属 Code 池（消耗 SOPHTEAM_CODE 额度），与号池 key、会话池互不通用；会话需在近期认证窗口内（重新登录后立即操作）。</div>
+        </div>
+        <div class="logbox" id="cctOut">（未执行操作）</div>
+      </div>
+      <div class="box">
         <header><h3>凭证与租约</h3><div class="grow"></div></header>
         <div class="pad">
           <div class="inline">

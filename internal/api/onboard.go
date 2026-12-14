@@ -21,6 +21,7 @@ import (
 // 边界：不代收验证码 —— 验证码由账号主人提供，本接口只做一次兑换。
 func (s *Server) registerOnboard(mux *http.ServeMux, p string) {
 	mux.HandleFunc("POST "+p+"/onboard", s.onboardAccount)
+	s.registerCodeCredential(mux, p)
 }
 
 type onboardRequest struct {
@@ -33,15 +34,11 @@ type onboardRequest struct {
 	Label         string `json:"label"`
 	KeyName       string `json:"key_name"`
 	AddToPool     *bool  `json:"add_to_pool"`
-	WithPlanKeys  *bool  `json:"with_plan_keys"`
-	WithCode      *bool  `json:"with_code"`
 	CreateOrg     *bool  `json:"create_org"`
 	OrgName       string `json:"org_name"`
 	OrgCode       string `json:"org_code"`
 	CreateProject *bool  `json:"create_project"`
 	ProjectName   string `json:"project_name"`
-	SaveCode      bool   `json:"save_code"`
-	SaveSession   bool   `json:"save_session"`
 }
 
 // onboardAccount 一次调用取齐：会话 → 组织 → 项目 → 明文密钥 → 余额/套餐。
@@ -278,34 +275,17 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 		baseLabel = "onboard-" + tailOf(key.APIKey, 4)
 	}
 
-	// ⑥.5 套餐密钥（stkp-）：列出 → 逐个 reveal 取明文。
-	// 实测刚登录后的「近期认证」窗口内 reveal 直接 200 返回明文；窗口外才是
-	// 403 SUDO_REQUIRED。此时只告警，不影响按量密钥与入池。
-	if req.WithPlanKeys == nil || *req.WithPlanKeys {
-		keys, err := s.Onboard.PlanKeys(ctx, access, org.ID)
-		if err != nil {
-			errs["plan_keys"] = err.Error()
-		} else {
-			for i := range keys {
-				if keys[i].Revealed {
-					if addToPool && s.Pool != nil {
-						a, perr := s.Pool.Add(keys[i].APIKey, baseLabel+"-stkp", nil, nil, nil)
-						if perr != nil {
-							keys[i].Error = perr.Error()
-						} else {
-							keys[i].AccountID = a.ID
-						}
-					}
-				} else {
-					warnings = append(warnings,
-						"stkp 明文未取到（id "+keys[i].ID+"）：会话可能不在近期认证窗口，重新登录后再试")
-				}
+	// ⑥.5 套餐密钥（stkp-）：只读展示（reveal 明文随结果返回，不自动入池、不动号池）。
+	if keys, err := s.Onboard.PlanKeys(ctx, access, org.ID); err != nil {
+		errs["plan_keys"] = err.Error()
+	} else {
+		for i := range keys {
+			if !keys[i].Revealed {
+				warnings = append(warnings,
+					"stkp 明文未取到（id "+keys[i].ID+"）：会话可能不在近期认证窗口，重新登录后再试")
 			}
-			if addToPool && s.Pool != nil {
-				_ = s.Pool.Save(false)
-			}
-			out["plan_keys"] = keys
 		}
+		out["plan_keys"] = keys
 	}
 
 	// ⑦ 入池（默认开）。重复的密钥由 Pool.Add 幂等更新。
@@ -316,44 +296,6 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_ = s.Pool.Save(false)
 			out["account"] = a.View(time.Now())
-		}
-	}
-
-	// ⑦.5 code 凭证（SophCode 设备授权）：用刚登录的 Web 会话替本人确认设备码，
-	// 换取 access/refresh（/code 通道用，消耗 SOPHTEAM_CODE 额度）。
-	// 与 /v1 的 key 是两套凭证，互不通用。
-	if req.WithCode == nil || *req.WithCode {
-		if cred, err := s.bootstrapCodeCredential(ctx, access); err != nil {
-			warnings = append(warnings, "code 凭证未取到："+err.Error())
-		} else {
-			saved := false
-			if req.SaveCode && s.SAT != nil {
-				if err := s.SAT.ImportDeviceTokens(cred.AccessToken, cred.RefreshToken, cred.ExpiresAt); err != nil {
-					errs["code_save"] = err.Error()
-				} else {
-					saved = true
-				}
-			}
-			out["code"] = map[string]any{
-				"access_token":  cred.AccessToken,
-				"refresh_token": cred.RefreshToken,
-				"expires_at":    rfc3339OrEmpty(cred.ExpiresAt),
-				"user_code":     cred.UserCode,
-				"saved":         saved,
-			}
-		}
-	}
-
-	// ⑧ 可选：把会话导入会话池（refresh token 必须独占，故只在一处持有）
-	if req.SaveSession && refresh != "" && s.Sessions != nil {
-		if s.Welfare != nil {
-			if wtoken, _, _ := s.Welfare.Client().Tokens(); wtoken != "" && wtoken == access {
-				warnings = append(warnings, "该会话由福利中心持有，未重复导入（refresh 一次性轮换会互相作废）。")
-			} else {
-				s.saveOnboardSession(access, refresh, errs, &warnings)
-			}
-		} else {
-			s.saveOnboardSession(access, refresh, errs, &warnings)
 		}
 	}
 
@@ -388,20 +330,6 @@ func (s *Server) bootstrapCodeCredential(ctx context.Context, sessionToken strin
 	}
 	cred.UserCode = dev.UserCode
 	return cred, nil
-}
-
-func (s *Server) saveOnboardSession(access, refresh string, errs map[string]string, warnings *[]string) {
-	blob, _ := json.Marshal(map[string]string{"token": access, "refreshToken": refresh})
-	_, created, err := s.Sessions.Import(string(blob), "onboard")
-	if err != nil {
-		errs["session"] = err.Error()
-		return
-	}
-	if !created {
-		*warnings = append(*warnings, "该会话已在会话池中，未重复导入。")
-		return
-	}
-	_ = s.Sessions.Save()
 }
 
 func pickOrg(orgs []onboard.Org, want string) (onboard.Org, error) {

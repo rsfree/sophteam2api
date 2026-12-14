@@ -1,0 +1,84 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// registerCodeCredential 挂载「code 凭证」独立接口（与号池接入解耦）。
+//
+// 输入是一条 Web 会话（access_token）——服务端用它替本人确认设备码；
+// 输出是 Code 池的 access/refresh（SOPHTEAM_CODE 额度）。save=true 才写入 SAT。
+func (s *Server) registerCodeCredential(mux *http.ServeMux, p string) {
+	mux.HandleFunc("POST "+p+"/code/credential", s.codeCredential)
+}
+
+func (s *Server) codeCredential(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return
+	}
+	if s.Onboard == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "onboard 客户端未启用"})
+		return
+	}
+	var req struct {
+		AccessToken string `json:"access_token"`
+		Save        bool   `json:"save"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	tok := strings.TrimSpace(req.AccessToken)
+	if tok == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺 access_token：先登录官网，把 Web 会话（localStorage 里的 token）粘进来"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	cred, err := s.bootstrapCodeCredential(ctx, tok)
+	if err != nil {
+		status, code, msg, rid := onboardError(err)
+		body := map[string]any{"ok": false, "error": msg}
+		if code != "" {
+			body["code"] = code
+		}
+		if rid != "" {
+			body["request_id"] = rid
+		}
+		if status != 0 {
+			body["upstream"] = status
+		}
+		if status == http.StatusForbidden {
+			body["hint"] = "会话不在「近期认证」窗口（或已过期）：重新走一次手机号 + 验证码登录后再取"
+		}
+		log.Printf("[code-cred] FAIL upstream=%d code=%s rid=%s msg=%q err=%v", status, code, rid, msg, err)
+		writeJSON(w, httpStatusFor(err), body)
+		return
+	}
+	saved := false
+	if req.Save && s.SAT != nil {
+		if serr := s.SAT.ImportDeviceTokens(cred.AccessToken, cred.RefreshToken, cred.ExpiresAt); serr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "写入 SAT 失败: " + serr.Error()})
+			return
+		}
+		saved = true
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	log.Printf("[code-cred] OK user_code=%s expires=%s saved=%v", cred.UserCode, rfc3339OrEmpty(cred.ExpiresAt), saved)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"code": map[string]any{
+			"access_token":  cred.AccessToken,
+			"refresh_token": cred.RefreshToken,
+			"expires_at":    rfc3339OrEmpty(cred.ExpiresAt),
+			"user_code":     cred.UserCode,
+		},
+		"saved": saved,
+	})
+}

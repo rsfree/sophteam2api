@@ -109,7 +109,6 @@ func TestOnboardHappyPath(t *testing.T) {
 		Account     map[string]any     `json:"account"`
 		Balance     map[string]any     `json:"balance"`
 		PlanKeys    []onboard.PlanKey  `json:"plan_keys"`
-		Code        map[string]any     `json:"code"`
 		Warnings    []string           `json:"warnings"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
@@ -136,14 +135,12 @@ func TestOnboardHappyPath(t *testing.T) {
 	if len(out.PlanKeys) != 1 || !out.PlanKeys[0].Revealed || out.PlanKeys[0].APIKey == "" {
 		t.Fatalf("stkp 明文未取到: %+v", out.PlanKeys)
 	}
-	if out.PlanKeys[0].AccountID == "" {
-		t.Fatalf("stkp 未入池: %+v", out.PlanKeys[0])
+	// 解耦后：stkp 只读返回、不自动入池；code 凭证不在此接口（走 /panel/api/code/credential）
+	if out.PlanKeys[0].AccountID != "" {
+		t.Fatalf("stkp 不应自动入池: %+v", out.PlanKeys[0])
 	}
-	if out.Code == nil || out.Code["access_token"] != "sat-access-0123456789" || out.Code["refresh_token"] != "sat-refresh-0123456789" {
-		t.Fatalf("code 凭证未取到: %+v", out.Code)
-	}
-	if len(h.srv.Pool.View()) != 2 {
-		t.Fatalf("池内账号数=%d，期望 2（按量 + stkp）", len(h.srv.Pool.View()))
+	if len(h.srv.Pool.View()) != 1 {
+		t.Fatalf("池内账号数=%d，期望 1（仅按量 key）", len(h.srv.Pool.View()))
 	}
 }
 

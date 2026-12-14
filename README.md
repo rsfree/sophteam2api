@@ -257,32 +257,10 @@ GET  /api/orgs/{orgId}/balance|token-plan/*  -> 余额 / 套餐（失败不阻�
 `create_org=false` / `create_project=false` 关掉，或用 `org_name` / `project_name` 指定名字。
 建成功后返回 `org_created` / `project_created` 标记。
 
-**套餐密钥（stkp-）一并拿走**：`GET /orgs/{id}/token-plan/keys` 列出的每一把，
-都会立刻 `POST …/keys/reveal {"apiKeyId":<数字>}` 取明文；成功则默认也入池
-（label 加 `-stkp`，`Kind=cp`）。实测**刚通过验证码登录的「近期认证」窗口内 reveal 直接 200**；
-窗口外（旧会话）才是 `403 SUDO_REQUIRED`，此时只记一条 warning、按量密钥照常返回。
-`with_plan_keys=false` 可跳过这一步。
-
-**分环节报错**，不把上游 4xx 一律压成 500：
-
-| stage | code | 含义 |
-|---|---|---|
-| `login` | — | 验证码错误 / 频控 / 手机号字段不认 |
-| `org` | `no_org` / `org_ambiguous` / `org_not_found` | 没组织 / 多组织需传 `org_id` / 指定组织不属于该账号 |
-| `project` | `no_project` / `project_ambiguous` / `project_not_found` | 同上 |
-| `key` | 上游业务码（如 `NO_PERMISSION`） | 无建 key 权限（需组织管理员） |
-
-**两条自动校验**
-
-1. 建完立刻用新密钥探一次 `/v1/models`：**≤2 个模型**说明项目里还没添加服务，
-   这把 key 现在什么都调不了 —— 返回 `warnings` 提示先去控制台加模型。
-2. 余额 ≤0 时提示「按量调用会 402」。
-
-**code 凭证（SophCode 设备授权）**：`with_code` 默认开。用刚登录的 **Web 会话**替本人确认设备码 —— 实测授权页走
-`POST /api/open-apis/sophcode-cli/auth/device/authorization/approve {"userCode":…}`（Bearer 为 Web 会话）：
-`auth/device` 申请设备码 → `approve` 确认 → `auth/device/token` 兑换 `access_token/refresh_token`。
-返回 `code:{access_token, refresh_token, expires_at, saved}`；`save_code=true` 时写入 SAT 服务（`data/sat.json`），
-接管 `/code` 通道登录（单账号，替换旧登录、作废旧租约）。`/code` 消耗 `SOPHTEAM_CODE` 额度，与 `/v1` 的 key 是两套凭证。
+**解耦边界（v0.3.44 起）**：`/panel/api/onboard` 只负责号池——登录/会话 → 组织 → 项目 →
+按量 key → 入池。`plan_keys`（stkp 明文 reveal）只随结果返回、**不自动入池**；
+code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, save}`；
+会话导入走会话池自己的 `POST /panel/api/sessions`。
 
 **边界**：不代收验证码（由账号主人提供，且发码有阿里云智能验证，只能官网登录页触发）；
 `keys/reveal` 只在近期认证窗口内可用，窗口外 `403 SUDO_REQUIRED` 不重试、不代填密码；

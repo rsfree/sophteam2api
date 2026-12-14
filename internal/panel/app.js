@@ -441,24 +441,13 @@ function openAddAccount() {
 
 /* ── 一键接入 ─────────────────────────────────────────────────────── */
 function openOnboard() {
-  openDlg('一键接入', '会话 → 组织 → 项目 → 明文密钥 → 入池。**未注册手机号会直接注册**，并在没有组织/项目时自动创建个人团队与项目。验证码需先在 sophnet 官网登录页点「获取验证码」（发码有阿里云智能验证，服务端不能代发）。',
+  openDlg('一键接入（号池）', '只做一件事：用一条 Web 会话（手机号+验证码登录即注册）建一把按量 key 并入号池。没有组织/项目会自动创建。code 凭证在「SAT 通道」页单独生成，会话导入在「会话池」页。',
     '<div class="grid2">' +
     '<label class="fld"><span class="lb">手机号</span><input id="obPhone" placeholder="短信验证码登录（验证码即注册）" inputmode="numeric" autocomplete="off"></label>' +
     '<label class="fld"><span class="lb">短信验证码</span><input id="obCode" placeholder="官网登录页收码后填入" inputmode="numeric" autocomplete="off"></label>' +
     '</div>' +
     '<label class="fld"><span class="lb">或：已登录会话</span><textarea id="obSession" rows="2" placeholder="localStorage 整段 JSON，或 access_token（可带 refreshToken）"></textarea></label>' +
-    '<div class="grid2">' +
     '<label class="fld"><span class="lb">标签</span><input id="obLabel" placeholder="留空 = 项目名"></label>' +
-    '<label class="fld"><span class="lb">密钥名</span><input id="obKeyName" value="sophteam2api"></label>' +
-    '</div>' +
-    '<div class="grid2">' +
-    '<label class="fld"><span class="lb">入池</span><select id="obAdd"><option value="1">是（推荐）</option><option value="0">否，只显示密钥</option></select></label>' +
-    '<label class="fld"><span class="lb">导入会话池</span><select id="obSave"><option value="0">否</option><option value="1">是（该会话不能再被浏览器刷新）</option></select></label>' +
-    '</div>' +
-    '<div class="grid2">' +
-    '<label class="fld"><span class="lb">code 凭证</span><select id="obWithCode"><option value="1">获取（SophCode 设备授权）</option><option value="0">不获取</option></select></label>' +
-    '<label class="fld"><span class="lb">写入 SAT</span><select id="obSaveCode"><option value="0">否，仅返回</option><option value="1">是（替换当前 /code 登录）</option></select></label>' +
-    '</div>' +
     '<div class="state" id="obState"></div>',
     '<div class="grow"></div><button data-close>关闭</button><button class="primary" id="obRun">开始接入</button>');
 
@@ -470,14 +459,7 @@ function openOnboard() {
   };
 
   $('obRun').onclick = async () => {
-    const body = {
-      label: $('obLabel').value.trim(),
-      key_name: $('obKeyName').value.trim(),
-      add_to_pool: $('obAdd').value === '1',
-      save_session: $('obSave').value === '1',
-      with_code: $('obWithCode').value === '1',
-      save_code: $('obSaveCode').value === '1',
-    };
+    const body = { label: $('obLabel').value.trim() };
     const phone = $('obPhone').value.trim();
     const code = $('obCode').value.trim();
     const raw = $('obSession').value.trim();
@@ -501,7 +483,7 @@ function openOnboard() {
 
     const btn = $('obRun');
     btn.disabled = true;
-    say('', '正在接入：会话 → 组织 → 项目 → 建密钥…（最长 90 秒）');
+    say('', '正在接入：会话 → 组织 → 项目 → 建密钥 → 入池…（最长 90 秒）');
     try {
       const r = await api('/onboard', { method: 'POST', body: JSON.stringify(body), timeoutMs: 120000 });
       showOnboardResult(r);
@@ -519,7 +501,7 @@ function openOnboard() {
         if (meta.length) html += '<div class="hint" style="margin-top:4px">' + esc(meta.join(' · ')) + '</div>';
         if (d.hint) html += '<div class="hint">' + esc(d.hint) + '</div>';
         if (d.raw) html += '<div class="hint mono" style="margin-top:4px;word-break:break-all;max-height:140px;overflow:auto;white-space:pre-wrap;background:var(--surface-2);padding:6px;border-radius:6px">' + esc(String(d.raw)) + '</div>';
-        html += '<div class="inline" style="margin-top:8px"><button class="xs" id="obDiagCopy">复制诊断信息</button><span class="sub">服务端日志：docker logs … | grep \[onboard\]</span></div>';
+        html += '<div class="inline" style="margin-top:8px"><button class="xs" id="obDiagCopy">复制诊断信息</button><span class="sub">服务端日志：docker logs … | grep \\[onboard\\]</span></div>';
         if ($('obState')) { $('obState').className = ''; $('obState').innerHTML = html; }
         const diag = JSON.stringify(Object.assign({ at: new Date().toISOString(), error: e.message }, d), null, 2);
         if ($('obDiagCopy')) $('obDiagCopy').onclick = async () => {
@@ -527,7 +509,7 @@ function openOnboard() {
         };
       }
     } finally {
-      if ($('obRun')) $('obRun').disabled = false;
+      if ($('obRun')) btn.disabled = false;
     }
   };
 }
@@ -546,16 +528,13 @@ function showOnboardResult(r) {
     return '<div class="hint" style="margin-top:4px">stkp #' + esc(k.id) + '（' + esc(k.plan_code || '-') + '）：' +
       esc(shown) + (k.account_id ? ' · 已入池' : '') + '</div>';
   }).join('');
-  const codeInfo = r.code ? '<div class="hint" style="margin-top:6px">code 凭证：access …' +
-    esc(String(r.code.access_token || '').slice(-4)) + ' · 到期 ' + esc(r.code.expires_at || '-') +
-    (r.code.saved ? ' · 已写入 SAT' : '') + '</div>' : '';
   const miss = r.errors ? '<div class="hint" style="margin-top:8px">未取到：' + esc(Object.keys(r.errors).join(' / ')) + '</div>' : '';
 
   $('dlgBody').innerHTML =
     '<div class="state ok">接入完成</div>' +
     '<label class="fld"><span class="lb">新密钥（只显示这一次）</span>' +
     '<input id="obKeyOut" readonly value="' + esc(key) + '"></label>' +
-    '<div class="hint" style="margin:8px 0 10px">' + bits.join(' · ') + '</div>' + pks + codeInfo + warns + miss;
+    '<div class="hint" style="margin:8px 0 10px">' + bits.join(' · ') + '</div>' + pks + warns + miss;
   $('dlgFoot').innerHTML =
     '<div class="grow"></div><button data-close>关闭</button>' +
     '<button class="primary" id="obCopy">复制密钥</button>';
@@ -1292,6 +1271,34 @@ async function loadCodeModels() {
   }
 }
 
+/* ── code 凭证（SAT 通道页，独立于号池接入） ─────────────────────── */
+async function genCodeCred() {
+  const tok = ($('cctToken').value || '').trim();
+  const out = $('cctOut');
+  if (!tok) { $('cctNote').textContent = '先粘贴 Web 会话 access_token'; return; }
+  const save = $('cctSave').checked;
+  $('cctNote').textContent = '申请设备码 → 会话确认 → 兑换凭证…';
+  try {
+    const r = await api('/code/credential', { method: 'POST', body: JSON.stringify({ access_token: tok, save }), timeoutMs: 60000 });
+    const c = r.code || {};
+    out.textContent = 'OK user_code=' + (c.user_code || '-') + ' · 到期 ' + (c.expires_at || '-') +
+      (r.saved ? ' · 已写入 SAT' : ' · 未写入 SAT') +
+      '\naccess_token:  ' + (c.access_token || '') +
+      '\nrefresh_token: ' + (c.refresh_token || '');
+    $('cctNote').textContent = '已生成（明文只显示在这里，保存好）';
+    if (view === 'sat') loadSAT().catch(() => {});
+  } catch (e) {
+    if (e.status !== 401) {
+      const d = e.data || {};
+      out.textContent = 'FAIL ' + (e.message || '生成失败') +
+        (d.upstream ? ' · 上游 HTTP ' + d.upstream : '') + (d.code ? ' · ' + d.code : '') +
+        (d.request_id ? ' · request_id ' + d.request_id : '') +
+        (d.hint ? '\n' + d.hint : '') + (d.raw ? '\n' + d.raw : '');
+      $('cctNote').textContent = '';
+    }
+  }
+}
+
 /* ── 调用密钥（下游全局 key） ─────────────────────────────────────── */
 let keysData = null;
 
@@ -1540,6 +1547,7 @@ function bind() {
     } catch (err) { if (err.status !== 401) toast(err.message || '切换失败', 'err'); }
   };
   $('accQ').oninput = e => { accQ = e.target.value.trim(); renderAccTable(); };
+  if ($('cctGo')) $('cctGo').onclick = genCodeCred;
   $('ckNew').onclick = openCreateKey;
   $('ckRefresh').onclick = () => loadKeys().catch(() => {});
   $('lgQ').oninput = e => { logsQ = e.target.value.trim(); renderLogTable(); };
