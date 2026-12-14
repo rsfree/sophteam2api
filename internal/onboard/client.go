@@ -449,6 +449,44 @@ func (c *Client) RedeemContactInvite(ctx context.Context, accessToken, inviteTok
 	return out.Outcome, nil
 }
 
+// SetPassword 设置/修改登录密码（sophteam.com 的 /api/sys/user/me/password）。
+//
+// 实测契约：新账号（未设过密码）只传 {"newPassword":…}；已设过密码要带 {"newPassword","oldPassword"}。
+// 密码规则：8–20 位且同时包含字母和数字（前端校验 code 10028）。
+func (c *Client) SetPassword(ctx context.Context, accessToken, newPassword, oldPassword, sophteamBase string) error {
+	base := strings.TrimRight(strings.TrimSpace(sophteamBase), "/")
+	if base == "" {
+		base = "https://sophteam.com"
+	}
+	payload := map[string]string{"newPassword": newPassword}
+	if strings.TrimSpace(oldPassword) != "" {
+		payload["oldPassword"] = strings.TrimSpace(oldPassword)
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/sys/user/me/password", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Origin", base)
+	req.Header.Set("Referer", base+"/")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode >= 300 {
+		if _, aerr := parseEnvelope(raw, resp.StatusCode); aerr != nil {
+			return fmt.Errorf("设置密码失败: %w", aerr)
+		}
+		return &APIError{HTTPStatus: resp.StatusCode, Message: "设置密码失败（HTTP " + strconv.Itoa(resp.StatusCode) + "）", Raw: json.RawMessage(raw)}
+	}
+	return nil
+}
+
 // CreateOrg 建组织（个人团队）。只在账号还没有任何组织时调用。
 //
 // 契约来自控制台 CreateOrganization 表单：name / unifiedCode / nickname。

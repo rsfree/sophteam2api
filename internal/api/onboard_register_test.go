@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 )
@@ -144,5 +145,64 @@ func TestOnboardRedeemsContactInvite(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"outcome":"connected"`) {
 		t.Fatalf("结果缺 invite.outcome: %s", rec.Body.String())
+	}
+}
+
+// 注册后设置登录密码：自动生成 12 位、返回 login、落盘 0600、请求只带 newPassword。
+func TestOnboardSetsLoginPassword(t *testing.T) {
+	base := okPlatform(t)
+	var gotBody string
+	var hit bool
+	h := newOnboardHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/sys/user/me/password" && r.Method == http.MethodPost {
+			hit = true
+			b := make([]byte, 512)
+			n, _ := r.Body.Read(b)
+			gotBody = string(b[:n])
+			if r.Header.Get("Authorization") != "Bearer eyJhbGciOiJIUzI1NiJ9.session.token" {
+				t.Errorf("设置密码缺少会话: %q", r.Header.Get("Authorization"))
+			}
+			_, _ = w.Write([]byte(`{"status":0,"result":true}`))
+			return
+		}
+		base(w, r)
+	})
+	loginFile := t.TempDir() + "/accounts-login.json"
+	h.srv.SophteamBase = h.upstream.URL
+	h.srv.LoginFile = loginFile
+
+	rec := h.post(t, `{"phone":"13900000001","code":"123456"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !hit {
+		t.Fatalf("未调用设置密码: %s", rec.Body.String())
+	}
+	if strings.Contains(gotBody, "oldPassword") || !strings.Contains(gotBody, `"newPassword"`) {
+		t.Fatalf("新账号设置密码请求体不对: %s", gotBody)
+	}
+	var out struct {
+		PasswordSet bool `json:"password_set"`
+		Login       struct {
+			Account   string `json:"account"`
+			Password  string `json:"password"`
+			Generated bool   `json:"generated"`
+		} `json:"login"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if !out.PasswordSet || out.Login.Account != "13900000001" || !out.Login.Generated || !validLoginPassword(out.Login.Password) {
+		t.Fatalf("login 结果不对: %s", rec.Body.String())
+	}
+	buf, err := os.ReadFile(loginFile)
+	if err != nil {
+		t.Fatalf("登录凭据文件未写入: %v", err)
+	}
+	if !strings.Contains(string(buf), out.Login.Password) || !strings.Contains(string(buf), "13900000001") {
+		t.Fatalf("凭据文件内容不对: %s", buf)
+	}
+	// 自定义密码合法性校验
+	rec = h.post(t, `{"phone":"13900000001","code":"123456","password":"short1"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("弱密码应 400，得到 %d %s", rec.Code, rec.Body.String())
 	}
 }

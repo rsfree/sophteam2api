@@ -53,6 +53,8 @@ type Server struct {
 	// InviteToken / SophteamBase：一键接入后自动兑换 Sophteam 联系人邀请（可选）。
 	InviteToken  string
 	SophteamBase string
+	// LoginFile：注册后设置的登录账号/密码落盘文件（0600）；空 = 不落盘。
+	LoginFile string
 	// CodeAllowLocalKey 允许 /code* 同时接受 LOCAL_KEY（默认 false：只认 ADMIN_KEY）。
 	// 引擎自带 Bash/Write，放开等于把「调模型」升级成「能在容器里执行命令」。
 	CodeAllowLocalKey bool

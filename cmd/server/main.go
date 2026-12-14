@@ -73,6 +73,7 @@ type config struct {
 	SMSSID       string
 	InviteToken  string
 	SophteamBase string
+	LoginFile    string
 
 	// SAT 设备授权 + 运行时租约（替代客户端取 stak- 的路径）
 	SATState      string
@@ -239,6 +240,7 @@ func main() {
 		}),
 		InviteToken:       cfg.InviteToken,
 		SophteamBase:      cfg.SophteamBase,
+		LoginFile:         cfg.LoginFile,
 		CodeAllowLocalKey: cfg.CodeAllowLocalKey,
 		Chat: api.ChatPolicy{
 			WorkRoot:   cfg.ChatWorkRoot,
@@ -390,6 +392,7 @@ func loadConfig() config {
 		SMSSID:            envOr("SOPHTEAM_SMS_SID", ""),
 		InviteToken:       envOr("SOPHTEAM_INVITE_TOKEN", ""),
 		SophteamBase:      envOr("SOPHTEAM_SOPHTEAM_BASE", "https://sophteam.com"),
+		LoginFile:         envOr("SOPHTEAM_LOGIN_FILE", "data/accounts-login.json"),
 		ChatWorkRoot:      envOr("SOPHTEAM_CHAT_WORKROOT", ""),
 		CodeAllowLocalKey: envBool("SOPHTEAM_CODE_ALLOW_LOCAL_KEY", false),
 		ChatPermission:    envOr("SOPHTEAM_CHAT_PERMISSION", "plan"),

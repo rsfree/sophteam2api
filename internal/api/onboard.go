@@ -2,12 +2,15 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -40,6 +43,9 @@ type onboardRequest struct {
 	CreateProject *bool  `json:"create_project"`
 	ProjectName   string `json:"project_name"`
 	InviteToken   string `json:"invite_token"`
+	Password      string `json:"password"`
+	OldPassword   string `json:"old_password"`
+	AutoPassword  *bool  `json:"auto_password"`
 }
 
 // onboardAccount 一次调用取齐：会话 → 组织 → 项目 → 明文密钥 → 余额/套餐。
@@ -178,6 +184,37 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 			warnings = append(warnings, "邀请兑换未完成："+ierr.Error())
 		} else {
 			out["invite"] = map[string]any{"outcome": outcome, "token_tail": tailOf(inviteTok, 6)}
+		}
+	}
+
+	// ①.6 设置登录密码：让注册出来的账号下次可以用「账号 + 密码」重复登录（不再依赖接码）。
+	// 新账号未设过密码 → 只发 newPassword；已设过密码改密才需要 oldPassword。
+	// 手机号路径默认自动生成（auto_password 默认 true）；会话路径只有显式传 password 才设。
+	pw := strings.TrimSpace(req.Password)
+	generated := false
+	if pw == "" && (phone != "" || req.OldPassword != "") && (req.AutoPassword == nil || *req.AutoPassword) {
+		pw = genLoginPassword()
+		generated = true
+	}
+	if pw != "" {
+		if !validLoginPassword(pw) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok": false, "stage": "password", "error": "密码需为 8–20 位，且同时包含字母和数字",
+			})
+			return
+		}
+		if perr := s.Onboard.SetPassword(ctx, access, pw, req.OldPassword, s.SophteamBase); perr != nil {
+			warnings = append(warnings, "登录密码未设置："+perr.Error())
+		} else {
+			acct := phone
+			if acct == "" {
+				if u, ok := out["user"].(map[string]any); ok {
+					acct, _ = u["username"].(string)
+				}
+			}
+			out["password_set"] = true
+			out["login"] = map[string]any{"account": acct, "password": pw, "generated": generated}
+			s.recordLogin(acct, pw)
 		}
 	}
 
@@ -448,4 +485,83 @@ func rfc3339OrEmpty(t time.Time) string {
 		return ""
 	}
 	return t.Format(time.RFC3339)
+}
+
+// validLoginPassword：8–20 位且同时包含字母和数字（与官网前端校验一致）。
+func validLoginPassword(pw string) bool {
+	if len(pw) < 8 || len(pw) > 20 {
+		return false
+	}
+	var hasLetter, hasDigit bool
+	for _, r := range pw {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+			hasLetter = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+// genLoginPassword 生成 12 位字母数字混合密码（必含字母与数字）。
+func genLoginPassword() string {
+	const letters = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ"
+	const digits = "23456789"
+	const all = letters + digits
+	buf := make([]byte, 12)
+	_, _ = rand.Read(buf)
+	out := make([]byte, 12)
+	out[0] = letters[int(buf[0])%len(letters)]
+	out[1] = digits[int(buf[1])%len(digits)]
+	for i := 2; i < len(out); i++ {
+		out[i] = all[int(buf[i])%len(all)]
+	}
+	for i := len(out) - 1; i > 0; i-- {
+		j := int(buf[i]) % (i + 1)
+		out[i], out[j] = out[j], out[i]
+	}
+	return string(out)
+}
+
+type loginRecord struct {
+	Account   string `json:"account"`
+	Password  string `json:"password"`
+	CreatedAt string `json:"created_at"`
+}
+
+// recordLogin 把「账号 + 密码」追加到 LoginFile（0600），便于下次重复登录。
+func (s *Server) recordLogin(account, password string) {
+	if s.LoginFile == "" || account == "" {
+		return
+	}
+	type doc struct {
+		Version  int           `json:"version"`
+		Accounts []loginRecord `json:"accounts"`
+	}
+	var d doc
+	if buf, err := os.ReadFile(s.LoginFile); err == nil {
+		_ = json.Unmarshal(buf, &d)
+	}
+	d.Version = 1
+	found := false
+	for i := range d.Accounts {
+		if d.Accounts[i].Account == account {
+			d.Accounts[i].Password = password
+			d.Accounts[i].CreatedAt = time.Now().Format(time.RFC3339)
+			found = true
+			break
+		}
+	}
+	if !found {
+		d.Accounts = append(d.Accounts, loginRecord{Account: account, Password: password, CreatedAt: time.Now().Format(time.RFC3339)})
+	}
+	buf, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(s.LoginFile), 0o750)
+	if os.WriteFile(s.LoginFile, append(buf, '\n'), 0o600) == nil {
+		log.Printf("[onboard] 登录凭据已保存 account=%s file=%s", tailOf(account, 4), s.LoginFile)
+	}
 }

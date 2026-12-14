@@ -453,7 +453,10 @@ function openOnboard() {
     '<span class="sub" id="obSmsNote"></span>' +
     '</div>' +
     '<label class="fld"><span class="lb">或：已登录会话</span><textarea id="obSession" rows="2" placeholder="localStorage 整段 JSON，或 access_token（可带 refreshToken）"></textarea></label>' +
+    '<div class="grid2">' +
     '<label class="fld"><span class="lb">标签</span><input id="obLabel" placeholder="留空 = 项目名"></label>' +
+    '<label class="fld"><span class="lb">登录密码（可选）</span><input id="obPwd" placeholder="8–20 位字母+数字，留空自动生成"></label>' +
+    '</div>' +
     '<div class="state" id="obState"></div>',
     '<div class="grow"></div><button data-close>关闭</button><button class="primary" id="obRun">开始接入</button>');
 
@@ -517,6 +520,8 @@ function openOnboard() {
 
   $('obRun').onclick = async () => {
     const body = { label: $('obLabel').value.trim() };
+    const pwd = ($('obPwd') && $('obPwd').value.trim()) || '';
+    if (pwd) body.password = pwd;
     const phone = $('obPhone').value.trim();
     const code = $('obCode').value.trim();
     const raw = $('obSession').value.trim();
@@ -587,14 +592,21 @@ function showOnboardResult(r) {
   }).join('');
   const miss = r.errors ? '<div class="hint" style="margin-top:8px">未取到：' + esc(Object.keys(r.errors).join(' / ')) + '</div>' : '';
 
+  const login = r.login || null;
   $('dlgBody').innerHTML =
     '<div class="state ok">接入完成</div>' +
     '<label class="fld"><span class="lb">新密钥（只显示这一次）</span>' +
     '<input id="obKeyOut" readonly value="' + esc(key) + '"></label>' +
+    (login ? '<label class="fld"><span class="lb">登录账号 / 密码（下次可用密码登录' + (login.generated ? '，自动生成' : '') + '）</span>' +
+      '<input id="obLoginOut" readonly value="' + esc((login.account || '') + ' / ' + (login.password || '')) + '"></label>' : '') +
     '<div class="hint" style="margin:8px 0 10px">' + bits.join(' · ') + '</div>' + pks + warns + miss;
   $('dlgFoot').innerHTML =
     '<div class="grow"></div><button data-close>关闭</button>' +
+    (login ? '<button id="obCopyLogin">复制账号密码</button>' : '') +
     '<button class="primary" id="obCopy">复制密钥</button>';
+  if (login && $('obCopyLogin')) $('obCopyLogin').onclick = async () => {
+    try { await navigator.clipboard.writeText((login.account || '') + ' / ' + (login.password || '')); toast('已复制', 'ok'); } catch (_) { toast('复制失败', 'err'); }
+  };
   $('obCopy').onclick = async () => {
     try {
       await navigator.clipboard.writeText(key);
