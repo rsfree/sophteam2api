@@ -18,6 +18,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/sat"
 	"github.com/rsfree/sophteam2api/internal/sessions"
+	"github.com/rsfree/sophteam2api/internal/sms"
 	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
 )
@@ -47,6 +48,8 @@ type Server struct {
 	Chat ChatPolicy
 	// Keys 面板新建的下游调用密钥；nil = 未启用。
 	Keys *clientkeys.Store
+	// SMS 接码平台客户端（豪猪）；nil 或未配置时 sms 接口返回 503。
+	SMS *sms.Client
 	// CodeAllowLocalKey 允许 /code* 同时接受 LOCAL_KEY（默认 false：只认 ADMIN_KEY）。
 	// 引擎自带 Bash/Write，放开等于把「调模型」升级成「能在容器里执行命令」。
 	CodeAllowLocalKey bool
@@ -81,6 +84,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerCode(mux, p)
 		s.registerOnboard(mux, p)
 		s.registerKeys(mux, p)
+		s.registerSMS(mux, p)
 	}
 }
 

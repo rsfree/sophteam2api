@@ -107,6 +107,7 @@ print(client.chat.completions.create(
 | POST | `/panel/api/onboard` | 一键接入：手机号/登录态 → 组织 → 项目 → 明文密钥 → 入池（见 §4.1） |
 | GET/POST | `/panel/api/keys` | 调用密钥列表 / 新建（明文只返回一次） |
 | PATCH/DELETE | `/panel/api/keys/{id}` | 启停 / 吊销（立即生效） |
+| GET/POST | `/panel/api/sms/summary`、`/sms/rent`、`/sms/code`、`/sms/release`、`/sms/blacklist` | 接码平台（豪猪）代理：余额 / 取号 / 收码（202=pending）/ 释放 / 拉黑 |
 
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
 `SOPHTEAM_LOCAL_KEY` 留空则不做本地校验（仅建议回环场景）。

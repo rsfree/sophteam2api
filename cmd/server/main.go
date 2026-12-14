@@ -27,6 +27,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/sat"
 	"github.com/rsfree/sophteam2api/internal/sessions"
+	"github.com/rsfree/sophteam2api/internal/sms"
 	"github.com/rsfree/sophteam2api/internal/upstream"
 	"github.com/rsfree/sophteam2api/internal/welfare"
 )
@@ -66,6 +67,10 @@ type config struct {
 	TeamBase     string
 	SessionsFile string
 	KeysFile     string
+	SMSBase      string
+	SMSUser      string
+	SMSPass      string
+	SMSSID       string
 
 	// SAT 设备授权 + 运行时租约（替代客户端取 stak- 的路径）
 	SATState      string
@@ -212,21 +217,24 @@ func main() {
 	})
 
 	apiSrv := &api.Server{
-		Pool:              p,
-		AdminKey:          cfg.AdminKey,
-		LocalKey:          cfg.LocalKey,
-		Upstream:          cfg.Upstream,
-		Client:            &http.Client{Timeout: 60 * time.Second},
-		StartedAt:         time.Now(),
-		Welfare:           welfareSvc,
-		Platform:          platformSrv,
-		Sessions:          sessionStore,
-		TeamClient:        teamClient,
-		SAT:               satSvc,
-		Code:              codeRunner,
-		Onboard:           onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
-		ReqLog:            reqLog,
-		Keys:              keyStore,
+		Pool:       p,
+		AdminKey:   cfg.AdminKey,
+		LocalKey:   cfg.LocalKey,
+		Upstream:   cfg.Upstream,
+		Client:     &http.Client{Timeout: 60 * time.Second},
+		StartedAt:  time.Now(),
+		Welfare:    welfareSvc,
+		Platform:   platformSrv,
+		Sessions:   sessionStore,
+		TeamClient: teamClient,
+		SAT:        satSvc,
+		Code:       codeRunner,
+		Onboard:    onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
+		ReqLog:     reqLog,
+		Keys:       keyStore,
+		SMS: sms.New(sms.Config{
+			Base: cfg.SMSBase, User: cfg.SMSUser, Pass: cfg.SMSPass, SID: cfg.SMSSID, Logf: log.Printf,
+		}),
 		CodeAllowLocalKey: cfg.CodeAllowLocalKey,
 		Chat: api.ChatPolicy{
 			WorkRoot:   cfg.ChatWorkRoot,
@@ -372,6 +380,10 @@ func loadConfig() config {
 
 		// /code/v1 投影：默认不开放工作目录头、强制只读、不限价不限流。
 		KeysFile:          envOr("SOPHTEAM_KEYS_FILE", "data/keys.json"),
+		SMSBase:           envOr("SOPHTEAM_SMS_BASE", "https://api.haozhuma.com"),
+		SMSUser:           envOr("SOPHTEAM_SMS_USER", ""),
+		SMSPass:           envOr("SOPHTEAM_SMS_PASS", ""),
+		SMSSID:            envOr("SOPHTEAM_SMS_SID", ""),
 		ChatWorkRoot:      envOr("SOPHTEAM_CHAT_WORKROOT", ""),
 		CodeAllowLocalKey: envBool("SOPHTEAM_CODE_ALLOW_LOCAL_KEY", false),
 		ChatPermission:    envOr("SOPHTEAM_CHAT_PERMISSION", "plan"),

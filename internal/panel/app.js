@@ -446,6 +446,12 @@ function openOnboard() {
     '<label class="fld"><span class="lb">手机号</span><input id="obPhone" placeholder="短信验证码登录（验证码即注册）" inputmode="numeric" autocomplete="off"></label>' +
     '<label class="fld"><span class="lb">短信验证码</span><input id="obCode" placeholder="官网登录页收码后填入" inputmode="numeric" autocomplete="off"></label>' +
     '</div>' +
+    '<div class="inline" style="margin:-4px 0 8px">' +
+    '<button class="xs" id="obSmsRent">接码取号</button>' +
+    '<button class="xs" id="obSmsCode">轮询验证码</button>' +
+    '<button class="xs" id="obSmsRelease">释放号码</button>' +
+    '<span class="sub" id="obSmsNote"></span>' +
+    '</div>' +
     '<label class="fld"><span class="lb">或：已登录会话</span><textarea id="obSession" rows="2" placeholder="localStorage 整段 JSON，或 access_token（可带 refreshToken）"></textarea></label>' +
     '<label class="fld"><span class="lb">标签</span><input id="obLabel" placeholder="留空 = 项目名"></label>' +
     '<div class="state" id="obState"></div>',
@@ -456,6 +462,57 @@ function openOnboard() {
     if (!el) return;
     el.className = 'state' + (cls ? ' ' + cls : '');
     el.textContent = msg || '';
+  };
+
+  // ── 接码平台（豪猪）：取号 → 轮询验证码 → 释放 ──
+  let smsPhone = '';
+  let smsTimer = null;
+  const smsNote = t => { if ($('obSmsNote')) $('obSmsNote').textContent = t || ''; };
+  const stopSmsPoll = () => { if (smsTimer) { clearInterval(smsTimer); smsTimer = null; } };
+  if ($('obSmsRent')) $('obSmsRent').onclick = async () => {
+    stopSmsPoll(); smsNote('取号中…');
+    try {
+      const r = await api('/sms/rent', { method: 'POST', body: '{}' });
+      smsPhone = (r.number && r.number.phone) || '';
+      if ($('obPhone')) $('obPhone').value = smsPhone;
+      smsNote('已取号 ' + smsPhone + (r.number && r.number.sp ? ' · ' + r.number.sp : '') + (r.number && r.number.province ? ' · ' + r.number.province : ''));
+    } catch (e) {
+      smsNote((e.message || '取号失败') + (e.status === 503 ? '（未配置 SOPHTEAM_SMS_*）' : ''));
+    }
+  };
+  if ($('obSmsCode')) $('obSmsCode').onclick = () => {
+    const phone = ($('obPhone') && $('obPhone').value.trim()) || smsPhone;
+    if (!phone) { smsNote('先取号或填手机号'); return; }
+    stopSmsPoll();
+    let tries = 0;
+    const tick = async () => {
+      tries++;
+      try {
+        const r = await api('/sms/code', { method: 'POST', body: JSON.stringify({ phone }) });
+        if (r.ok && r.code) {
+          if ($('obCode')) $('obCode').value = r.code;
+          smsNote('已收到验证码（第 ' + tries + ' 次查询）');
+          stopSmsPoll();
+          return;
+        }
+      } catch (e) {
+        if (!(e.data && e.data.pending)) { smsNote(e.message || '查询失败'); stopSmsPoll(); return; }
+      }
+      smsNote('等待短信…（第 ' + tries + ' 次，5 秒后重试）');
+      if (tries >= 36) { smsNote('3 分钟未收到验证码，可释放号码后重取'); stopSmsPoll(); }
+    };
+    tick();
+    smsTimer = setInterval(tick, 5000);
+  };
+  if ($('obSmsRelease')) $('obSmsRelease').onclick = async () => {
+    stopSmsPoll();
+    const phone = smsPhone || ($('obPhone') && $('obPhone').value.trim());
+    if (!phone) { smsNote('没有可释放的号码'); return; }
+    try {
+      await api('/sms/release', { method: 'POST', body: JSON.stringify({ phone }) });
+      smsNote('已释放 ' + phone);
+      smsPhone = '';
+    } catch (e) { smsNote(e.message || '释放失败'); }
   };
 
   $('obRun').onclick = async () => {
