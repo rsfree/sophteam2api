@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/api"
+	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
@@ -64,6 +65,7 @@ type config struct {
 	// 会话池（团队域）
 	TeamBase     string
 	SessionsFile string
+	KeysFile     string
 
 	// SAT 设备授权 + 运行时租约（替代客户端取 stak- 的路径）
 	SATState      string
@@ -128,7 +130,14 @@ func main() {
 		log.Printf("[pool] 警告：账号池为空，请通过 /admin 或 SOPHTEAM_API_KEYS 添加账号")
 	}
 
+	// 下游调用密钥（面板新建的全局 key）：只存哈希，文件 0600。
+	keyStore := clientkeys.New(cfg.KeysFile)
+	if err := keyStore.Load(); err != nil {
+		log.Printf("[keys] 读取调用密钥失败: %v", err)
+	}
+
 	handler := proxy.New(p, cfg.Upstream, cfg.LocalKey, cfg.Allowlist, cfg.MaxRetry, cfg.Timeout)
+	handler.Keys = keyStore
 	handler.Aliases = cfg.Aliases
 	handler.SanitizeErrors = strings.EqualFold(envOr("SOPHTEAM_ERROR_FORMAT", "legacy"), "openai")
 	reqLog := reqlog.New(envInt("SOPHTEAM_REQLOG_SIZE", 2000))
@@ -186,6 +195,7 @@ func main() {
 	satProxy := sat.NewProxy(satSvc, cfg.LocalKey, cfg.Allowlist, cfg.Timeout)
 	satProxy.Logf = log.Printf
 	satProxy.ReqLog = reqLog
+	satProxy.Keys = keyStore
 
 	// 编码代理：官方 SophCode 引擎 + 服务账号凭证（= Sophcode 页签同一条链路）。
 	codeRunner := code.New(code.Config{
@@ -237,6 +247,7 @@ func main() {
 			"sessions": sessionStats,
 			"cache":    handler.Cache.Stats(),
 			"reqlog":   reqLog.Stats(),
+			"keys":     keyStore.Stats(),
 			// 状态文件是否加密落盘：未配 SOPHTEAM_STATE_KEY 时为 false，面板可直接看到。
 			"state_encrypted": len(cfg.StateKey) > 0,
 			"uptime":          int(time.Since(apiSrv.StartedAt).Seconds()),
@@ -359,6 +370,7 @@ func loadConfig() config {
 		CodeTimeout:           time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
 
 		// /code/v1 投影：默认不开放工作目录头、强制只读、不限价不限流。
+		KeysFile:          envOr("SOPHTEAM_KEYS_FILE", "data/keys.json"),
 		ChatWorkRoot:      envOr("SOPHTEAM_CHAT_WORKROOT", ""),
 		CodeAllowLocalKey: envBool("SOPHTEAM_CODE_ALLOW_LOCAL_KEY", false),
 		ChatPermission:    envOr("SOPHTEAM_CHAT_PERMISSION", "plan"),

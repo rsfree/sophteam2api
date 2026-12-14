@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
@@ -44,6 +45,8 @@ type Server struct {
 	Onboard *onboard.Client
 	// Chat 是 /code/v1 投影策略（工作目录根、只读权限模式、成本上限、限流）。
 	Chat ChatPolicy
+	// Keys 面板新建的下游调用密钥；nil = 未启用。
+	Keys *clientkeys.Store
 	// CodeAllowLocalKey 允许 /code* 同时接受 LOCAL_KEY（默认 false：只认 ADMIN_KEY）。
 	// 引擎自带 Bash/Write，放开等于把「调模型」升级成「能在容器里执行命令」。
 	CodeAllowLocalKey bool
@@ -77,6 +80,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerSAT(mux, p)
 		s.registerCode(mux, p)
 		s.registerOnboard(mux, p)
+		s.registerKeys(mux, p)
 	}
 }
 
@@ -125,13 +129,14 @@ func (s *Server) authorized(r *http.Request) bool {
 	return callerToken(r) == expect
 }
 
-// authorizedLocal 只校验下游调用密钥（LOCAL_KEY）。未配置时一律拒绝：
-// 「没设 key」不能等价于「谁都能用 code 通道」。
+// authorizedLocal 校验下游调用密钥：环境里的 LOCAL_KEY 或面板新建的调用密钥。
+// 两者都没配置时一律拒绝 ——「没设 key」不能等价于「谁都能用 code 通道」。
 func (s *Server) authorizedLocal(r *http.Request) bool {
-	if s.LocalKey == "" {
-		return false
+	token := callerToken(r)
+	if s.LocalKey != "" && token == s.LocalKey {
+		return true
 	}
-	return callerToken(r) == s.LocalKey
+	return s.Keys != nil && s.Keys.Verify(token)
 }
 
 // authorizedCode 是 /code 通道（/code/v1/*）的鉴权口径：

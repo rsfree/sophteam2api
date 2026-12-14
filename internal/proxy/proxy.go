@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/upstream"
@@ -21,8 +22,9 @@ import (
 // Handler 网关主处理器。
 type Handler struct {
 	Pool      *pool.Pool
-	Upstream  string // 例如 https://www.sophnet.com/api/open-apis
-	LocalKey  string // 为空表示不校验
+	Upstream  string            // 例如 https://www.sophnet.com/api/open-apis
+	LocalKey  string            // 环境里的全局调用密钥；为空表示不校验（除非配置了面板密钥）
+	Keys      *clientkeys.Store // 面板新建的下游密钥；nil = 未启用
 	Allowlist map[string]bool
 	// Aliases 别名 → 上游真实模型名。别名让客户端可以用简短稳定的名字，
 	// 也让「换套餐/换模型」不必改客户端代码。
@@ -77,11 +79,10 @@ var dropResponseHeaders = map[string]bool{
 	"trailer": true, "upgrade": true,
 }
 
-// Authorized 校验下游密钥。
+// Authorized 校验下游密钥：环境里的全局 key（LOCAL_KEY）或面板新建的调用密钥。
+//
+// 兼容旧行为：LOCAL_KEY 为空且没有任何面板密钥时不做校验（仅建议回环场景）。
 func (h *Handler) Authorized(r *http.Request) bool {
-	if h.LocalKey == "" {
-		return true
-	}
 	auth := r.Header.Get("Authorization")
 	token := ""
 	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
@@ -90,7 +91,13 @@ func (h *Handler) Authorized(r *http.Request) bool {
 	if token == "" {
 		token = strings.TrimSpace(r.Header.Get("x-api-key"))
 	}
-	return token == h.LocalKey
+	if h.LocalKey == "" && (h.Keys == nil || h.Keys.Total() == 0) {
+		return true
+	}
+	if h.LocalKey != "" && token == h.LocalKey {
+		return true
+	}
+	return h.Keys != nil && h.Keys.Verify(token)
 }
 
 // baseFor 返回该账号实际使用的上游基址：账号自带入口优先，否则全局默认。

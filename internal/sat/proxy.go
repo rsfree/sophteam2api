@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 )
 
@@ -26,6 +27,8 @@ type Proxy struct {
 	Logf func(string, ...any)
 	// ReqLog 请求级明细；nil = 不记录。
 	ReqLog *reqlog.Log
+	// Keys 面板新建的下游密钥；nil = 未启用（只认 LOCAL_KEY）。
+	Keys *clientkeys.Store
 }
 
 // NewProxy 构造转发器。
@@ -60,11 +63,8 @@ var dropResponseHeaders = map[string]bool{
 	"trailer": true, "upgrade": true,
 }
 
-// Authorized 校验下游密钥，规则与主网关一致。
+// Authorized 校验下游密钥，规则与主网关一致（LOCAL_KEY 或面板新建的调用密钥）。
 func (p *Proxy) Authorized(r *http.Request) bool {
-	if p.LocalKey == "" {
-		return true
-	}
 	auth := r.Header.Get("Authorization")
 	token := ""
 	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
@@ -73,7 +73,13 @@ func (p *Proxy) Authorized(r *http.Request) bool {
 	if token == "" {
 		token = strings.TrimSpace(r.Header.Get("x-api-key"))
 	}
-	return token == p.LocalKey
+	if p.LocalKey == "" && (p.Keys == nil || p.Keys.Total() == 0) {
+		return true
+	}
+	if p.LocalKey != "" && token == p.LocalKey {
+		return true
+	}
+	return p.Keys != nil && p.Keys.Verify(token)
 }
 
 // ServeModels 代理模型目录。

@@ -284,6 +284,9 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
       <li class="nav-i"><a href="#sessions" data-view="sessions">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.6" cy="6" r="2.2"/><path d="M1.8 13c.5-2.1 2-3.2 3.8-3.2s3.3 1.1 3.8 3.2"/><circle cx="11.4" cy="5" r="1.8"/><path d="M9.6 9.4c.4-.1.9-.2 1.8-.2 1.6 0 2.9 1 3.3 2.8"/></svg>
         会话池</a></li>
+      <li class="nav-i"><a href="#keys" data-view="keys">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="10.5" r="2.4"/><path d="M7.4 8.6l4.4-4.4M10.2 5.8l1.6 1.6M11.6 4.4l1.6 1.6"/></svg>
+        调用密钥</a></li>
       <li class="nav-h">观测</li>
       <li class="nav-i"><a href="#logs" data-view="logs">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 3.4h11.2M2.4 6.5h11.2M2.4 9.6h7.2M2.4 12.7h5"/></svg>
@@ -466,6 +469,28 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
           <div class="sub" style="margin-top:8px">
             平台按手机号判重：同号只能领一次、不能邀请自己、邮箱注册不发奖励。
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── 调用密钥（下游全局 key） ─────────────────────────────── -->
+    <section class="view" id="view-keys" hidden>
+      <div class="stats" id="ckStats"></div>
+      <div class="box">
+        <header>
+          <h3>调用密钥 <span class="hint">只存 sha256 · 明文只显示一次 · 禁用/删除立即生效</span></h3>
+          <div class="grow"></div>
+          <button class="xs" id="ckRefresh">刷新</button>
+          <button class="xs primary" id="ckNew">新建密钥</button>
+        </header>
+        <div class="pad"><div class="sub" id="ckLegacy"></div></div>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th>名称</th><th>密钥</th><th>状态</th><th>请求</th><th>最近使用</th><th>创建</th><th>备注</th><th class="c-acts">操作</th>
+            </tr></thead>
+            <tbody id="ckRows"></tbody>
+          </table>
         </div>
       </div>
     </section>

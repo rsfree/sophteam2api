@@ -203,6 +203,7 @@ const VIEWS = {
   accounts: { ttl: '账号池', meta: '多密钥状态机 · 按错误分类处置', action: '添加账号' },
   welfare:  { ttl: '福利中心', meta: '签到 · 每日任务 · 交互会话 · 邀请', action: '一键日常' },
   sessions: { ttl: '会话池', meta: 'Web 会话 · 探活 / 刷新 / 增长档案', action: '导入会话' },
+  keys:     { ttl: '调用密钥', meta: '下游全局 key · 一把 key 用整池，池内轮换透明', action: '新建密钥' },
   logs:     { ttl: '请求日志', meta: '三种调用方式 · /v1 号池 · /code 池 · /sat 直连', action: '刷新' },
   billing:  { ttl: '账单与用量', meta: '平台侧只读 · 余额与五维用量', action: '查询用量' },
   plan:     { ttl: '套餐', meta: 'Coding Plan · credits 与每日消耗', action: '刷新' },
@@ -236,6 +237,7 @@ async function loadView(v, force) {
     if (v === 'accounts') await loadAccounts();
     else if (v === 'welfare') await loadWelfare();
     else if (v === 'sessions') await loadSessions();
+    else if (v === 'keys') await loadKeys();
     else if (v === 'logs') await loadLogs();
     else if (v === 'billing') await loadBilling(true);
     else if (v === 'plan') await loadPlan();
@@ -1280,6 +1282,95 @@ async function loadCodeModels() {
   }
 }
 
+/* ── 调用密钥（下游全局 key） ─────────────────────────────────────── */
+let keysData = null;
+
+async function loadKeys() {
+  keysData = await api('/keys', { quiet: true });
+  const st = keysData.stats || {};
+  const legacy = keysData.legacy_local_key || {};
+  $('ckStats').innerHTML = [
+    ['密钥', fmt(st.total)], ['启用', fmt(st.enabled), st.enabled ? 'good' : ''],
+    ['累计请求', fmt(st.requests)],
+    ['环境 key', legacy.configured ? '已配置' : '未配置', legacy.configured ? 'good' : 'warn'],
+  ].map(([k, v, cls]) =>
+    `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+  $('ckLegacy').textContent = legacy.configured
+    ? '环境全局 key 尾号 ' + legacy.tail + ' 仍可用；面板新建的 key 与它并存。'
+    : '环境未配置 SOPHTEAM_LOCAL_KEY：当前只认面板新建的调用密钥。';
+  renderKeyRows();
+}
+
+function renderKeyRows() {
+  const rows = (keysData && keysData.keys) || [];
+  $('ckRows').innerHTML = rows.map(k => `<tr class="${k.enabled ? '' : 'off'}">
+    <td><div class="nm">${esc(k.name || k.id)}</div><div class="id mono" style="font-size:11px">${esc(k.id)}</div></td>
+    <td class="mono">sk-••••${esc(k.tail)}</td>
+    <td>${k.enabled ? '<span class="tag ok">启用</span>' : '<span class="tag mute">已禁用</span>'}</td>
+    <td class="num">${fmt(k.requests)}</td>
+    <td class="sub" style="font-size:11.5px">${k.last_used_at ? esc(fmtTime(k.last_used_at)) : '-'}</td>
+    <td class="sub" style="font-size:11.5px">${esc(fmtTime(k.created_at))}</td>
+    <td class="sub" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(k.note || '')}">${esc(k.note || '-')}</td>
+    <td class="c-acts"><div class="acts">
+      <button data-kact="toggle" data-id="${esc(k.id)}" data-on="${k.enabled ? '0' : '1'}">${k.enabled ? '禁用' : '启用'}</button>
+      <button class="danger" data-kact="del" data-id="${esc(k.id)}">删除</button>
+    </div></td>
+  </tr>`).join('') || '<tr><td colspan="8"><div class="empty"><div class="big">还没有调用密钥</div>点右上「新建密钥」生成一把，用于 /v1 或 /code/v1</div></td></tr>';
+  $('ckRows').querySelectorAll('[data-kact]').forEach(b => {
+    b.onclick = () => keyAction(b.dataset.kact, b.dataset.id, b.dataset.on === '1');
+  });
+}
+
+async function keyAction(act, id, on) {
+  try {
+    if (act === 'toggle') {
+      await api('/keys/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled: on }) });
+      toast(on ? '已启用' : '已禁用', 'ok');
+    } else if (act === 'del') {
+      if (!confirm('删除后这把 key 立即失效，且不可恢复。继续？')) return;
+      await api('/keys/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('已删除', 'ok');
+    }
+    await loadKeys();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || '操作失败', 'err');
+  }
+}
+
+function openCreateKey() {
+  openDlg('新建调用密钥', '明文只显示一次。这把 key 调 /v1（以及开启开关后的 /code/v1），一个 key 用整池，池内轮换对调用方透明。',
+    '<label class="fld"><span class="lb">名称</span><input id="ckName" placeholder="给谁用 / 用途"></label>' +
+    '<label class="fld" style="margin-bottom:0"><span class="lb">备注</span><input id="ckNote" placeholder="可选"></label>' +
+    '<div class="state" id="ckState"></div>',
+    '<div class="grow"></div><button data-close>取消</button><button class="primary" id="ckGo">生成</button>');
+  $('ckGo').onclick = async () => {
+    const btn = $('ckGo');
+    btn.disabled = true;
+    try {
+      const r = await api('/keys', { method: 'POST', body: JSON.stringify({ name: $('ckName').value.trim(), note: $('ckNote').value.trim() }) });
+      showNewKey(r.token);
+      await loadKeys();
+    } catch (e) {
+      if (e.status !== 401) { $('ckState').className = 'state err'; $('ckState').textContent = e.message || '生成失败'; }
+    } finally {
+      if ($('ckGo')) btn.disabled = false;
+    }
+  };
+}
+
+function showNewKey(token) {
+  $('dlgBody').innerHTML = '<div class="state ok">已创建，请立即拷贝（只显示这一次）</div>' +
+    '<label class="fld"><span class="lb">调用密钥</span><input id="ckOut" readonly value="' + esc(token) + '"></label>' +
+    '<div class="hint">用法：<code>Authorization: Bearer ' + esc(token) + '</code> → <code>/v1/chat/completions</code></div>';
+  $('dlgFoot').innerHTML = '<div class="grow"></div><button data-close>关闭</button><button class="primary" id="ckCopy">复制</button>';
+  $('ckCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(token); toast('已复制', 'ok'); }
+    catch (e) { const el = $('ckOut'); if (el) { el.select(); document.execCommand && document.execCommand('copy'); } }
+  };
+  document.querySelectorAll('#dlgFoot [data-close]').forEach(b => { b.onclick = closeDlg; });
+  const out = $('ckOut'); if (out) setTimeout(() => out.select(), 60);
+}
+
 /* ── 请求日志（三种调用方式 = 三个池） ───────────────────────────── */
 let logsData = null;
 let logsChannel = 'all';
@@ -1393,6 +1484,7 @@ function renderLogTable() {
 /* ── 顶栏动作与事件绑定 ───────────────────────────────────────────── */
 function topAction() {
   if (view === 'accounts') openAddAccount();
+  else if (view === 'keys') openCreateKey();
   else if (view === 'logs') loadLogs();
   else if (view === 'welfare') wfDaily();
   else if (view === 'sessions') { $('ssText').focus(); $('ssText').scrollIntoView({ block: 'center' }); }
@@ -1430,6 +1522,8 @@ function bind() {
     } catch (err) { if (err.status !== 401) toast(err.message || '切换失败', 'err'); }
   };
   $('accQ').oninput = e => { accQ = e.target.value.trim(); renderAccTable(); };
+  $('ckNew').onclick = openCreateKey;
+  $('ckRefresh').onclick = () => loadKeys().catch(() => {});
   $('lgQ').oninput = e => { logsQ = e.target.value.trim(); renderLogTable(); };
   $('lgErrs').onchange = e => { logsErrs = e.target.checked; loadLogs().catch(() => {}); };
 

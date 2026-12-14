@@ -105,6 +105,8 @@ print(client.chat.completions.create(
 | GET | `/panel/api/growth?session=` | 增长域档案：邀请码、四档金额、邀请明细、领取截止 |
 | POST | `/panel/api/growth/claim` | 领取邀请奖励（不可逆，需 `confirm: true`） |
 | POST | `/panel/api/onboard` | 一键接入：手机号/登录态 → 组织 → 项目 → 明文密钥 → 入池（见 §4.1） |
+| GET/POST | `/panel/api/keys` | 调用密钥列表 / 新建（明文只返回一次） |
+| PATCH/DELETE | `/panel/api/keys/{id}` | 启停 / 吊销（立即生效） |
 
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
 `SOPHTEAM_LOCAL_KEY` 留空则不做本地校验（仅建议回环场景）。
@@ -134,7 +136,12 @@ internal/panel/
 ```
 
 **壳层**：左侧 208px 导航（运营 / 观测 / 工具三组）+ 固定顶栏（标题、副标题、主题、刷新、当前视图主操作）+ 内容区。
-八个视图：账号池、福利中心、会话池、**请求日志**、账单与用量、套餐、SAT 通道、SophCode。
+九个视图：账号池、**调用密钥**、福利中心、会话池、请求日志、账单与用量、套餐、SAT 通道、SophCode。
+
+**调用密钥**（`#keys`）：给不同调用方各发一把全局 key，只存 sha256，可单独启停/吊销，
+调用 `/v1`（以及开启 `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` 后的 `/code/v1`）时使用；
+一把 key 用整池，号池轮换对调用方透明。环境里的 `SOPHTEAM_LOCAL_KEY` 与之并存，
+面板管理面（`/panel/api/*`）仍只认 `ADMIN_KEY`。
 
 **三种调用方式 = 三个池**（「请求日志」页签按通道区分并可筛选，`GET /panel/api/requests?channel=v1|code|sat`）：
 
@@ -282,7 +289,8 @@ GET  /api/orgs/{orgId}/balance|token-plan/*  -> 余额 / 套餐（失败不阻�
 | `SOPHTEAM_UPSTREAM` | `https://www.sophnet.com/api/open-apis` | 上游网关；接受基址 / 带 `/v1` / 完整端点，启动时归一化 |
 | `SOPHTEAM_PLATFORM_BASE` | `https://www.sophnet.com` | 平台业务域（福利/余额），与推理入口解耦 |
 | `SOPHTEAM_API_KEYS` | 空 | 初始账号池，逗号分隔；单条可写 `key@https://api.sophnet.com` 指定入口 |
-| `SOPHTEAM_LOCAL_KEY` | 空 | 下游校验密钥；空 = 不校验 |
+| `SOPHTEAM_LOCAL_KEY` | 空 | 环境内置的全局调用密钥；与面板新建的调用密钥并存 |
+| `SOPHTEAM_KEYS_FILE` | `data/keys.json` | 面板调用密钥落盘位置（只存 sha256，0600） |
 | `SOPHTEAM_ADMIN_KEY` | 空 | 管理面密钥；空 = 回落 LOCAL_KEY |
 | `SOPHTEAM_STATE_FILE` | `data/pool.json` | 号池状态落盘（冷却/熔断/模型台账） |
 | `SOPHTEAM_STATE_KEY` | 空 | 32 字节密钥（base64/hex）；配了则 `api_key` 以 AES-256-GCM 密文落盘，并自动迁移旧明文。空 = 明文 + 启动告警 |
