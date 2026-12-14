@@ -25,6 +25,7 @@ func (s *Server) registerCodeCredential(mux *http.ServeMux, p string) {
 	mux.HandleFunc("PATCH "+p+"/code/accounts/{id}", s.codeAccountPatch)
 	mux.HandleFunc("DELETE "+p+"/code/accounts/{id}", s.codeAccountDelete)
 	mux.HandleFunc("POST "+p+"/code/accounts/{id}/reset", s.codeAccountReset)
+	mux.HandleFunc("POST "+p+"/code/accounts/{id}/quota", s.codeAccountQuota)
 }
 
 func (s *Server) codePoolGuard(w http.ResponseWriter, r *http.Request) bool {
@@ -253,4 +254,56 @@ func (s *Server) codeCredential(w http.ResponseWriter, r *http.Request) {
 		},
 		"saved": saved,
 	})
+}
+
+// codeAccountQuota 用一条 Web 会话刷新某账号的额度快照（REWARD credits / 余额）。
+// 加账号时已自动尝试一次；历史账号或想复查时手动调用。
+func (s *Server) codeAccountQuota(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	if s.Onboard == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "onboard 客户端未启用"})
+		return
+	}
+	var req struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	tok := strings.TrimSpace(req.AccessToken)
+	if tok == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺 access_token（该账号的 Web 会话）"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	orgs, err := s.Onboard.Orgs(ctx, tok)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "读取组织失败: " + err.Error()})
+		return
+	}
+	org, err := pickOrg(orgs, "")
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	pc := &platform.Client{OrgID: org.ID, Fetch: func(ctx context.Context, path string, qv url.Values) (json.RawMessage, error) {
+		return s.Onboard.Get(ctx, tok, path, qv)
+	}}
+	q := codepool.Quota{PlanCode: "", QuotaAt: time.Now().Format(time.RFC3339)}
+	if pa, perr := pc.PlanAccount(ctx); perr == nil && pa != nil {
+		q.PlanCode, q.QuotaCredits, q.RemainCredits = pa.PlanCode, pa.QuotaCredits, pa.RemainCredits
+	}
+	if bal, berr := pc.Balance(ctx); berr == nil && bal != nil {
+		q.Balance, q.Gift = bal.CurrentBalance, bal.CurrentGiftBalance
+	}
+	id := r.PathValue("id")
+	if !s.CodePool.SetQuota(id, q) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quota": q})
 }

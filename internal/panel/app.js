@@ -1387,6 +1387,7 @@ function renderCodePoolRows() {
     <td class="c-acts"><div class="acts">
       <button data-cpact="toggle" data-id="${esc(a.id)}" data-on="${a.enabled ? '0' : '1'}">${a.enabled ? '禁用' : '启用'}</button>
       <button data-cpact="reset" data-id="${esc(a.id)}">清冷却</button>
+      <button data-cpact="quota" data-id="${esc(a.id)}">补额度</button>
       ${a.primary ? '' : `<button class="danger" data-cpact="del" data-id="${esc(a.id)}">删除</button>`}
     </div></td>
   </tr>`).join('') || '<tr><td colspan="10"><div class="empty"><div class="big">Code 池为空</div>点右上「添加账号」用 Web 会话换一份 code 凭证入池</div></td></tr>';
@@ -1460,6 +1461,17 @@ async function codePoolAction(act, id, on) {
       await api('/code/accounts/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled: on }) });
     } else if (act === 'reset') {
       await api('/code/accounts/' + encodeURIComponent(id) + '/reset', { method: 'POST' });
+    } else if (act === 'quota') {
+      const tok = prompt('粘贴该账号的 Web 会话 access_token（或整段 cookie）以刷新额度：');
+      if (!tok) return;
+      let raw = tok.trim();
+      if (raw.includes('authorized-token=')) {
+        const m = raw.match(/authorized-token=([^;]+)/);
+        if (m) { try { raw = decodeURIComponent(m[1]); } catch (_) {} }
+      }
+      if (raw.startsWith('{')) { try { const d = JSON.parse(raw); raw = d.accessToken || d.access_token || d.token || raw; } catch (_) {} }
+      await api('/code/accounts/' + encodeURIComponent(id) + '/quota', { method: 'POST', body: JSON.stringify({ access_token: raw }) });
+      toast('额度已刷新', 'ok');
     } else if (act === 'del') {
       if (!confirm('从 Code 池删除该账号？')) return;
       await api('/code/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
