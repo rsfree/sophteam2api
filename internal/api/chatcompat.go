@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -321,6 +322,45 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": out})
 }
 
+// creditTap 扫描 result 事件里的 total_credits，供请求日志记账。
+// 引擎只在最后一帧给总消耗，流式路径必须旁路观察。
+type creditTap struct {
+	mu      sync.Mutex
+	credits float64
+}
+
+func (c *creditTap) set(v float64) {
+	c.mu.Lock()
+	c.credits = v
+	c.mu.Unlock()
+}
+
+func (c *creditTap) get() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.credits
+}
+
+// wrap 透传事件，顺带识别 total_credits。
+func (c *creditTap) wrap(in <-chan []byte) <-chan []byte {
+	out := make(chan []byte)
+	go func() {
+		defer close(out)
+		for line := range in {
+			if bytes.Contains(line, []byte("total_credits")) {
+				var probe struct {
+					TotalCredits float64 `json:"total_credits"`
+				}
+				if json.Unmarshal(line, &probe) == nil && probe.TotalCredits > 0 {
+					c.set(probe.TotalCredits)
+				}
+			}
+			out <- line
+		}
+	}()
+	return out
+}
+
 // statusWriter 记录实际写出的状态码，供请求日志落账；同时透传 Flusher（流式路径依赖它）。
 type statusWriter struct {
 	http.ResponseWriter
@@ -510,7 +550,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Stream {
-		s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), events, errs)
+		tap := &creditTap{}
+		s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), tap.wrap(events), errs)
+		rec.Credits = tap.get()
 		return
 	}
 
@@ -519,6 +561,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.chatMapEngineError(w, err)
 		return
 	}
+	rec.Credits = out.Engine.Credits
 	limits := parseOutputLimits(&req)
 	content, truncated := limits.truncate(out.Content)
 	message := map[string]any{"role": "assistant", "content": content}

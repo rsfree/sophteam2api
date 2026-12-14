@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"net/http"
@@ -118,6 +119,14 @@ func (s *Server) codeRun(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write([]byte("event: done\ndata: {}\n\n"))
 				flush()
 				return
+			}
+			if bytes.Contains(line, []byte("total_credits")) {
+				var probe struct {
+					TotalCredits float64 `json:"total_credits"`
+				}
+				if json.Unmarshal(line, &probe) == nil && probe.TotalCredits > 0 {
+					rec.Credits = probe.TotalCredits
+				}
 			}
 			if _, werr := w.Write([]byte("data: " + string(line) + "\n\n")); werr != nil {
 				return

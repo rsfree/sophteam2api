@@ -102,3 +102,17 @@ func TestChannelFilterAndStats(t *testing.T) {
 		t.Fatalf("不传 channel 应返回全部，得到 %d", len(got))
 	}
 }
+
+func TestCreditsAccumulate(t *testing.T) {
+	l := New(5)
+	l.Add(Entry{Channel: ChannelCode, Model: "auto", Status: 200, Credits: 0.2})
+	l.Add(Entry{Channel: ChannelCode, Model: "auto", Status: 200, Credits: 0.05})
+	l.Add(Entry{Channel: ChannelV1, Model: "GLM-5.2", Status: 200})
+	st := l.Stats()
+	if st.Credits < 0.249 || st.Credits > 0.251 {
+		t.Fatalf("credits 累加不对: %v", st.Credits)
+	}
+	if got := l.Recent(1, Filter{Channel: ChannelCode}); len(got) != 1 || got[0].Credits != 0.05 {
+		t.Fatalf("明细 credits 不对: %+v", got)
+	}
+}

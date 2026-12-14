@@ -36,7 +36,9 @@ type Entry struct {
 	OutputTokens int       `json:"output_tokens"`
 	Stream       bool      `json:"stream"`
 	CacheHit     bool      `json:"cache_hit,omitempty"`
-	Error        string    `json:"error,omitempty"`
+	// Credits Code 通道的引擎计费（/v1 号池为 0）。
+	Credits float64 `json:"credits,omitempty"`
+	Error   string  `json:"error,omitempty"`
 	// Attempts 换号次数：>1 说明首次选号失败后重试过。
 	Attempts int `json:"attempts,omitempty"`
 }
@@ -64,6 +66,7 @@ type Stats struct {
 	Failed       int64            `json:"failed"`
 	CacheHits    int64            `json:"cache_hits"`
 	Tokens       int64            `json:"tokens"`
+	Credits      float64          `json:"credits"`
 	AvgLatencyMS int64            `json:"avg_latency_ms"`
 	ByModel      map[string]int64 `json:"by_model"`
 	ByAccount    map[string]int64 `json:"by_account"`
@@ -87,6 +90,7 @@ type Log struct {
 	failed   int64
 	cacheHit int64
 	tokens   int64
+	credits  float64
 	latency  int64
 	byModel  map[string]int64
 	byAcct   map[string]int64
@@ -130,6 +134,7 @@ func (l *Log) Add(e Entry) {
 	l.latency += e.LatencyMS
 	tok := int64(e.PromptTokens + e.OutputTokens)
 	l.tokens += tok
+	l.credits += e.Credits
 	if e.CacheHit {
 		l.cacheHit++
 	}
@@ -197,6 +202,7 @@ func (l *Log) Stats() Stats {
 		Failed:      l.failed,
 		CacheHits:   l.cacheHit,
 		Tokens:      l.tokens,
+		Credits:     l.credits,
 		ByModel:     map[string]int64{},
 		ByAccount:   map[string]int64{},
 		ByStatus:    map[int]int64{},

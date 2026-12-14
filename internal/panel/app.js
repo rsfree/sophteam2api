@@ -1384,6 +1384,12 @@ const CH_META = {
   sat:  { name: '/sat 直连', cls: 'mute' },
 };
 function chOf(e) { return (e && e.channel) || 'v1'; }
+// credits 是引擎侧小数（实测 0.002–0.2），保留 3 位足够；0 显示为 0
+function fmtCredits(v) {
+  const n = Number(v || 0);
+  if (!n) return '0';
+  return n >= 1 ? String(Math.round(n * 100) / 100) : String(Math.round(n * 1000) / 1000);
+}
 function chTag(ch) {
   const m = CH_META[ch] || { name: ch || '-', cls: 'mute' };
   return '<span class="tag ' + m.cls + '">' + esc(m.name) + '</span>';
@@ -1441,6 +1447,7 @@ function renderLogStats() {
   const items = [
     ['总请求', fmt(s.total)], ['成功', fmt(s.ok), 'good'], ['失败', fmt(s.failed), s.failed ? 'bad' : ''],
     ['平均延迟', fmt(s.avg_latency_ms) + 'ms'], ['Token', fmt(s.tokens)],
+    ['消耗 credits', fmtCredits(s.credits), s.credits ? 'warn' : ''],
     ['/v1 号池', fmt(bc.v1 || 0), 'good'], ['/code 池', fmt(bc.code || 0), 'warn'], ['/sat 直连', fmt(bc.sat || 0)],
   ];
   $('lgStats').innerHTML = items.map(([k, v, cls]) =>
@@ -1475,10 +1482,11 @@ function renderLogTable() {
       <td class="num">${esc(String(e.status || '-'))}</td>
       <td class="num">${fmt(e.latency_ms)}ms</td>
       <td class="num">${tok ? fmt(tok) : '-'}</td>
+      <td class="num">${e.credits ? fmtCredits(e.credits) : '-'}</td>
       <td class="num">${e.attempts > 1 ? fmt(e.attempts) : '-'}</td>
       <td class="mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.error || '')}">${e.error ? esc(e.error) : '-'}</td>
     </tr>`;
-  }).join('') || '<tr><td colspan="9"><div class="empty"><div class="big">暂无请求明细</div>发一条 /v1 或 /code/v1 请求后这里会出现记录（内存保留最近 2000 条）</div></td></tr>';
+  }).join('') || '<tr><td colspan="10"><div class="empty"><div class="big">暂无请求明细</div>发一条 /v1 或 /code/v1 请求后这里会出现记录（内存保留最近 2000 条）</div></td></tr>';
 }
 
 /* ── 顶栏动作与事件绑定 ───────────────────────────────────────────── */
