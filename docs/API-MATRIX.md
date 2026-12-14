@@ -56,9 +56,45 @@ keys    : [368954] stkp-wgTJ3yL***Iy6Q  planCode=REWARD  lastUsed=2026-12-11T13:
 | GET | `/projects/{id}/apikey` | 200 | 项目密钥列表（掩码） |
 | POST | `/projects/{id}/apikey` | 200 | **创建并返回明文**（唯一无二次验证的取明文入口） |
 
+### 2.1 接入链（onboard）
+
+上述端点组合成「新账号 → 可用密钥」的一次调用，已实现为 `POST /panel/api/onboard`：
+
+```
+login/code → joined-org → orgs/{id}/projects → POST projects/{id}/apikey → balance / token-plan
+```
+
+- 明文只在 `POST /projects/{id}/apikey` 的响应里存在；`keys/reveal` 恒 `SUDO_REQUIRED`。
+- 建 key 后立刻用新密钥探 `/v1/models`：≤2 个模型 = 项目未添加服务（README §9.3 的判据）。
+- 请求体形状未文档化：`{"name":…}` 被 400/422 拒绝时自动退化为 `{}` 重试一次。
+
+### 2.2 登录与组织（2026-12-14 实账号 18457 实测）
+
+| 步骤 | 契约 |
+|---|---|
+| `POST /api/sys/code` | 发短信。body `{phoneNumber, verifyIntelligentCaptchaRequest:{captchaVerifyParam, sceneId:"1soao76c"}}`；**需阿里云智能验证**，空 token 返回 `400 CAPTCHA_FAIL` |
+| `POST /api/sys/login/code` | body `{phoneNumber, code, business:"0", secureMode:false}` → `result:{token, refreshToken, expires, refreshExpires, secureMode, userInfo:{id,name,phoneNumber}, isFirstLogin}`。字段传 `phone`/`account` 返回 `422 20122 用户账号不能为空` |
+| `GET /api/orgs/joined-org` | Spring Page `{list:[…]}`；条目含 `id / name / orgType("individual") / isSpecificOrg / creatorId` |
+| `GET /api/sys/user/me` | `{name, phoneNumber, email, hasPassword, wechatBindFlag, …}`，**不含用户 id** |
+| `POST /api/projects/{id}/apikey` | body `{"name":"…"}` 被接受；返回 `{apiKey, apiKeyId, name}`，`apiKey` 为无前缀长串（按量，91 字符，`Kind=payg`） |
+| `GET /api/orgs/{id}/token-plan/keys` | 返回单个对象或数组：`{apiKeyId, apiKey(掩码), planCode, lastUsedTime}` |
+| `POST /api/orgs/{id}/token-plan/keys/reveal` | body `{"apiKeyId":<数字>}`；**近期认证窗口内 200 返回明文 `stkp-…`**，窗口外 `403 SUDO_REQUIRED`。`POST/PUT /token-plan/keys` 均为 500「服务器繁忙」 |
+
 ---
 
-## 三、`keys/reveal` 的二次验证（结论：不可服务端代劳）
+### 2.3 SophCode 设备授权（code 凭证，2026-12-14 实测）
+
+| 步骤 | 契约 |
+|---|---|
+| `POST /api/open-apis/sophcode-cli/auth/device` | 匿名；body `{"client":"sophcode-cli"}` → `device_code / user_code / expires_in / interval` |
+| `GET /api/open-apis/sophcode-cli/auth/device/authorization?user_code=…` | 授权页展示用（需 Web 会话） |
+| `POST /api/open-apis/sophcode-cli/auth/device/authorization/approve` | **用 Web 会话替本人确认**：body `{"userCode":"…"}`，Bearer 为 Web 会话 JWT |
+| `POST /api/open-apis/sophcode-cli/auth/device/token` | body `{"deviceCode":"…"}` → `access_token / refresh_token / expires_in` |
+
+即：一次登录的会话即可在服务端完成「申请 → 确认 → 兑换」，不必人工打开授权页；产出的
+access/refresh 是 `/code` 控制面凭证（租约 → SAT），与 `/v1` 的 stkp/按量 key 互不通用。
+
+## 三、`keys/reveal` 的二次验证（修订：近期认证窗口内可直接取明文）
 
 链路探测：
 
@@ -72,10 +108,13 @@ keys    : [368954] stkp-wgTJ3yL***Iy6Q  planCode=REWARD  lastUsed=2026-12-11T13:
 「重新验证身份」对话框（`RecentAuthCancelledError`），用户交互完成后才重放原请求。
 该对话框的组件不在首屏 chunk 内，说明是独立加载的模块。
 
-**结论**：reveal 依赖客户端侧交互式重新认证，服务端无法在不引入用户密码中转的前提下复现。
-故本项目的面板**不暴露该操作**，只展示密钥掩码与最近使用时间，并在界面标注明文需在控制台验证后查看。
+**结论（2026-12-14 修订）**：`reveal` 依赖「近期认证」——**刚通过验证码登录后的窗口内，
+`POST /token-plan/keys/reveal {"apiKeyId":<数字>}` 直接 200 返回明文**（实测账号 18457 / org 53751 /
+apiKeyId 367196），不弹二次验证；只有窗口外或旧会话才 `403 SUDO_REQUIRED`。
+早先「恒 403」的判断是因为当时拿的是过期/非近期会话。
 
-安全性上这是合理取舍：把用户密码经过自建服务中转，风险远大于一次手工复制密钥的便利。
+安全上仍是合理取舍：本项目**不引入用户密码中转**、不尝试绕过交互式二次验证；
+onboard 只在刚登录的合法窗口内调用一次 reveal，失败（403）则只告警并保留按量密钥。
 
 ---
 
@@ -100,7 +139,7 @@ keys    : [368954] stkp-wgTJ3yL***Iy6Q  planCode=REWARD  lastUsed=2026-12-11T13:
 | 组织余额 | `GET /admin/billing` | 账单页 |
 | 通用用量五维 | `GET /admin/usage?kind=` | 账单页 |
 | 套餐账户 / 奖励 / 每日用量 / 密钥 / 套餐包 | `GET /admin/plan` | 套餐页 |
-| 密钥明文 | — | 不开放（见第三节） |
+| 密钥明文（stkp） | `POST {p}/onboard` 内 reveal（近期认证窗口） | 账号池「一键接入」返回 `plan_keys` |
 
 `/admin/plan` 为聚合端点，单项失败仅写入 `errors` 字段，不拖垮整页——
 `upgrade/preview` 的 500 因此不影响其余四个维度。

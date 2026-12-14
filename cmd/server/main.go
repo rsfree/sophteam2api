@@ -19,6 +19,7 @@ import (
 
 	"github.com/rsfree/sophteam2api/internal/api"
 	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/proxy"
@@ -211,6 +212,7 @@ func main() {
 		TeamClient: teamClient,
 		SAT:        satSvc,
 		Code:       codeRunner,
+		Onboard:    onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
 		ReqLog:     reqLog,
 		Chat: api.ChatPolicy{
 			WorkRoot:   cfg.ChatWorkRoot,

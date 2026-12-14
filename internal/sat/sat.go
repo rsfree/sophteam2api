@@ -310,6 +310,30 @@ func (s *Service) PollDevice(ctx context.Context, deviceCode string) error {
 	return s.Save()
 }
 
+// ImportDeviceTokens 用外部（如 onboarding）刚换到的设备授权凭证接管控制面登录。
+//
+// 仅替换 access / refresh 并作废旧租约与 SAT 缓存；refresh token 是单点持有的，
+// 调用后旧值作废，必须由本服务落盘独占。expires 为零时按 1 小时兜底。
+func (s *Service) ImportDeviceTokens(access, refresh string, expires time.Time) error {
+	access = strings.TrimSpace(access)
+	refresh = strings.TrimSpace(refresh)
+	if access == "" || refresh == "" {
+		return errors.New("sat: access / refresh token 不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.st.AccessToken = access
+	s.st.RefreshToken = refresh
+	if expires.IsZero() {
+		expires = time.Now().Add(time.Hour)
+	}
+	s.st.ExpiresAt = expires.UnixMilli()
+	s.st.Lease = nil
+	s.st.Credential = nil
+	s.ensureDeviceLocked()
+	return s.saveLocked()
+}
+
 // LoggedIn 是否持有可用于控制面的 token。
 func (s *Service) LoggedIn() bool {
 	s.mu.Lock()

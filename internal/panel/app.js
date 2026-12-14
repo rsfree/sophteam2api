@@ -434,6 +434,130 @@ function openAddAccount() {
   };
 }
 
+/* ── 一键接入 ─────────────────────────────────────────────────────── */
+function openOnboard() {
+  openDlg('一键接入', '会话 → 组织 → 项目 → 明文密钥 → 入池。手机号验证码需先在 sophnet 官网登录页点「获取验证码」（发码有阿里云智能验证，服务端不能代发）。',
+    '<div class="grid2">' +
+    '<label class="fld"><span class="lb">手机号</span><input id="obPhone" placeholder="短信验证码登录（验证码即注册）" inputmode="numeric" autocomplete="off"></label>' +
+    '<label class="fld"><span class="lb">短信验证码</span><input id="obCode" placeholder="官网登录页收码后填入" inputmode="numeric" autocomplete="off"></label>' +
+    '</div>' +
+    '<label class="fld"><span class="lb">或：已登录会话</span><textarea id="obSession" rows="2" placeholder="localStorage 整段 JSON，或 access_token（可带 refreshToken）"></textarea></label>' +
+    '<div class="grid2">' +
+    '<label class="fld"><span class="lb">标签</span><input id="obLabel" placeholder="留空 = 项目名"></label>' +
+    '<label class="fld"><span class="lb">密钥名</span><input id="obKeyName" value="sophteam2api"></label>' +
+    '</div>' +
+    '<div class="grid2">' +
+    '<label class="fld"><span class="lb">入池</span><select id="obAdd"><option value="1">是（推荐）</option><option value="0">否，只显示密钥</option></select></label>' +
+    '<label class="fld"><span class="lb">导入会话池</span><select id="obSave"><option value="0">否</option><option value="1">是（该会话不能再被浏览器刷新）</option></select></label>' +
+    '</div>' +
+    '<div class="grid2">' +
+    '<label class="fld"><span class="lb">code 凭证</span><select id="obWithCode"><option value="1">获取（SophCode 设备授权）</option><option value="0">不获取</option></select></label>' +
+    '<label class="fld"><span class="lb">写入 SAT</span><select id="obSaveCode"><option value="0">否，仅返回</option><option value="1">是（替换当前 /code 登录）</option></select></label>' +
+    '</div>' +
+    '<div class="state" id="obState"></div>',
+    '<div class="grow"></div><button data-close>关闭</button><button class="primary" id="obRun">开始接入</button>');
+
+  const say = (cls, msg) => {
+    const el = $('obState');
+    if (!el) return;
+    el.className = 'state' + (cls ? ' ' + cls : '');
+    el.textContent = msg || '';
+  };
+
+  $('obRun').onclick = async () => {
+    const body = {
+      label: $('obLabel').value.trim(),
+      key_name: $('obKeyName').value.trim(),
+      add_to_pool: $('obAdd').value === '1',
+      save_session: $('obSave').value === '1',
+      with_code: $('obWithCode').value === '1',
+      save_code: $('obSaveCode').value === '1',
+    };
+    const phone = $('obPhone').value.trim();
+    const code = $('obCode').value.trim();
+    const raw = $('obSession').value.trim();
+    if (phone && code) {
+      body.phone = phone;
+      body.code = code;
+    } else if (raw) {
+      let doc = null;
+      try { doc = JSON.parse(raw); } catch (e) {}
+      if (doc && typeof doc === 'object') {
+        body.access_token = doc.token || doc.accessToken || doc.access_token || '';
+        body.refresh_token = doc.refreshToken || doc.refresh_token || '';
+      } else {
+        body.access_token = raw;
+      }
+      if (!body.access_token && !body.refresh_token) { say('err', '这段 JSON 里没有 token / refreshToken'); return; }
+    } else {
+      say('err', '填手机号 + 验证码，或粘贴登录态');
+      return;
+    }
+
+    const btn = $('obRun');
+    btn.disabled = true;
+    say('', '正在接入：会话 → 组织 → 项目 → 建密钥…（最长 90 秒）');
+    try {
+      const r = await api('/onboard', { method: 'POST', body: JSON.stringify(body), timeoutMs: 120000 });
+      showOnboardResult(r);
+      await loadAccounts();
+      toast('接入完成', 'ok');
+    } catch (e) {
+      if (e.status !== 401) {
+        const d = e.data || {};
+        const bits = [];
+        if (d.stage) bits.push('环节 ' + d.stage);
+        if (d.code) bits.push(d.code);
+        if (d.upstream) bits.push('上游 ' + d.upstream);
+        say('err', (e.message || '接入失败') + (bits.length ? '（' + bits.join(' / ') + '）' : ''));
+      }
+    } finally {
+      if ($('obRun')) $('obRun').disabled = false;
+    }
+  };
+}
+
+function showOnboardResult(r) {
+  const key = (r.key && r.key.api_key) || '';
+  const bits = [];
+  if (r.org) bits.push('组织 ' + esc(r.org.id) + (r.org.name ? '（' + esc(r.org.name) + '）' : ''));
+  if (r.project) bits.push('项目 ' + esc(r.project.id) + (r.project.name ? '（' + esc(r.project.name) + '）' : ''));
+  if (r.models_count != null) bits.push('模型目录 ' + r.models_count + ' 个');
+  if (r.balance) bits.push('余额 ¥' + money(r.balance.current_balance));
+  if (r.account && r.account.label) bits.push('已入池 ' + esc(r.account.label));
+  const warns = (r.warnings || []).map(w => '<div class="state err">' + esc(w) + '</div>').join('');
+  const pks = (r.plan_keys || []).map(k => {
+    const shown = k.revealed && k.api_key ? (k.api_key.slice(0, 10) + '…' + k.api_key.slice(-4)) : '未取到明文';
+    return '<div class="hint" style="margin-top:4px">stkp #' + esc(k.id) + '（' + esc(k.plan_code || '-') + '）：' +
+      esc(shown) + (k.account_id ? ' · 已入池' : '') + '</div>';
+  }).join('');
+  const codeInfo = r.code ? '<div class="hint" style="margin-top:6px">code 凭证：access …' +
+    esc(String(r.code.access_token || '').slice(-4)) + ' · 到期 ' + esc(r.code.expires_at || '-') +
+    (r.code.saved ? ' · 已写入 SAT' : '') + '</div>' : '';
+  const miss = r.errors ? '<div class="hint" style="margin-top:8px">未取到：' + esc(Object.keys(r.errors).join(' / ')) + '</div>' : '';
+
+  $('dlgBody').innerHTML =
+    '<div class="state ok">接入完成</div>' +
+    '<label class="fld"><span class="lb">新密钥（只显示这一次）</span>' +
+    '<input id="obKeyOut" readonly value="' + esc(key) + '"></label>' +
+    '<div class="hint" style="margin:8px 0 10px">' + bits.join(' · ') + '</div>' + pks + codeInfo + warns + miss;
+  $('dlgFoot').innerHTML =
+    '<div class="grow"></div><button data-close>关闭</button>' +
+    '<button class="primary" id="obCopy">复制密钥</button>';
+  $('obCopy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(key);
+      toast('已复制', 'ok');
+    } catch (e) {
+      const el = $('obKeyOut');
+      if (el) { el.select(); document.execCommand && document.execCommand('copy'); }
+    }
+  };
+  document.querySelectorAll('#dlgFoot [data-close]').forEach(b => { b.onclick = closeDlg; });
+  const out = $('obKeyOut');
+  if (out) setTimeout(() => out.select(), 60);
+}
+
 /* ── 福利中心 ─────────────────────────────────────────────────────── */
 async function loadWelfare() {
   try {
@@ -1172,6 +1296,7 @@ function bind() {
   };
   $('btnRefresh').onclick = () => loadView(view, true);
   $('btnAction').onclick = topAction;
+  $('btnOnboard').onclick = openOnboard;
   $('navBtn').onclick = () => {
     const open = document.body.classList.toggle('nav-open');
     $('navBtn').setAttribute('aria-expanded', open ? 'true' : 'false');

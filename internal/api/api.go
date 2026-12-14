@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
@@ -39,6 +40,8 @@ type Server struct {
 	SAT *sat.Service
 	// Code 编码代理（官方 SophCode 引擎）
 	Code *code.Runner
+	// Onboard 一键接入（手机号/会话 → 组织 → 项目 → 明文密钥）
+	Onboard *onboard.Client
 	// Chat 是 /code/v1 投影策略（工作目录根、只读权限模式、成本上限、限流）。
 	Chat ChatPolicy
 	// ReqLog 请求级明细（排障用）；nil = 未启用
@@ -70,6 +73,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerSessions(mux, p)
 		s.registerSAT(mux, p)
 		s.registerCode(mux, p)
+		s.registerOnboard(mux, p)
 	}
 }
 

@@ -104,6 +104,7 @@ print(client.chat.completions.create(
 | DELETE | `/panel/api/sessions/{id}` | 删除会话（仅本地，上游无吊销接口） |
 | GET | `/panel/api/growth?session=` | 增长域档案：邀请码、四档金额、邀请明细、领取截止 |
 | POST | `/panel/api/growth/claim` | 领取邀请奖励（不可逆，需 `confirm: true`） |
+| POST | `/panel/api/onboard` | 一键接入：手机号/登录态 → 组织 → 项目 → 明文密钥 → 入池（见 §4.1） |
 
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
 `SOPHTEAM_LOCAL_KEY` 留空则不做本地校验（仅建议回环场景）。
@@ -188,6 +189,80 @@ curl -H "Authorization: Bearer sk-sophteam" http://127.0.0.1:8788/panel/api/over
 curl -X POST -H "Authorization: Bearer sk-sophteam" -H "Content-Type: application/json" \
      -d '{"api_key":"stkp-...","label":"账号B"}' http://127.0.0.1:8788/panel/api/accounts
 ```
+
+### 4.1 一键接入（onboard）
+
+把「新账号 → 池里可用的密钥」压成一次调用。面板「账号池」右上角有入口，
+接口：
+
+```bash
+curl -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -d '{"phone":"13800000000","code":"123456"}' \
+  http://127.0.0.1:8788/panel/api/onboard
+# 或已有登录态（浏览器 localStorage）
+curl -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -d '{"access_token":"…","refresh_token":"…","label":"账号C"}' \
+  http://127.0.0.1:8788/panel/api/onboard
+```
+
+三种凭据入口，效果等价（`refresh_token` 单独传时会先续期，旧值随即作废）：
+
+| 传入 | 动作 |
+|---|---|
+| `phone` + `code` | `POST /api/sys/login/code`（实测请求体：`{phoneNumber, code, business:"0", secureMode:false}`；传 `phone`/`account` 会得到 20122「用户账号不能为空」） |
+| `access_token` | 直接使用 |
+| `refresh_token` | `POST /api/sys/login/refresh`（一次性轮换，续完由本次流程接管） |
+
+> **发码不能由服务端代发**：`POST /api/sys/code` 要求阿里云智能验证 token
+> （`verifyIntelligentCaptchaRequest.captchaVerifyParam`，空值 `400 CAPTCHA_FAIL`）。
+> 用户需先在官网登录页点「获取验证码」，再把收到的 6 位码填进来；本接口只做「拿码换会话」。
+>
+> **多组织账号**：新账号实测会同时挂在个人团队（`orgType=individual`）与旧组织下，
+> 默认自动选个人团队；若仍分不清才返回 `org_ambiguous` 要求传 `org_id`。
+
+链路（一次跑完，约 6–8 个请求）：
+
+```
+POST /api/sys/login/code                     -> token / refreshToken（验证码登录即注册）
+GET  /api/orgs/joined-org                    -> orgId
+GET  /api/orgs/{orgId}/projects              -> projectId
+POST /api/projects/{projectId}/apikey        -> 明文 key   ← 唯一无二次验证的明文出口
+GET  /api/orgs/{orgId}/balance|token-plan/*  -> 余额 / 套餐（失败不阻断）
+```
+
+**返回**：`{ok, user, org, project, key:{api_key}, models_count, plan_keys:[{id, api_key, plan_code, revealed, account_id}], code:{access_token, refresh_token, expires_at, user_code, saved}, balance, plan, account, warnings[], errors{}}`。
+密钥明文只在这里出现一次；`account` 是入池后的账号视图。
+
+**套餐密钥（stkp-）一并拿走**：`GET /orgs/{id}/token-plan/keys` 列出的每一把，
+都会立刻 `POST …/keys/reveal {"apiKeyId":<数字>}` 取明文；成功则默认也入池
+（label 加 `-stkp`，`Kind=cp`）。实测**刚通过验证码登录的「近期认证」窗口内 reveal 直接 200**；
+窗口外（旧会话）才是 `403 SUDO_REQUIRED`，此时只记一条 warning、按量密钥照常返回。
+`with_plan_keys=false` 可跳过这一步。
+
+**分环节报错**，不把上游 4xx 一律压成 500：
+
+| stage | code | 含义 |
+|---|---|---|
+| `login` | — | 验证码错误 / 频控 / 手机号字段不认 |
+| `org` | `no_org` / `org_ambiguous` / `org_not_found` | 没组织 / 多组织需传 `org_id` / 指定组织不属于该账号 |
+| `project` | `no_project` / `project_ambiguous` / `project_not_found` | 同上 |
+| `key` | 上游业务码（如 `NO_PERMISSION`） | 无建 key 权限（需组织管理员） |
+
+**两条自动校验**
+
+1. 建完立刻用新密钥探一次 `/v1/models`：**≤2 个模型**说明项目里还没添加服务，
+   这把 key 现在什么都调不了 —— 返回 `warnings` 提示先去控制台加模型。
+2. 余额 ≤0 时提示「按量调用会 402」。
+
+**code 凭证（SophCode 设备授权）**：`with_code` 默认开。用刚登录的 **Web 会话**替本人确认设备码 —— 实测授权页走
+`POST /api/open-apis/sophcode-cli/auth/device/authorization/approve {"userCode":…}`（Bearer 为 Web 会话）：
+`auth/device` 申请设备码 → `approve` 确认 → `auth/device/token` 兑换 `access_token/refresh_token`。
+返回 `code:{access_token, refresh_token, expires_at, saved}`；`save_code=true` 时写入 SAT 服务（`data/sat.json`），
+接管 `/code` 通道登录（单账号，替换旧登录、作废旧租约）。`/code` 消耗 `SOPHTEAM_CODE` 额度，与 `/v1` 的 key 是两套凭证。
+
+**边界**：不代收验证码（由账号主人提供，且发码有阿里云智能验证，只能官网登录页触发）；
+`keys/reveal` 只在近期认证窗口内可用，窗口外 `403 SUDO_REQUIRED` 不重试、不代填密码；
+`save_session=true` 才把会话导入会话池，且该账号的 refresh token 一次性轮换，导入后浏览器端不要再刷新。
 
 ## 5. 配置
 
