@@ -39,6 +39,7 @@ type onboardRequest struct {
 	OrgCode       string `json:"org_code"`
 	CreateProject *bool  `json:"create_project"`
 	ProjectName   string `json:"project_name"`
+	InviteToken   string `json:"invite_token"`
 }
 
 // onboardAccount 一次调用取齐：会话 → 组织 → 项目 → 明文密钥 → 余额/套餐。
@@ -164,6 +165,20 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 		errs["user"] = err.Error()
 	} else {
 		out["user"] = me
+	}
+
+	// ①.5 联系人邀请（可选）：新账号用同一会话兑换 Sophteam contact-invite
+	//（https://sophteam.com/#/contact-invite?token=…，这是会赠送 30 的邀请入口）。
+	inviteTok := strings.TrimSpace(req.InviteToken)
+	if inviteTok == "" {
+		inviteTok = strings.TrimSpace(s.InviteToken)
+	}
+	if inviteTok != "" {
+		if outcome, ierr := s.Onboard.RedeemContactInvite(ctx, access, inviteTok, s.SophteamBase); ierr != nil {
+			warnings = append(warnings, "邀请兑换未完成："+ierr.Error())
+		} else {
+			out["invite"] = map[string]any{"outcome": outcome, "token_tail": tailOf(inviteTok, 6)}
+		}
 	}
 
 	// ② 组织：全新账号（验证码登录即注册）没有任何组织时，按「注册」补齐

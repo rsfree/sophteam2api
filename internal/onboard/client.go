@@ -399,6 +399,56 @@ func (c *Client) Orgs(ctx context.Context, token string) ([]Org, error) {
 	return out, nil
 }
 
+// RedeemContactInvite 用新账号的 Web 会话兑换 Sophteam 联系人邀请
+// （邀请链接形如 https://sophteam.com/#/contact-invite?token=...）。
+//
+// 接口契约（sophteam.com 前端 main 包 + 实测）：
+//
+//	POST {sophteamBase}/api/sophteam/v1/contact-invites/redeem
+//	Authorization: Bearer <被邀请人 access_token>；body {"token":"<邀请 token>"}
+//	→ {"status":"ok","outcome":"connected"|"already_connected",...}
+//	422 "You cannot accept your own invitation" = 自己兑自己的邀请。
+//
+// sophteamBase 为空默认 https://sophteam.com。
+func (c *Client) RedeemContactInvite(ctx context.Context, accessToken, inviteToken, sophteamBase string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(sophteamBase), "/")
+	if base == "" {
+		base = "https://sophteam.com"
+	}
+	body, _ := json.Marshal(map[string]string{"token": strings.TrimSpace(inviteToken)})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/sophteam/v1/contact-invites/redeem", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Sophteam-Org", "srv_sophteam")
+	req.Header.Set("Origin", base)
+	req.Header.Set("Referer", base+"/")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode >= 300 {
+		if _, aerr := parseEnvelope(raw, resp.StatusCode); aerr != nil {
+			return "", fmt.Errorf("兑换邀请失败: %w", aerr)
+		}
+		return "", &APIError{HTTPStatus: resp.StatusCode, Message: "兑换邀请失败（HTTP " + strconv.Itoa(resp.StatusCode) + "）", Raw: json.RawMessage(raw)}
+	}
+	var out struct {
+		Status  string `json:"status"`
+		Outcome string `json:"outcome"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out.Outcome == "" {
+		out.Outcome = out.Status
+	}
+	return out.Outcome, nil
+}
+
 // CreateOrg 建组织（个人团队）。只在账号还没有任何组织时调用。
 //
 // 契约来自控制台 CreateOrganization 表单：name / unifiedCode / nickname。

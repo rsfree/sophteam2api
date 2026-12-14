@@ -111,3 +111,38 @@ func TestOnboardOrgCreateRejected(t *testing.T) {
 		}
 	}
 }
+
+// 注册后自动兑换 Sophteam 联系人邀请（赠送 30 的入口）。
+func TestOnboardRedeemsContactInvite(t *testing.T) {
+	base := okPlatform(t)
+	var hit bool
+	var gotAuth, gotBody string
+	h := newOnboardHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/sophteam/v1/contact-invites/redeem" {
+			hit = true
+			gotAuth = r.Header.Get("Authorization")
+			b := make([]byte, 512)
+			n, _ := r.Body.Read(b)
+			gotBody = string(b[:n])
+			_, _ = w.Write([]byte(`{"status":"ok","outcome":"connected","member_id":"225472"}`))
+			return
+		}
+		base(w, r)
+	})
+	h.srv.InviteToken = "inv-tok-12345678"
+	h.srv.SophteamBase = h.upstream.URL
+
+	rec := h.post(t, `{"phone":"13800000000","code":"123456"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !hit {
+		t.Fatalf("未调用兑换接口: %s", rec.Body.String())
+	}
+	if gotAuth != "Bearer eyJhbGciOiJIUzI1NiJ9.session.token" || !strings.Contains(gotBody, `"token":"inv-tok-12345678"`) {
+		t.Fatalf("兑换请求不对: auth=%q body=%q", gotAuth, gotBody)
+	}
+	if !strings.Contains(rec.Body.String(), `"outcome":"connected"`) {
+		t.Fatalf("结果缺 invite.outcome: %s", rec.Body.String())
+	}
+}

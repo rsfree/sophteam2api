@@ -258,6 +258,10 @@ GET  /api/orgs/{orgId}/balance|token-plan/*  -> 余额 / 套餐（失败不阻�
 `create_org=false` / `create_project=false` 关掉，或用 `org_name` / `project_name` 指定名字。
 建成功后返回 `org_created` / `project_created` 标记。
 
+**邀请兑换（可选）**：`SOPHTEAM_INVITE_TOKEN`（或请求体 `invite_token`）非空时，拿到新会话后会调用
+`POST https://sophteam.com/api/sophteam/v1/contact-invites/redeem {token}`（Bearer=新账号 access_token，
+`X-Sophteam-Org: srv_sophteam`），结果记在 `invite.outcome`（`connected` / `already_connected`），失败只进 warnings。
+
 **解耦边界（v0.3.44 起）**：`/panel/api/onboard` 只负责号池——登录/会话 → 组织 → 项目 →
 按量 key → 入池。`plan_keys`（stkp 明文 reveal）只随结果返回、**不自动入池**；
 code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, save}`；
