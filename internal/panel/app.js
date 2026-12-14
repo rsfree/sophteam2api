@@ -1347,6 +1347,36 @@ async function loadCodeModels() {
 let cpData = null;
 let cpCalls = [];
 let cpTimer = null;
+let cpModels = null;
+
+async function loadCodePoolModels(force) {
+  const note = $('cpModelsNote'), box = $('cpModels');
+  if (!box) return;
+  if (cpModels && !force) { renderCodePoolModels(); return; }
+  note.textContent = '加载中…';
+  try {
+    const r = await api('/code/models', { timeoutMs: 60000, quiet: true });
+    cpModels = r.models || [];
+    renderCodePoolModels();
+    note.textContent = '共 ' + (r.count || cpModels.length) + ' 个模型';
+  } catch (e) {
+    note.textContent = '加载失败';
+    if (!cpModels) box.innerHTML = '<span class="sub">模型目录加载失败：' + esc(e.message || '') + '</span>';
+  }
+}
+
+function renderCodePoolModels() {
+  const box = $('cpModels');
+  if (!box) return;
+  const ms = cpModels || [];
+  box.innerHTML = ms.length
+    ? ms.map(m => `<span class="chip static" title="${esc((m.scene || '') + (m.isDefault ? ' · 默认' : ''))}">` +
+        `<b>${esc(m.value)}</b> · ${esc(m.displayName || '')} · ${esc(String(m.priceFactor ?? '-'))}×` +
+        `${m.isDefault ? ' · 默认' : ''}</span>`).join('')
+    : '<span class="sub">目录为空</span>';
+  const note = $('cpModelsNote');
+  if (note && !note.textContent) note.textContent = '共 ' + ms.length + ' 个模型';
+}
 
 async function loadCodePool() {
   clearTimeout(cpTimer); cpTimer = null;
@@ -1367,6 +1397,7 @@ async function loadCodePool() {
   renderCodePoolRows();
   renderCodePoolCalls();
   renderCodePoolEvents();
+  if (!cpModels) loadCodePoolModels(false); // 只在首次进页签拉一次，避免 8 秒轮询反复握手
   // 在「Code 池」页签上时每 8 秒自动刷新（冷却到期/换号命中会自己变）
   if (view === 'codes') cpTimer = setTimeout(() => { if (view === 'codes') loadCodePool().catch(() => {}); }, 8000);
 }
@@ -1823,6 +1854,7 @@ function bind() {
   $('cpNew').onclick = openAddCodeAccount;
   $('cpQuotaSync').onclick = openQuotaSync;
   $('cpRefresh').onclick = () => loadCodePool().catch(() => {});
+  $('cpModelsReload').onclick = () => loadCodePoolModels(true);
   $('ckNew').onclick = openCreateKey;
   $('ckRefresh').onclick = () => loadKeys().catch(() => {});
   $('lgQ').oninput = e => { logsQ = e.target.value.trim(); renderLogTable(); };
