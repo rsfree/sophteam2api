@@ -1,0 +1,461 @@
+// Package codepool 多账号 Code 池：把多份 SophCode(SAT) 设备凭证放进一个池，
+// /code 与 /code/v1 每次请求按序选一个可用账号；遇到 401/402/quota_exhausted 等
+// 失败标记冷却并自动换下一个。
+//
+// 与号池（internal/pool）的区别：号池里是 stkp/按量 API Key（/v1 用），
+// Code 池里是「设备授权 → 租约 → SAT」凭证（/code 用），两套账互不通用。
+//
+// 第 0 个账号是"主账号"：直接包住现有的 *sat.Service（data/sat.json），
+// 面板「SAT 通道」页的授权/续期照旧作用于它；新增账号各自一份 state 文件
+// data/code-<id>.json，索引存 data/code-accounts.json。
+package codepool
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rsfree/sophteam2api/internal/sat"
+)
+
+// Provider 是被池管理的 SAT 服务（*sat.Service 或测试替身）。
+type Provider interface {
+	LoggedIn() bool
+	SAT(ctx context.Context) (string, error)
+	SATExpiring(ctx context.Context) (string, int64, error)
+	Status() map[string]any
+}
+
+// Account 池内账号。
+type Account struct {
+	ID            string
+	Label         string
+	Enabled       bool
+	Primary       bool
+	CreatedAt     time.Time
+	LastUsedAt    time.Time
+	Requests      int64
+	Errors        int64
+	CooldownUntil time.Time
+	LastError     string
+
+	svc Provider
+	// 仅非主账号持久化到索引
+	stateFile string
+}
+
+// Pool Code 池。
+type Pool struct {
+	mu       sync.Mutex
+	dir      string
+	tpl      sat.Config
+	accounts []*Account
+	cursor   int
+	logf     func(string, ...any)
+}
+
+// View 给面板/接口的脱敏视图。
+type View struct {
+	ID            string `json:"id"`
+	Label         string `json:"label"`
+	Enabled       bool   `json:"enabled"`
+	Primary       bool   `json:"primary"`
+	LoggedIn      bool   `json:"logged_in"`
+	AccessExpired bool   `json:"access_expired"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	HasLease      bool   `json:"has_lease"`
+	Requests      int64  `json:"requests"`
+	Errors        int64  `json:"errors"`
+	LastUsedAt    string `json:"last_used_at,omitempty"`
+	CooldownUntil string `json:"cooldown_until,omitempty"`
+	Cooling       bool   `json:"cooling"`
+	LastError     string `json:"last_error,omitempty"`
+	CreatedAt     string `json:"created_at,omitempty"`
+}
+
+type indexEntry struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Enabled   bool   `json:"enabled"`
+	CreatedAt string `json:"created_at"`
+	StateFile string `json:"state_file"`
+}
+
+type indexDoc struct {
+	Version  int          `json:"version"`
+	Accounts []indexEntry `json:"accounts"`
+}
+
+// New 构造。primary 为第 0 个账号（可为 nil）；tpl 用于派生新账号的 sat.Service（忽略 StatePath）。
+func New(dir string, tpl sat.Config, primary Provider, primaryLabel string) *Pool {
+	if primaryLabel == "" {
+		primaryLabel = "主账号（SAT 通道）"
+	}
+	tpl.StatePath = ""
+	p := &Pool{dir: dir, tpl: tpl, logf: func(string, ...any) {}}
+	if primary != nil {
+		p.accounts = append(p.accounts, &Account{
+			ID: "primary", Label: primaryLabel, Enabled: true, Primary: true,
+			CreatedAt: time.Now(), svc: primary,
+		})
+	}
+	return p
+}
+
+// SetLogf 设置日志函数。
+func (p *Pool) SetLogf(f func(string, ...any)) {
+	if f != nil {
+		p.logf = f
+	}
+}
+
+func (p *Pool) indexPath() string { return filepath.Join(p.dir, "code-accounts.json") }
+
+// NewService 造一个带独立 state 文件的 sat.Service（Add 前给调用方塞凭证用）。
+func (p *Pool) NewService(id string) *sat.Service {
+	cfg := p.tpl
+	cfg.StatePath = filepath.Join(p.dir, "code-"+id+".json")
+	return sat.New(cfg)
+}
+
+// NewID 生成账号 ID。
+func NewID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return "cp-" + hex.EncodeToString(b)
+}
+
+// Load 载入除主账号外的持久化账号。
+func (p *Pool) Load() error {
+	if p.dir == "" {
+		return nil
+	}
+	buf, err := os.ReadFile(p.indexPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var doc indexDoc
+	if err := json.Unmarshal(buf, &doc); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range doc.Accounts {
+		if e.ID == "" || e.ID == "primary" {
+			continue
+		}
+		file := e.StateFile
+		if file == "" {
+			file = "code-" + e.ID + ".json"
+		}
+		cfg := p.tpl
+		cfg.StatePath = filepath.Join(p.dir, file)
+		svc := sat.New(cfg)
+		if err := svc.Load(); err != nil {
+			p.logf("[codepool] 载入账号 %s 失败: %v", e.ID, err)
+		}
+		created, _ := time.Parse(time.RFC3339, e.CreatedAt)
+		p.accounts = append(p.accounts, &Account{
+			ID: e.ID, Label: e.Label, Enabled: e.Enabled, CreatedAt: created,
+			svc: svc, stateFile: file,
+		})
+	}
+	return nil
+}
+
+func (p *Pool) saveLocked() error {
+	if p.dir == "" {
+		return nil
+	}
+	doc := indexDoc{Version: 1}
+	for _, a := range p.accounts {
+		if a.Primary {
+			continue
+		}
+		doc.Accounts = append(doc.Accounts, indexEntry{
+			ID: a.ID, Label: a.Label, Enabled: a.Enabled,
+			CreatedAt: a.CreatedAt.Format(time.RFC3339), StateFile: a.stateFile,
+		})
+	}
+	buf, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	_ = os.MkdirAll(p.dir, 0o750)
+	return os.WriteFile(p.indexPath(), append(buf, '\n'), 0o600)
+}
+
+// Add 新增一个账号（svc 应已通过 ImportDeviceTokens 写入了凭证）。
+func (p *Pool) Add(label string, svc Provider) (*View, error) {
+	if svc == nil {
+		return nil, fmt.Errorf("codepool: svc 为空")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	id := NewID()
+	file := ""
+	if rs, ok := svc.(*sat.Service); ok && p.dir != "" {
+		file = "code-" + id + ".json"
+		// 把 state 落盘到独立文件：先让调用方用的 sat.Service 指向它
+		rs.SetStatePath(filepath.Join(p.dir, file))
+		_ = rs.Save()
+	}
+	a := &Account{ID: id, Label: strings.TrimSpace(label), Enabled: true, CreatedAt: time.Now(), svc: svc, stateFile: file}
+	p.accounts = append(p.accounts, a)
+	if err := p.saveLocked(); err != nil {
+		return nil, err
+	}
+	v := p.viewOf(a, time.Now())
+	return &v, nil
+}
+
+// AddNew 新建账号：生成 ID、建独立 state 的 sat.Service，并用 seed 灌入凭证（如设备授权 token）。
+func (p *Pool) AddNew(label string, seed func(*sat.Service) error) (*View, error) {
+	id := NewID()
+	// 模板里放一份可用的 sat.Config（来自主账号构造时的 tpl），复制 StatePath。
+	cfg := p.tpl
+	file := ""
+	if p.dir != "" {
+		file = "code-" + id + ".json"
+		cfg.StatePath = filepath.Join(p.dir, file)
+	}
+	svc := sat.New(cfg)
+	if seed != nil {
+		if err := seed(svc); err != nil {
+			return nil, err
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := &Account{ID: id, Label: strings.TrimSpace(label), Enabled: true, CreatedAt: time.Now(), svc: svc, stateFile: file}
+	p.accounts = append(p.accounts, a)
+	if err := p.saveLocked(); err != nil {
+		return nil, err
+	}
+	v := p.viewOf(a, time.Now())
+	return &v, nil
+}
+
+// Remove 删除账号（主账号不可删）。
+func (p *Pool) Remove(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, a := range p.accounts {
+		if a.ID == id && !a.Primary {
+			if a.stateFile != "" && p.dir != "" {
+				_ = os.Remove(filepath.Join(p.dir, a.stateFile))
+			}
+			p.accounts = append(p.accounts[:i], p.accounts[i+1:]...)
+			_ = p.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
+// SetEnabled 启停。
+func (p *Pool) SetEnabled(id string, on bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.ID == id {
+			a.Enabled = on
+			_ = p.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
+// SetLabel 改名。
+func (p *Pool) SetLabel(id, label string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.ID == id {
+			a.Label = strings.TrimSpace(label)
+			_ = p.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
+// ResetCooldown 清冷却与错误。
+func (p *Pool) ResetCooldown(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.ID == id {
+			a.CooldownUntil = time.Time{}
+			a.LastError = ""
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool) viewOf(a *Account, now time.Time) View {
+	v := View{
+		ID: a.ID, Label: a.Label, Enabled: a.Enabled, Primary: a.Primary,
+		Requests: a.Requests, Errors: a.Errors, LastError: a.LastError,
+		Cooling: now.Before(a.CooldownUntil),
+	}
+	if !a.CreatedAt.IsZero() {
+		v.CreatedAt = a.CreatedAt.Format(time.RFC3339)
+	}
+	if !a.LastUsedAt.IsZero() {
+		v.LastUsedAt = a.LastUsedAt.Format(time.RFC3339)
+	}
+	if v.Cooling {
+		v.CooldownUntil = a.CooldownUntil.Format(time.RFC3339)
+	}
+	if a.svc != nil {
+		st := a.svc.Status()
+		v.LoggedIn = a.svc.LoggedIn()
+		if b, ok := st["access_token_expired"].(bool); ok {
+			v.AccessExpired = b
+		}
+		if s, ok := st["access_token_expires_at"].(string); ok {
+			v.ExpiresAt = s
+		}
+		if m, ok := st["lease"].(map[string]any); ok && len(m) > 0 {
+			v.HasLease = true
+		}
+	}
+	return v
+}
+
+// List 全部账号视图（含主账号）。
+func (p *Pool) List() []View {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	out := make([]View, 0, len(p.accounts))
+	for _, a := range p.accounts {
+		out = append(out, p.viewOf(a, now))
+	}
+	return out
+}
+
+// Stats 概览。
+func (p *Pool) Stats() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	var enabled, loggedIn, cooling int
+	var req int64
+	for _, a := range p.accounts {
+		if a.Enabled {
+			enabled++
+		}
+		if a.svc != nil && a.svc.LoggedIn() {
+			loggedIn++
+		}
+		if now.Before(a.CooldownUntil) {
+			cooling++
+		}
+		req += a.Requests
+	}
+	return map[string]any{"total": len(p.accounts), "enabled": enabled, "logged_in": loggedIn, "cooling": cooling, "requests": req}
+}
+
+// LoggedIn 是否有任一生效账号已登录（引擎入口检查用）。
+func (p *Pool) LoggedIn() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.Enabled && a.svc != nil && a.svc.LoggedIn() {
+			return true
+		}
+	}
+	return false
+}
+
+// pickLocked 轮询选一个可用账号（启用、已登录、未冷却）。
+func (p *Pool) pickLocked(now time.Time) *Account {
+	n := len(p.accounts)
+	for i := 0; i < n; i++ {
+		idx := (p.cursor + i) % n
+		a := p.accounts[idx]
+		if !a.Enabled || a.svc == nil || !a.svc.LoggedIn() || now.Before(a.CooldownUntil) {
+			continue
+		}
+		p.cursor = (idx + 1) % n
+		return a
+	}
+	return nil
+}
+
+func (p *Pool) markResult(a *Account, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err == nil {
+		a.Requests++
+		a.LastUsedAt = time.Now()
+		a.LastError = ""
+		return
+	}
+	a.Errors++
+	a.LastError = err.Error()
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "quota_exhausted") || strings.Contains(msg, "402"):
+		a.CooldownUntil = time.Now().Add(10 * time.Minute)
+	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
+		a.CooldownUntil = time.Now().Add(60 * time.Second)
+	default:
+		a.CooldownUntil = time.Now().Add(30 * time.Second)
+	}
+	p.logf("[codepool] 账号 %s(%s) 失败，冷却至 %s: %v", a.Label, a.ID, a.CooldownUntil.Format("15:04:05"), err)
+}
+
+// SAT 从池里取 SAT；失败自动换下一个账号。
+func (p *Pool) SAT(ctx context.Context) (string, error) {
+	tok, _, err := p.SATExpiring(ctx)
+	return tok, err
+}
+
+// SATExpiring 从池里取 SAT 与到期时间（unix 毫秒）。逐个尝试，失败账号冷却并继续。
+func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
+	var lastErr error
+	tried := map[string]bool{}
+	for {
+		p.mu.Lock()
+		now := time.Now()
+		var cand *Account
+		for _, a := range p.accounts {
+			if tried[a.ID] || !a.Enabled || a.svc == nil || !a.svc.LoggedIn() || now.Before(a.CooldownUntil) {
+				continue
+			}
+			cand = a
+			break
+		}
+		p.mu.Unlock()
+		if cand == nil {
+			break
+		}
+		tried[cand.ID] = true
+		tok, exp, err := cand.svc.SATExpiring(ctx)
+		p.markResult(cand, err)
+		if err == nil {
+			return tok, exp, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return "", 0, fmt.Errorf("Code 池无可用账号（最后一次错误: %w）", lastErr)
+	}
+	return "", 0, errors.New("Code 池无可用账号（未登录 / 已禁用 / 全部冷却）")
+}

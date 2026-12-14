@@ -298,6 +298,9 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="8" cy="5" rx="4.7" ry="2.1"/><path d="M3.3 5v3.3c0 1.2 2.1 2.1 4.7 2.1s4.7-.9 4.7-2.1V5"/><path d="M3.3 8.3v3.3c0 1.2 2.1 2.1 4.7 2.1s4.7-.9 4.7-2.1V8.3"/></svg>
         套餐</a></li>
       <li class="nav-h">工具</li>
+      <li class="nav-i"><a href="#codes" data-view="codes">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5h12M2 8h12M2 11.5h8"/><circle cx="13" cy="11.5" r="1.3"/></svg>
+        Code 池</a></li>
       <li class="nav-i"><a href="#sat" data-view="sat">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.9l5.2 2.9v6.3L8 14.1 2.8 11.1V4.8z"/><path d="M2.8 4.8L8 7.7l5.2-2.9M8 7.7v6.4"/></svg>
         SAT 通道</a></li>
@@ -582,6 +585,26 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
     </section>
 
     <!-- ── SAT 通道 ───────────────────────────────────────────────── -->
+    <section class="view" id="view-codes" hidden>
+      <div class="stats" id="cpStats"></div>
+      <div class="box">
+        <header>
+          <h3>Code 池 <span class="hint">多账号 SAT 凭证 · /code 与 /code/v1 自动轮换，401/402 冷却换号</span></h3>
+          <div class="grow"></div>
+          <button class="xs" id="cpRefresh">刷新</button>
+          <button class="xs primary" id="cpNew">添加账号</button>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th>名称</th><th>已登录</th><th>租约</th><th>状态</th><th>请求</th><th>错误</th><th>最近使用</th><th>到期</th><th class="c-acts">操作</th>
+            </tr></thead>
+            <tbody id="cpRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section class="view" id="view-sat" hidden>
       <div class="stats" id="satStats"></div>
       <div class="box">

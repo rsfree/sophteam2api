@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/mcp"
-	"github.com/rsfree/sophteam2api/internal/sat"
 )
 
 // Config 引擎运行参数。
@@ -37,8 +36,16 @@ type Config struct {
 	// DisableTools 禁用引擎内置工具（--tools ""），纯聊天场景可显著降延迟。
 	DisableTools bool
 	Timeout      time.Duration
-	SAT          *sat.Service
+	SAT          SATProvider
 	Logf         func(string, ...any)
+}
+
+// SATProvider 是引擎取 SAT 令牌的最小接口：*sat.Service（单账号）与
+// *codepool.Pool（多账号 Code 池）都实现它。
+type SATProvider interface {
+	LoggedIn() bool
+	SAT(ctx context.Context) (string, error)
+	SATExpiring(ctx context.Context) (string, int64, error)
 }
 
 // Runner 负责拉起引擎并转发事件流。

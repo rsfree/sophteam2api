@@ -12,6 +12,7 @@ import (
 
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/codepool"
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
@@ -50,6 +51,8 @@ type Server struct {
 	Keys *clientkeys.Store
 	// SMS 接码平台客户端（豪猪）；nil 或未配置时 sms 接口返回 503。
 	SMS *sms.Client
+	// CodePool 多账号 Code 池（/code 与 /code/v1 的 SAT 来源）。
+	CodePool *codepool.Pool
 	// InviteToken / SophteamBase：一键接入后自动兑换 Sophteam 联系人邀请（可选）。
 	InviteToken  string
 	SophteamBase string

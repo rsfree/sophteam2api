@@ -145,6 +145,13 @@ func New(cfg Config) *Service {
 	return &Service{cfg: cfg}
 }
 
+// SetStatePath 改写 state 落盘路径（codepool 为每个账号分配独立 state 文件时用）。
+func (s *Service) SetStatePath(path string) {
+	s.mu.Lock()
+	s.cfg.StatePath = path
+	s.mu.Unlock()
+}
+
 // RelayBase 推理侧基址。
 func (s *Service) RelayBase() string { return s.cfg.RelayBase }
 

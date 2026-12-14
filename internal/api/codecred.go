@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/rsfree/sophteam2api/internal/sat"
 )
 
 // registerCodeCredential 挂载「code 凭证」独立接口（与号池接入解耦）。
@@ -15,6 +17,152 @@ import (
 // 输出是 Code 池的 access/refresh（SOPHTEAM_CODE 额度）。save=true 才写入 SAT。
 func (s *Server) registerCodeCredential(mux *http.ServeMux, p string) {
 	mux.HandleFunc("POST "+p+"/code/credential", s.codeCredential)
+	mux.HandleFunc("GET "+p+"/code/accounts", s.codeAccounts)
+	mux.HandleFunc("POST "+p+"/code/accounts", s.codeAccountAdd)
+	mux.HandleFunc("PATCH "+p+"/code/accounts/{id}", s.codeAccountPatch)
+	mux.HandleFunc("DELETE "+p+"/code/accounts/{id}", s.codeAccountDelete)
+	mux.HandleFunc("POST "+p+"/code/accounts/{id}/reset", s.codeAccountReset)
+}
+
+func (s *Server) codePoolGuard(w http.ResponseWriter, r *http.Request) bool {
+	if !s.authorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
+		return false
+	}
+	if s.CodePool == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Code 池未启用"})
+		return false
+	}
+	return true
+}
+
+// codeAccounts 列出 Code 池账号（主账号 + 新增账号）。
+func (s *Server) codeAccounts(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"accounts": s.CodePool.List(),
+		"stats":    s.CodePool.Stats(),
+	})
+}
+
+// codeAccountAdd 用 Web 会话换一份 code 凭证并加入 Code 池（不覆盖主 SAT 登录）。
+func (s *Server) codeAccountAdd(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	if s.Onboard == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "onboard 客户端未启用"})
+		return
+	}
+	var req struct {
+		AccessToken string `json:"access_token"`
+		Label       string `json:"label"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	tok := strings.TrimSpace(req.AccessToken)
+	if tok == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺 access_token：先登录官网，把 Web 会话粘进来"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	cred, err := s.bootstrapCodeCredential(ctx, tok)
+	if err != nil {
+		status, code, msg, rid := onboardError(err)
+		body := map[string]any{"ok": false, "error": msg}
+		if code != "" {
+			body["code"] = code
+		}
+		if rid != "" {
+			body["request_id"] = rid
+		}
+		if status != 0 {
+			body["upstream"] = status
+		}
+		if status == http.StatusForbidden {
+			body["hint"] = "会话不在「近期认证」窗口（或已过期）：重新走一次手机号 + 验证码登录后再试"
+		}
+		writeJSON(w, httpStatusFor(err), body)
+		return
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = "code-" + tailOf(cred.AccessToken, 4)
+	}
+	view, aerr := s.CodePool.AddNew(label, func(sv *sat.Service) error {
+		return sv.ImportDeviceTokens(cred.AccessToken, cred.RefreshToken, cred.ExpiresAt)
+	})
+	if aerr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": aerr.Error()})
+		return
+	}
+	log.Printf("[code-pool] 新增账号 %s label=%s", view.ID, view.Label)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": view})
+}
+
+func (s *Server) codeAccountPatch(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	var req struct {
+		Label   *string `json:"label"`
+		Enabled *bool   `json:"enabled"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req)
+	id := r.PathValue("id")
+	okAny := false
+	if req.Enabled != nil {
+		if !s.CodePool.SetEnabled(id, *req.Enabled) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+			return
+		}
+		okAny = true
+	}
+	if req.Label != nil {
+		if !s.CodePool.SetLabel(id, *req.Label) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+			return
+		}
+		okAny = true
+	}
+	if !okAny {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "没有要修改的字段"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) codeAccountDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "primary" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "主账号不可删除（可在 SAT 通道页操作或禁用）"})
+		return
+	}
+	if !s.CodePool.Remove(id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) codeAccountReset(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	if !s.CodePool.ResetCooldown(r.PathValue("id")) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) codeCredential(w http.ResponseWriter, r *http.Request) {

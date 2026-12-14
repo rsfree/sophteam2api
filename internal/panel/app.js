@@ -207,7 +207,8 @@ const VIEWS = {
   logs:     { ttl: '请求日志', meta: '三种调用方式 · /v1 号池 · /code 池 · /sat 直连', action: '刷新' },
   billing:  { ttl: '账单与用量', meta: '平台侧只读 · 余额与五维用量', action: '查询用量' },
   plan:     { ttl: '套餐', meta: 'Coding Plan · credits 与每日消耗', action: '刷新' },
-  sat:      { ttl: 'SAT 通道', meta: '设备授权 → 租约 → SAT', action: '申请设备码' },
+  codes:    { ttl: 'Code 池', meta: '多账号 SAT 凭证 · /code 与 /code/v1 轮换，失败自动冷却换号', action: '添加账号' },
+  sat:      { ttl: 'SAT 通道', meta: '设备授权 → 租约 → SAT（主账号）', action: '申请设备码' },
   code:     { ttl: 'SophCode', meta: '官方编码引擎 · 服务账号凭证', action: '打开客户端' },
 };
 
@@ -241,6 +242,7 @@ async function loadView(v, force) {
     else if (v === 'logs') await loadLogs();
     else if (v === 'billing') await loadBilling(true);
     else if (v === 'plan') await loadPlan();
+    else if (v === 'codes') await loadCodePool();
     else if (v === 'sat') await loadSAT();
     else if (v === 'code') await loadCode();
     setConn(true);
@@ -1340,6 +1342,95 @@ async function loadCodeModels() {
   }
 }
 
+/* ── Code 池（多账号 SAT 凭证） ──────────────────────────────────── */
+let cpData = null;
+
+async function loadCodePool() {
+  cpData = await api('/code/accounts', { quiet: true });
+  const st = cpData.stats || {};
+  $('cpStats').innerHTML = [
+    ['账号', fmt(st.total)], ['启用', fmt(st.enabled)],
+    ['已登录', fmt(st.logged_in), st.logged_in ? 'good' : 'warn'],
+    ['冷却', fmt(st.cooling), st.cooling ? 'warn' : ''],
+    ['累计请求', fmt(st.requests)],
+  ].map(([k, v, cls]) =>
+    `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+  renderCodePoolRows();
+}
+
+function renderCodePoolRows() {
+  const rows = (cpData && cpData.accounts) || [];
+  $('cpRows').innerHTML = rows.map(a => `<tr class="${a.enabled ? '' : 'off'}">
+    <td><div class="nm">${esc(a.label || a.id)}${a.primary ? ' <span class="tag mute">主账号</span>' : ''}</div>
+      <div class="id mono" style="font-size:11px">${esc(a.id)}${a.last_error ? ' · ' + esc(String(a.last_error).slice(0, 60)) : ''}</div></td>
+    <td>${a.logged_in ? '<span class="tag ok">已登录</span>' : '<span class="tag bad">未登录</span>'}</td>
+    <td>${a.has_lease ? '<span class="tag ok">有</span>' : '<span class="tag mute">无</span>'}</td>
+    <td>${!a.enabled ? '<span class="tag mute">已禁用</span>' : (a.cooling ? '<span class="tag warn">冷却至 ' + esc(fmtTime(a.cooldown_until)) + '</span>' : '<span class="tag ok">可用</span>')}</td>
+    <td class="num">${fmt(a.requests)}</td>
+    <td class="num">${fmt(a.errors)}</td>
+    <td class="sub" style="font-size:11.5px">${a.last_used_at ? esc(fmtTime(a.last_used_at)) : '-'}</td>
+    <td class="sub" style="font-size:11.5px">${a.expires_at ? esc(fmtTime(a.expires_at)) : '-'}</td>
+    <td class="c-acts"><div class="acts">
+      <button data-cpact="toggle" data-id="${esc(a.id)}" data-on="${a.enabled ? '0' : '1'}">${a.enabled ? '禁用' : '启用'}</button>
+      <button data-cpact="reset" data-id="${esc(a.id)}">清冷却</button>
+      ${a.primary ? '' : `<button class="danger" data-cpact="del" data-id="${esc(a.id)}">删除</button>`}
+    </div></td>
+  </tr>`).join('') || '<tr><td colspan="9"><div class="empty"><div class="big">Code 池为空</div>点右上「添加账号」用 Web 会话换一份 code 凭证入池</div></td></tr>';
+  $('cpRows').querySelectorAll('[data-cpact]').forEach(b => {
+    b.onclick = () => codePoolAction(b.dataset.cpact, b.dataset.id, b.dataset.on === '1');
+  });
+}
+
+async function codePoolAction(act, id, on) {
+  try {
+    if (act === 'toggle') {
+      await api('/code/accounts/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled: on }) });
+    } else if (act === 'reset') {
+      await api('/code/accounts/' + encodeURIComponent(id) + '/reset', { method: 'POST' });
+    } else if (act === 'del') {
+      if (!confirm('从 Code 池删除该账号？')) return;
+      await api('/code/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
+    }
+    await loadCodePool();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || '操作失败', 'err');
+  }
+}
+
+function openAddCodeAccount() {
+  openDlg('添加 Code 池账号', '粘贴该账号的 Web 会话（access_token，或整段 cookie / authorized-token JSON）→ 服务端自动走设备授权换 code 凭证并加入 Code 池（不覆盖主账号 SAT）。',
+    '<label class="fld"><span class="lb">名称</span><input id="cpLabel" placeholder="例如 用户5314"></label>' +
+    '<label class="fld"><span class="lb">Web 会话 / cookie</span><textarea id="cpToken" rows="3" placeholder="eyJ…  或  authorized-token={…} 整段 cookie"></textarea></label>' +
+    '<div class="state" id="cpState"></div>',
+    '<div class="grow"></div><button data-close>取消</button><button class="primary" id="cpGo">生成并入池</button>');
+  const say = (cls, t) => { const el = $('cpState'); if (!el) return; el.className = 'state' + (cls ? ' ' + cls : ''); el.textContent = t || ''; };
+  $('cpGo').onclick = async () => {
+    let raw = ($('cpToken').value || '').trim();
+    if (!raw) { say('err', '先粘贴会话'); return; }
+    // 允许直接贴整段 cookie / authorized-token JSON：自动抠出 accessToken
+    if (raw.includes('authorized-token=')) {
+      const m = raw.match(/authorized-token=([^;]+)/);
+      if (m) { try { raw = decodeURIComponent(m[1]); } catch (_) {} }
+    }
+    let token = raw;
+    if (raw.startsWith('{')) {
+      try { const d = JSON.parse(raw); token = d.accessToken || d.access_token || d.token || raw; } catch (_) {}
+    }
+    $('cpGo').disabled = true; say('', '申请设备码 → 会话确认 → 兑换凭证…');
+    try {
+      const r = await api('/code/accounts', { method: 'POST', body: JSON.stringify({ access_token: token, label: ($('cpLabel').value || '').trim() }), timeoutMs: 90000 });
+      say('ok', '已入池：' + ((r.account && r.account.label) || '') + '（' + ((r.account && r.account.id) || '') + '）');
+      await loadCodePool();
+      setTimeout(closeDlg, 900);
+    } catch (e) {
+      if (e.status !== 401) {
+        const d = e.data || {};
+        say('err', (e.message || '入池失败') + (d.upstream ? '（上游 HTTP ' + d.upstream + '）' : '') + (d.hint ? ' · ' + d.hint : ''));
+      }
+    } finally { if ($('cpGo')) $('cpGo').disabled = false; }
+  };
+}
+
 /* ── code 凭证（SAT 通道页，独立于号池接入） ─────────────────────── */
 async function genCodeCred() {
   const tok = ($('cctToken').value || '').trim();
@@ -1584,6 +1675,7 @@ function topAction() {
   else if (view === 'sessions') { $('ssText').focus(); $('ssText').scrollIntoView({ block: 'center' }); }
   else if (view === 'billing') loadUsage();
   else if (view === 'plan') loadPlan();
+  else if (view === 'codes') openAddCodeAccount();
   else if (view === 'sat') satStartDevice();
   else if (view === 'code') window.open('/code', '_blank', 'noopener');
 }
@@ -1617,6 +1709,8 @@ function bind() {
   };
   $('accQ').oninput = e => { accQ = e.target.value.trim(); renderAccTable(); };
   if ($('cctGo')) $('cctGo').onclick = genCodeCred;
+  $('cpNew').onclick = openAddCodeAccount;
+  $('cpRefresh').onclick = () => loadCodePool().catch(() => {});
   $('ckNew').onclick = openCreateKey;
   $('ckRefresh').onclick = () => loadKeys().catch(() => {});
   $('lgQ').oninput = e => { logsQ = e.target.value.trim(); renderLogTable(); };

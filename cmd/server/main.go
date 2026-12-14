@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/api"
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/codepool"
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
@@ -200,6 +202,20 @@ func main() {
 	if err := satSvc.Load(); err != nil {
 		log.Printf("[sat] 读取状态失败: %v", err)
 	}
+	// Code 池：主账号 = 现有 satSvc（data/sat.json），其余账号各自独立 state 文件。
+	codePool := codepool.New(filepath.Dir(cfg.SATState), sat.Config{
+		APIBase:       cfg.SATAPIBase,
+		RelayBase:     cfg.SATRelay,
+		Workspace:     cfg.SATWork,
+		ClientVersion: cfg.SATVersion,
+		HTTP:          &http.Client{Timeout: 60 * time.Second},
+		Logf:          log.Printf,
+	}, satSvc, "")
+	codePool.SetLogf(log.Printf)
+	if err := codePool.Load(); err != nil {
+		log.Printf("[codepool] 载入账号索引失败: %v", err)
+	}
+
 	satProxy := sat.NewProxy(satSvc, cfg.LocalKey, cfg.Allowlist, cfg.Timeout)
 	satProxy.Logf = log.Printf
 	satProxy.ReqLog = reqLog
@@ -215,7 +231,7 @@ func main() {
 		SystemPrompt:      cfg.CodeSystemPrompt,
 		DisableTools:      cfg.CodeDisableTools,
 		Timeout:           cfg.CodeTimeout,
-		SAT:               satSvc,
+		SAT:               codePool,
 		Logf:              log.Printf,
 	})
 
@@ -231,6 +247,7 @@ func main() {
 		Sessions:   sessionStore,
 		TeamClient: teamClient,
 		SAT:        satSvc,
+		CodePool:   codePool,
 		Code:       codeRunner,
 		Onboard:    onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
 		ReqLog:     reqLog,
