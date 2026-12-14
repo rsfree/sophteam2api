@@ -226,6 +226,7 @@ func main() {
 		Code:              codeRunner,
 		Onboard:           onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
 		ReqLog:            reqLog,
+		Keys:              keyStore,
 		CodeAllowLocalKey: cfg.CodeAllowLocalKey,
 		Chat: api.ChatPolicy{
 			WorkRoot:   cfg.ChatWorkRoot,
