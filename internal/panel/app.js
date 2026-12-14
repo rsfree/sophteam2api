@@ -441,7 +441,7 @@ function openAddAccount() {
 
 /* ── 一键接入 ─────────────────────────────────────────────────────── */
 function openOnboard() {
-  openDlg('一键接入', '会话 → 组织 → 项目 → 明文密钥 → 入池。手机号验证码需先在 sophnet 官网登录页点「获取验证码」（发码有阿里云智能验证，服务端不能代发）。',
+  openDlg('一键接入', '会话 → 组织 → 项目 → 明文密钥 → 入池。**未注册手机号会直接注册**，并在没有组织/项目时自动创建个人团队与项目。验证码需先在 sophnet 官网登录页点「获取验证码」（发码有阿里云智能验证，服务端不能代发）。',
     '<div class="grid2">' +
     '<label class="fld"><span class="lb">手机号</span><input id="obPhone" placeholder="短信验证码登录（验证码即注册）" inputmode="numeric" autocomplete="off"></label>' +
     '<label class="fld"><span class="lb">短信验证码</span><input id="obCode" placeholder="官网登录页收码后填入" inputmode="numeric" autocomplete="off"></label>' +

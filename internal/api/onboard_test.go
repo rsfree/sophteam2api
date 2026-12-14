@@ -159,7 +159,9 @@ func TestOnboardNoOrg(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	})
-	rec := h.post(t, `{"phone":"13800000000","code":"123456"}`)
+	// 显式关闭自动建组织：应维持旧的 409 no_org 语义（自动创建由
+	// TestOnboardRegistersNewAccount 覆盖）
+	rec := h.post(t, `{"phone":"13800000000","code":"123456","create_org":false}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}

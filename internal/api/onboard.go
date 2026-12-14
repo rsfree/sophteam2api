@@ -23,19 +23,24 @@ func (s *Server) registerOnboard(mux *http.ServeMux, p string) {
 }
 
 type onboardRequest struct {
-	Phone        string `json:"phone"`
-	Code         string `json:"code"`
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	OrgID        string `json:"org_id"`
-	ProjectID    string `json:"project_id"`
-	Label        string `json:"label"`
-	KeyName      string `json:"key_name"`
-	AddToPool    *bool  `json:"add_to_pool"`
-	WithPlanKeys *bool  `json:"with_plan_keys"`
-	WithCode     *bool  `json:"with_code"`
-	SaveCode     bool   `json:"save_code"`
-	SaveSession  bool   `json:"save_session"`
+	Phone         string `json:"phone"`
+	Code          string `json:"code"`
+	AccessToken   string `json:"access_token"`
+	RefreshToken  string `json:"refresh_token"`
+	OrgID         string `json:"org_id"`
+	ProjectID     string `json:"project_id"`
+	Label         string `json:"label"`
+	KeyName       string `json:"key_name"`
+	AddToPool     *bool  `json:"add_to_pool"`
+	WithPlanKeys  *bool  `json:"with_plan_keys"`
+	WithCode      *bool  `json:"with_code"`
+	CreateOrg     *bool  `json:"create_org"`
+	OrgName       string `json:"org_name"`
+	OrgCode       string `json:"org_code"`
+	CreateProject *bool  `json:"create_project"`
+	ProjectName   string `json:"project_name"`
+	SaveCode      bool   `json:"save_code"`
+	SaveSession   bool   `json:"save_session"`
 }
 
 // onboardAccount 一次调用取齐：会话 → 组织 → 项目 → 明文密钥 → 余额/套餐。
@@ -150,11 +155,28 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 		out["user"] = me
 	}
 
-	// ② 组织
+	// ② 组织：全新账号（验证码登录即注册）没有任何组织时，按「注册」补齐
 	orgs, err := s.Onboard.Orgs(ctx, access)
 	if err != nil {
 		fail("org", err)
 		return
+	}
+	if len(orgs) == 0 && (req.CreateOrg == nil || *req.CreateOrg) {
+		name := strings.TrimSpace(req.OrgName)
+		if name == "" {
+			name = "sophteam-" + tailOf(phone, 4)
+		}
+		code := strings.TrimSpace(req.OrgCode)
+		if code == "" {
+			code = phone
+		}
+		created, cerr := s.Onboard.CreateOrg(ctx, access, name, code, "")
+		if cerr != nil {
+			fail("org", fmt.Errorf("账号下没有组织，自动创建也失败: %w", cerr))
+			return
+		}
+		out["org_created"] = true
+		orgs = []onboard.Org{*created}
 	}
 	org, err := pickOrg(orgs, strings.TrimSpace(req.OrgID))
 	if err != nil {
@@ -163,11 +185,24 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	out["org"] = org
 
-	// ③ 项目
+	// ③ 项目：组织下没有项目时自动建（新组织常见）
 	projects, err := s.Onboard.Projects(ctx, access, org.ID)
 	if err != nil {
 		fail("project", err)
 		return
+	}
+	if len(projects) == 0 && (req.CreateProject == nil || *req.CreateProject) {
+		name := strings.TrimSpace(req.ProjectName)
+		if name == "" {
+			name = "sophteam-project"
+		}
+		created, perr := s.Onboard.CreateProject(ctx, access, org.ID, name)
+		if perr != nil {
+			fail("project", fmt.Errorf("组织下没有项目，自动创建也失败: %w", perr))
+			return
+		}
+		out["project_created"] = true
+		projects = []onboard.Project{*created}
 	}
 	proj, err := pickProject(projects, strings.TrimSpace(req.ProjectID))
 	if err != nil {

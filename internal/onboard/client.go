@@ -399,6 +399,69 @@ func (c *Client) Orgs(ctx context.Context, token string) ([]Org, error) {
 	return out, nil
 }
 
+// CreateOrg 建组织（个人团队）。只在账号还没有任何组织时调用。
+//
+// 契约来自控制台 CreateOrganization 表单：name / unifiedCode / nickname。
+// name ≤20、unifiedCode ≤30 且唯一（个人团队实测用手机号）。
+func (c *Client) CreateOrg(ctx context.Context, token, name, code, nickname string) (*Org, error) {
+	body := map[string]any{"name": strings.TrimSpace(name), "unifiedCode": strings.TrimSpace(code)}
+	if strings.TrimSpace(nickname) != "" {
+		body["nickname"] = strings.TrimSpace(nickname)
+	}
+	_, status, err := c.do(ctx, http.MethodPost, "/api/orgs", token, nil, body)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 300 {
+		return nil, &APIError{HTTPStatus: status, Message: "建组织失败（HTTP " + strconv.Itoa(status) + "）"}
+	}
+	orgs, err := c.Orgs(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	if len(orgs) == 0 {
+		return nil, &APIError{HTTPStatus: http.StatusBadGateway, Message: "建组织返回成功，但账号下仍没有组织"}
+	}
+	for _, o := range orgs {
+		if o.Type == "individual" || o.Specific {
+			return &o, nil
+		}
+	}
+	return &orgs[0], nil
+}
+
+// CreateProject 建项目。上游路径不在前端主包内，按候选顺序探测：
+// POST /api/orgs/{id}/projects → POST /api/projects（带 orgId）。
+func (c *Client) CreateProject(ctx context.Context, token, orgID, name string) (*Project, error) {
+	name = strings.TrimSpace(name)
+	candidates := []struct {
+		path string
+		body map[string]any
+	}{
+		{"/api/orgs/" + url.PathEscape(orgID) + "/projects", map[string]any{"name": name}},
+		{"/api/projects", map[string]any{"name": name, "orgId": numOrString(orgID)}},
+	}
+	var last error
+	for _, cand := range candidates {
+		_, status, err := c.do(ctx, http.MethodPost, cand.path, token, nil, cand.body)
+		if err != nil {
+			last = err
+			continue
+		}
+		if status >= 300 {
+			last = &APIError{HTTPStatus: status, Message: "建项目失败 " + cand.path + "（HTTP " + strconv.Itoa(status) + "）"}
+			continue
+		}
+		if projs, perr := c.Projects(ctx, token, orgID); perr == nil && len(projs) > 0 {
+			return &projs[0], nil
+		}
+	}
+	if last == nil {
+		last = &APIError{HTTPStatus: http.StatusBadGateway, Message: "建项目后仍没有项目"}
+	}
+	return nil, last
+}
+
 // Projects 组织下的项目。
 func (c *Client) Projects(ctx context.Context, token, orgID string) ([]Project, error) {
 	raw, err := c.Get(ctx, token, "/api/orgs/"+url.PathEscape(orgID)+"/projects", nil)

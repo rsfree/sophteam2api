@@ -251,6 +251,12 @@ GET  /api/orgs/{orgId}/balance|token-plan/*  -> 余额 / 套餐（失败不阻�
 **返回**：`{ok, user, org, project, key:{api_key}, models_count, plan_keys:[{id, api_key, plan_code, revealed, account_id}], code:{access_token, refresh_token, expires_at, user_code, saved}, balance, plan, account, warnings[], errors{}}`。
 密钥明文只在这里出现一次；`account` 是入池后的账号视图。
 
+**注册分支**：验证码登录即注册；若新账号**没有任何组织**，流程会 `POST /api/orgs`
+（name 默认 `sophteam-<手机尾号>`、unifiedCode 用手机号）建个人团队；**组织下没有项目**时
+`POST /api/orgs/{id}/projects` 建一个（默认 `sophteam-project`）。两条都可分别用
+`create_org=false` / `create_project=false` 关掉，或用 `org_name` / `project_name` 指定名字。
+建成功后返回 `org_created` / `project_created` 标记。
+
 **套餐密钥（stkp-）一并拿走**：`GET /orgs/{id}/token-plan/keys` 列出的每一把，
 都会立刻 `POST …/keys/reveal {"apiKeyId":<数字>}` 取明文；成功则默认也入池
 （label 加 `-stkp`，`Kind=cp`）。实测**刚通过验证码登录的「近期认证」窗口内 reveal 直接 200**；
