@@ -1,0 +1,11 @@
+[Unit]
+Description=sophteam2api pull-deploy (latest GitHub Release)
+Documentation=https://github.com/rsfree/sophteam2api
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sophteam2api-deploy
+TimeoutStartSec=900
+Nice=10

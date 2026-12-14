@@ -72,7 +72,33 @@ ssh ai-prod 'docker logs -f sophteam2api-app-1'
 ssh ai-prod 'curl -s --noproxy "*" http://127.0.0.1:39430/healthz | python3 -m json.tool'
 ```
 
-## 升级
+## 升级（拉模式，自动）
 
-替换 `artifacts/sophteam2api-linux-amd64` → 改 `docker-compose.yml` 的 image tag →
-`docker compose up -d --build`。数据在 `data/`（bind mount），重建容器不丢。
+本目录自带拉模式部署器：机器只出网拉 GitHub Release，**不需要把任何 SSH 私钥交给 CI**。
+
+```bash
+# 安装/更新部署器（幂等；会立即跑一次）
+bash deploy/ai-prod/install-deploy.sh
+
+# 手动看一眼
+sophteam2api-deploy --check     # latest / current
+sophteam2api-deploy             # 有新版才装（timer 的正常行为）
+sophteam2api-deploy --force     # 同版本也重装（验证链路用）
+
+# 定时器（每 5 分钟；开机 3 分钟后首次）
+systemctl list-timers sophteam2api-deploy.timer
+tail -f /var/log/syslog | grep sophteam2api-deploy   # 或 journalctl -u sophteam2api-deploy -f
+```
+
+部署器行为（`deploy/ai-prod/deploy.sh`）：
+
+1. 取 `releases/latest` 的 tag 与 `sophteam2api-linux-amd64` 的 sha256 digest；
+2. 用 `healthz` 的 `version` 判断是否已是最新，相同直接退出（幂等）；
+3. 校验 digest → 备份当前二进制与 compose（`*.bak.<ver>.<HHMMSS>`，保留 5 份）；
+4. 替换二进制、把 compose 的 image tag 改到新版本、`docker compose up -d --build`；
+5. 轮询 `healthz` 断言版本一致，失败**自动回滚**二进制与 compose 并重建；
+6. `flock` 单飞，timer 与手动执行不会撞车。
+
+想控制节奏就 `systemctl disable --now sophteam2api-deploy.timer`，改用手动执行；
+想回滚到某个版本：`cp artifacts/sophteam2api-linux-amd64.bak.<ver>.<时间> artifacts/sophteam2api-linux-amd64`，
+把 compose 的 tag 改回去，再 `docker compose up -d --build`。数据在 `data/`（bind mount），重建容器不丢。

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check sophteam2api releases every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=sophteam2api-deploy.service
+
+[Install]
+WantedBy=timers.target
