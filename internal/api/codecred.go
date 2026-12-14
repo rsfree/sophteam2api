@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/codepool"
+	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/sat"
 )
 
@@ -102,6 +105,26 @@ func (s *Server) codeAccountAdd(w http.ResponseWriter, r *http.Request) {
 	if aerr != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": aerr.Error()})
 		return
+	}
+	// 顺手用同一条 Web 会话查一份额度快照（REWARD credits / 余额）写到账号上；
+	// 失败不影响入池——面板后续会显示实时用量（code 凭证 /me），额度快照只用于展示剩余。
+	if orgs, oerr := s.Onboard.Orgs(ctx, tok); oerr == nil {
+		if org, perr := pickOrg(orgs, ""); perr == nil {
+			pc := &platform.Client{OrgID: org.ID, Fetch: func(ctx context.Context, path string, qv url.Values) (json.RawMessage, error) {
+				return s.Onboard.Get(ctx, tok, path, qv)
+			}}
+			var q codepool.Quota
+			if pa, err := pc.PlanAccount(ctx); err == nil && pa != nil {
+				q.PlanCode, q.QuotaCredits, q.RemainCredits = pa.PlanCode, pa.QuotaCredits, pa.RemainCredits
+			}
+			if bal, err := pc.Balance(ctx); err == nil && bal != nil {
+				q.Balance, q.Gift = bal.CurrentBalance, bal.CurrentGiftBalance
+			}
+			if q.PlanCode != "" || q.Balance > 0 {
+				q.QuotaAt = time.Now().Format(time.RFC3339)
+				s.CodePool.SetQuota(view.ID, q)
+			}
+		}
 	}
 	log.Printf("[code-pool] 新增账号 %s label=%s", view.ID, view.Label)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": view})

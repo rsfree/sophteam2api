@@ -1345,11 +1345,17 @@ async function loadCodeModels() {
 
 /* ── Code 池（多账号 SAT 凭证） ──────────────────────────────────── */
 let cpData = null;
+let cpCalls = [];
 let cpTimer = null;
 
 async function loadCodePool() {
   clearTimeout(cpTimer); cpTimer = null;
-  cpData = await api('/code/accounts', { quiet: true });
+  const [acc, req] = await Promise.all([
+    api('/code/accounts', { quiet: true }),
+    api('/requests?channel=code&limit=20', { quiet: true }).catch(() => ({ entries: [] })),
+  ]);
+  cpData = acc;
+  cpCalls = (req && req.entries) || [];
   const st = cpData.stats || {};
   $('cpStats').innerHTML = [
     ['账号', fmt(st.total)], ['启用', fmt(st.enabled)],
@@ -1359,6 +1365,7 @@ async function loadCodePool() {
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
   renderCodePoolRows();
+  renderCodePoolCalls();
   renderCodePoolEvents();
   // 在「Code 池」页签上时每 8 秒自动刷新（冷却到期/换号命中会自己变）
   if (view === 'codes') cpTimer = setTimeout(() => { if (view === 'codes') loadCodePool().catch(() => {}); }, 8000);
@@ -1372,8 +1379,9 @@ function renderCodePoolRows() {
     <td>${a.logged_in ? '<span class="tag ok">已登录</span>' : '<span class="tag bad">未登录</span>'}</td>
     <td>${a.has_lease ? '<span class="tag ok">有</span>' : '<span class="tag mute">无</span>'}</td>
     <td>${!a.enabled ? '<span class="tag mute">已禁用</span>' : (a.cooling ? '<span class="tag warn">冷却至 ' + esc(fmtTime(a.cooldown_until)) + '</span>' : '<span class="tag ok">可用</span>')}</td>
-    <td class="num">${fmt(a.requests)}</td>
-    <td class="num">${fmt(a.errors)}</td>
+    <td style="font-size:12px">${quotaCell(a)}</td>
+    <td style="font-size:12px">${usageCell(a)}</td>
+    <td class="num" title="${esc(a.last_error || '')}">${fmt(a.requests)} / <span style="color:${a.errors ? 'var(--bad)' : 'inherit'}">${fmt(a.errors)}</span></td>
     <td class="sub" style="font-size:11.5px">${a.last_used_at ? esc(fmtTime(a.last_used_at)) : '-'}</td>
     <td class="sub" style="font-size:11.5px">${a.expires_at ? esc(fmtTime(a.expires_at)) : '-'}</td>
     <td class="c-acts"><div class="acts">
@@ -1381,10 +1389,51 @@ function renderCodePoolRows() {
       <button data-cpact="reset" data-id="${esc(a.id)}">清冷却</button>
       ${a.primary ? '' : `<button class="danger" data-cpact="del" data-id="${esc(a.id)}">删除</button>`}
     </div></td>
-  </tr>`).join('') || '<tr><td colspan="9"><div class="empty"><div class="big">Code 池为空</div>点右上「添加账号」用 Web 会话换一份 code 凭证入池</div></td></tr>';
+  </tr>`).join('') || '<tr><td colspan="10"><div class="empty"><div class="big">Code 池为空</div>点右上「添加账号」用 Web 会话换一份 code 凭证入池</div></td></tr>';
   $('cpRows').querySelectorAll('[data-cpact]').forEach(b => {
     b.onclick = () => codePoolAction(b.dataset.cpact, b.dataset.id, b.dataset.on === '1');
   });
+}
+
+function quotaCell(a) {
+  const parts = [];
+  if (a.quota_credits || a.remain_credits) {
+    parts.push('credits <b>' + fmtCredits(a.remain_credits) + '</b> / ' + fmtCredits(a.quota_credits) + (a.plan_code ? ' <span class="tag mute">' + esc(a.plan_code) + '</span>' : ''));
+  }
+  if (a.balance != null && (a.balance || a.gift)) {
+    parts.push('余额 ¥' + money(a.balance) + (a.gift ? '（赠金 ¥' + money(a.gift) + '）' : ''));
+  }
+  if (!parts.length) return '<span class="sub">-</span>';
+  return parts.join('<br>') + (a.quota_at ? '<div class="sub" style="font-size:11px">快照 ' + esc(fmtTime(a.quota_at)) + '</div>' : '');
+}
+
+function usageCell(a) {
+  if (!a.daily_limit && !a.monthly_limit) {
+    return a.quota_error ? '<span class="sub" title="' + esc(a.quota_error) + '">查询失败</span>' : '<span class="sub">-</span>';
+  }
+  const daily = fmt(a.daily_used) + ' / ' + fmt(a.daily_limit);
+  const monthly = fmt(a.monthly_used) + ' / ' + fmt(a.monthly_limit);
+  const warn = a.daily_limit && a.daily_used >= a.daily_limit ? 'warn' : '';
+  return '今日 ' + (warn ? '<span class="tag ' + warn + '">' + daily + '</span>' : daily) + '<br>本月 ' + monthly;
+}
+
+function renderCodePoolCalls() {
+  const box = $('cpCalls');
+  if (!box) return;
+  box.innerHTML = cpCalls.length
+    ? cpCalls.map(e => {
+        const tok = (e.prompt_tokens || 0) + (e.output_tokens || 0);
+        return `<tr>
+          <td class="mono" style="font-size:11.5px;white-space:nowrap">${esc(fmtTime(e.at))}</td>
+          <td>${esc(e.model || '-')}</td>
+          <td class="num">${esc(String(e.status || '-'))}</td>
+          <td class="num">${fmt(e.latency_ms)}ms</td>
+          <td class="num">${tok ? fmt(tok) : '-'}</td>
+          <td class="num">${e.credits ? fmtCredits(e.credits) : '-'}</td>
+          <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.error || '')}">${e.error ? esc(e.error) : '-'}</td>
+        </tr>`;
+      }).join('')
+    : '<tr><td colspan="7"><div class="empty">暂无 Code 调用记录（重启后日志清空，发一次 /code/v1 试试）</div></td></tr>';
 }
 
 function renderCodePoolEvents() {

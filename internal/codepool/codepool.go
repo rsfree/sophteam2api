@@ -50,6 +50,18 @@ type Account struct {
 	svc Provider
 	// 仅非主账号持久化到索引
 	stateFile string
+	quota     Quota
+	quotaMu   sync.RWMutex
+}
+
+// Quota 账号额度快照（来自 Web 会话：REWARD credits / 余额）+ 实时用量（code token 的 /me）。
+type Quota struct {
+	PlanCode      string  `json:"plan_code,omitempty"`
+	QuotaCredits  float64 `json:"quota_credits,omitempty"`
+	RemainCredits float64 `json:"remain_credits,omitempty"`
+	Balance       float64 `json:"balance,omitempty"`
+	Gift          float64 `json:"gift,omitempty"`
+	QuotaAt       string  `json:"quota_at,omitempty"`
 }
 
 // Pool Code 池。
@@ -119,6 +131,18 @@ type View struct {
 	Cooling       bool   `json:"cooling"`
 	LastError     string `json:"last_error,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
+	// 额度快照 + 实时用量
+	PlanCode      string  `json:"plan_code,omitempty"`
+	QuotaCredits  float64 `json:"quota_credits,omitempty"`
+	RemainCredits float64 `json:"remain_credits,omitempty"`
+	Balance       float64 `json:"balance,omitempty"`
+	Gift          float64 `json:"gift,omitempty"`
+	QuotaAt       string  `json:"quota_at,omitempty"`
+	DailyUsed     int     `json:"daily_used"`
+	DailyLimit    int     `json:"daily_limit"`
+	MonthlyUsed   int     `json:"monthly_used"`
+	MonthlyLimit  int     `json:"monthly_limit"`
+	QuotaError    string  `json:"quota_error,omitempty"`
 }
 
 type indexEntry struct {
@@ -256,6 +280,7 @@ func (p *Pool) Add(label string, svc Provider) (*View, error) {
 	if err := p.saveLocked(); err != nil {
 		return nil, err
 	}
+	p.record("info", "add", a, "账号加入 Code 池（"+a.ID+"）")
 	v := p.viewOf(a, time.Now())
 	return &v, nil
 }
@@ -354,6 +379,24 @@ func (p *Pool) ResetCooldown(id string) bool {
 	return false
 }
 
+// SetQuota 记录账号的额度快照（加账号时用 Web 会话查到后写入）。
+func (p *Pool) SetQuota(id string, q Quota) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.ID == id {
+			if q.QuotaAt == "" {
+				q.QuotaAt = time.Now().Format(time.RFC3339)
+			}
+			a.quotaMu.Lock()
+			a.quota = q
+			a.quotaMu.Unlock()
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Pool) viewOf(a *Account, now time.Time) View {
 	v := View{
 		ID: a.ID, Label: a.Label, Enabled: a.Enabled, Primary: a.Primary,
@@ -369,6 +412,10 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 	if v.Cooling {
 		v.CooldownUntil = a.CooldownUntil.Format(time.RFC3339)
 	}
+	a.quotaMu.RLock()
+	q := a.quota
+	a.quotaMu.RUnlock()
+	v.PlanCode, v.QuotaCredits, v.RemainCredits, v.Balance, v.Gift, v.QuotaAt = q.PlanCode, q.QuotaCredits, q.RemainCredits, q.Balance, q.Gift, q.QuotaAt
 	if a.svc != nil {
 		st := a.svc.Status()
 		v.LoggedIn = a.svc.LoggedIn()
@@ -385,16 +432,50 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 	return v
 }
 
-// List 全部账号视图（含主账号）。
+// List 全部账号视图（含主账号）。顺带用 code 凭证查 /me 的实时用量（失败只记 quota_error）。
 func (p *Pool) List() []View {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := time.Now()
-	out := make([]View, 0, len(p.accounts))
-	for _, a := range p.accounts {
+	accts := append([]*Account(nil), p.accounts...)
+	out := make([]View, 0, len(accts))
+	for _, a := range accts {
 		out = append(out, p.viewOf(a, now))
 	}
+	p.mu.Unlock()
+
+	type usageProv interface {
+		Usage(ctx context.Context) (map[string]any, error)
+	}
+	for i, a := range accts {
+		up, ok := a.svc.(usageProv)
+		if !ok || a.svc == nil || !a.svc.LoggedIn() {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		u, err := up.Usage(ctx)
+		cancel()
+		if err != nil {
+			out[i].QuotaError = err.Error()
+			continue
+		}
+		out[i].DailyUsed = anyInt(u["dailyUsed"])
+		out[i].DailyLimit = anyInt(u["dailyLimit"])
+		out[i].MonthlyUsed = anyInt(u["monthlyUsed"])
+		out[i].MonthlyLimit = anyInt(u["monthlyLimit"])
+	}
 	return out
+}
+
+func anyInt(v any) int {
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case int64:
+		return int(t)
+	}
+	return 0
 }
 
 // Stats 概览。

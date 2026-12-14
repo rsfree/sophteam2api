@@ -546,6 +546,25 @@ func (s *Service) Release(ctx context.Context) error {
 	return callErr
 }
 
+// Usage 查询当前 code 凭证的配额用量（GET /me → usage{dailyUsed,dailyLimit,monthlyUsed,monthlyLimit}）。
+// 给 Code 池面板展示「今日/本月已用」用；只读、不发额度。
+func (s *Service) Usage(ctx context.Context) (map[string]any, error) {
+	token, err := s.accessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Usage map[string]any `json:"usage"`
+	}
+	if err := s.call(ctx, http.MethodGet, "/me", nil, token, nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Usage == nil {
+		out.Usage = map[string]any{}
+	}
+	return out.Usage, nil
+}
+
 // Status 脱敏状态，供管理面展示。
 func (s *Service) Status() map[string]any {
 	s.mu.Lock()
