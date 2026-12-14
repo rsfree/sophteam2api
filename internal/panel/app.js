@@ -1404,7 +1404,9 @@ function quotaCell(a) {
   if (a.balance != null && (a.balance || a.gift)) {
     parts.push('余额 ¥' + money(a.balance) + (a.gift ? '（赠金 ¥' + money(a.gift) + '）' : ''));
   }
-  if (!parts.length) return '<span class="sub">-</span>';
+  if (!parts.length) {
+    return a.quota_at ? '<span class="sub">-</span>' : '<span class="tag warn">待补额度</span>';
+  }
   return parts.join('<br>') + (a.quota_at ? '<div class="sub" style="font-size:11px">快照 ' + esc(fmtTime(a.quota_at)) + '</div>' : '');
 }
 
@@ -1480,6 +1482,30 @@ async function codePoolAction(act, id, on) {
   } catch (e) {
     if (e.status !== 401) toast(e.message || '操作失败', 'err');
   }
+}
+
+function openQuotaSync() {
+  openDlg('批量补额度', '每行粘贴一个账号的 Web 会话（整段 cookie / authorized-token JSON / access_token 均可），按会话里的 userId 自动匹配 Code 池账号并刷新额度（credits + 余额）。最多 50 行。',
+    '<label class="fld"><span class="lb">Web 会话（每行一个）</span><textarea id="cpBatch" rows="6" placeholder="authorized-token=…&#10;authorized-token=…"></textarea></label>' +
+    '<div class="state" id="cpBatchState"></div>',
+    '<div class="grow"></div><button data-close>取消</button><button class="primary" id="cpBatchGo">开始补额度</button>');
+  $('cpBatchGo').onclick = async () => {
+    const text = ($('cpBatch').value || '').trim();
+    const st = $('cpBatchState');
+    if (!text) { st.className = 'state err'; st.textContent = '先粘贴至少一行会话'; return; }
+    $('cpBatchGo').disabled = true; st.className = 'state'; st.textContent = '正在逐个查询…';
+    try {
+      const r = await api('/code/accounts/quota-sync', { method: 'POST', body: JSON.stringify({ text }), timeoutMs: 120000 });
+      const rows = (r.results || []).map(x => (x.ok ? '✓ ' : '✗ ') + (x.label || x.user_id || '?') +
+        (x.ok ? ('  credits ' + fmtCredits(x.remain_credits) + ' · 余额 ¥' + money(x.balance)) : ('  ' + (x.error || ''))));
+      st.className = 'state ' + (r.updated ? 'ok' : 'err');
+      st.style.whiteSpace = 'pre-wrap';
+      st.textContent = '成功 ' + r.updated + ' / ' + r.total + '\n' + rows.join('\n');
+      await loadCodePool();
+    } catch (e) {
+      if (e.status !== 401) { st.className = 'state err'; st.textContent = e.message || '批量补额度失败'; }
+    } finally { if ($('cpBatchGo')) $('cpBatchGo').disabled = false; }
+  };
 }
 
 function openAddCodeAccount() {
@@ -1795,6 +1821,7 @@ function bind() {
   $('accQ').oninput = e => { accQ = e.target.value.trim(); renderAccTable(); };
   if ($('cctGo')) $('cctGo').onclick = genCodeCred;
   $('cpNew').onclick = openAddCodeAccount;
+  $('cpQuotaSync').onclick = openQuotaSync;
   $('cpRefresh').onclick = () => loadCodePool().catch(() => {});
   $('ckNew').onclick = openCreateKey;
   $('ckRefresh').onclick = () => loadKeys().catch(() => {});

@@ -62,6 +62,8 @@ type Quota struct {
 	Balance       float64 `json:"balance,omitempty"`
 	Gift          float64 `json:"gift,omitempty"`
 	QuotaAt       string  `json:"quota_at,omitempty"`
+	UserID        string  `json:"user_id,omitempty"`
+	OrgID         string  `json:"org_id,omitempty"`
 }
 
 // Pool Code 池。
@@ -143,6 +145,7 @@ type View struct {
 	MonthlyUsed   int     `json:"monthly_used"`
 	MonthlyLimit  int     `json:"monthly_limit"`
 	QuotaError    string  `json:"quota_error,omitempty"`
+	UserID        string  `json:"user_id,omitempty"`
 }
 
 type indexEntry struct {
@@ -151,6 +154,7 @@ type indexEntry struct {
 	Enabled   bool   `json:"enabled"`
 	CreatedAt string `json:"created_at"`
 	StateFile string `json:"state_file"`
+	Quota     *Quota `json:"quota,omitempty"`
 }
 
 type indexDoc struct {
@@ -230,10 +234,14 @@ func (p *Pool) Load() error {
 			p.logf("[codepool] 载入账号 %s 失败: %v", e.ID, err)
 		}
 		created, _ := time.Parse(time.RFC3339, e.CreatedAt)
-		p.accounts = append(p.accounts, &Account{
+		acct := &Account{
 			ID: e.ID, Label: e.Label, Enabled: e.Enabled, CreatedAt: created,
 			svc: svc, stateFile: file,
-		})
+		}
+		if e.Quota != nil {
+			acct.quota = *e.Quota
+		}
+		p.accounts = append(p.accounts, acct)
 	}
 	return nil
 }
@@ -247,9 +255,16 @@ func (p *Pool) saveLocked() error {
 		if a.Primary {
 			continue
 		}
+		a.quotaMu.RLock()
+		qv := a.quota
+		a.quotaMu.RUnlock()
+		var qp *Quota
+		if qv.QuotaAt != "" || qv.PlanCode != "" || qv.Balance > 0 || qv.UserID != "" {
+			qp = &qv
+		}
 		doc.Accounts = append(doc.Accounts, indexEntry{
 			ID: a.ID, Label: a.Label, Enabled: a.Enabled,
-			CreatedAt: a.CreatedAt.Format(time.RFC3339), StateFile: a.stateFile,
+			CreatedAt: a.CreatedAt.Format(time.RFC3339), StateFile: a.stateFile, Quota: qp,
 		})
 	}
 	buf, err := json.MarshalIndent(doc, "", "  ")
@@ -311,6 +326,29 @@ func (p *Pool) AddNew(label string, seed func(*sat.Service) error) (*View, error
 	p.record("info", "add", a, "账号加入 Code 池（"+a.ID+"）")
 	v := p.viewOf(a, time.Now())
 	return &v, nil
+}
+
+// FindByUserID 按账号的 Web userId（JWT sub）找账号 ID；找不到返回空串。
+func (p *Pool) FindByUserID(uid string) string {
+	if uid == "" {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		a.quotaMu.RLock()
+		u := a.quota.UserID
+		a.quotaMu.RUnlock()
+		if u == "" && a.svc != nil {
+			if up, ok := a.svc.(interface{ UserID() string }); ok {
+				u = up.UserID()
+			}
+		}
+		if u != "" && u == uid {
+			return a.ID
+		}
+	}
+	return ""
 }
 
 // Remove 删除账号（主账号不可删）。
@@ -389,8 +427,15 @@ func (p *Pool) SetQuota(id string, q Quota) bool {
 				q.QuotaAt = time.Now().Format(time.RFC3339)
 			}
 			a.quotaMu.Lock()
+			if q.UserID == "" {
+				q.UserID = a.quota.UserID
+			}
+			if q.OrgID == "" {
+				q.OrgID = a.quota.OrgID
+			}
 			a.quota = q
 			a.quotaMu.Unlock()
+			_ = p.saveLocked()
 			return true
 		}
 	}
@@ -416,6 +461,12 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 	q := a.quota
 	a.quotaMu.RUnlock()
 	v.PlanCode, v.QuotaCredits, v.RemainCredits, v.Balance, v.Gift, v.QuotaAt = q.PlanCode, q.QuotaCredits, q.RemainCredits, q.Balance, q.Gift, q.QuotaAt
+	v.UserID = q.UserID
+	if v.UserID == "" && a.svc != nil {
+		if up, ok := a.svc.(interface{ UserID() string }); ok {
+			v.UserID = up.UserID()
+		}
+	}
 	if a.svc != nil {
 		st := a.svc.Status()
 		v.LoggedIn = a.svc.LoggedIn()

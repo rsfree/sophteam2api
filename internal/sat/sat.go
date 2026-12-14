@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -544,6 +545,36 @@ func (s *Service) Release(ctx context.Context) error {
 		s.cfg.Logf("[sat] 落盘失败: %v", err)
 	}
 	return callErr
+}
+
+// UserID 从当前 code access_token 的 JWT payload 里取 userId（不验签，仅用于展示/匹配账号）。
+func (s *Service) UserID() string {
+	s.mu.Lock()
+	tok := s.st.AccessToken
+	s.mu.Unlock()
+	parts := strings.Split(tok, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	seg := parts[1]
+	if m := len(seg) % 4; m != 0 {
+		seg += strings.Repeat("=", 4-m)
+	}
+	raw, err := base64.URLEncoding.DecodeString(seg)
+	if err != nil {
+		if raw, err = base64.RawURLEncoding.DecodeString(parts[1]); err != nil {
+			return ""
+		}
+	}
+	var claims struct {
+		UserID json.Number `json:"userId"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&claims) != nil {
+		return ""
+	}
+	return strings.TrimSpace(claims.UserID.String())
 }
 
 // Usage 查询当前 code 凭证的配额用量（GET /me → usage{dailyUsed,dailyLimit,monthlyUsed,monthlyLimit}）。
