@@ -717,6 +717,8 @@ func (p *Pool) StartKeepAlive(ctx context.Context, interval, lead time.Duration)
 		return
 	}
 	go func() {
+		// 启动时先检查一次：重启前已经过期的 access_token 不必等第一个 tick
+		p.KeepAliveOnce(ctx, lead)
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
