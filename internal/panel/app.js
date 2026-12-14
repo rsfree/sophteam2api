@@ -344,7 +344,7 @@ function renderAccTable() {
       <td>${tagOf(a)}${a.cooldown_until ? `<div class="sub" style="font-size:11px">至 ${esc(fmtTime(a.cooldown_until))}</div>` : ''}</td>
       <td class="num">${fmt(a.in_flight)}</td>
       <td class="num">${fmt(a.requests)}</td>
-      <td class="num">${fmt(a.errors)}</td>
+      <td class="num" title="${esc(a.last_error || '')}">${fmt(a.errors)}</td>
       <td class="num">${fmt(a.total_tokens)}</td>
       <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(err)}">${err ? esc(err) : '-'}</td>
       <td class="c-acts"><div class="acts">
@@ -1359,6 +1359,7 @@ async function loadCodePool() {
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
   renderCodePoolRows();
+  renderCodePoolEvents();
   // 在「Code 池」页签上时每 8 秒自动刷新（冷却到期/换号命中会自己变）
   if (view === 'codes') cpTimer = setTimeout(() => { if (view === 'codes') loadCodePool().catch(() => {}); }, 8000);
 }
@@ -1367,7 +1368,7 @@ function renderCodePoolRows() {
   const rows = (cpData && cpData.accounts) || [];
   $('cpRows').innerHTML = rows.map(a => `<tr class="${a.enabled ? '' : 'off'}">
     <td><div class="nm">${esc(a.label || a.id)}${a.primary ? ' <span class="tag mute">主账号</span>' : ''}</div>
-      <div class="id mono" style="font-size:11px">${esc(a.id)}${a.last_error ? ' · ' + esc(String(a.last_error).slice(0, 60)) : ''}</div></td>
+      <div class="id mono" style="font-size:11px">${esc(a.id)}</div></td>
     <td>${a.logged_in ? '<span class="tag ok">已登录</span>' : '<span class="tag bad">未登录</span>'}</td>
     <td>${a.has_lease ? '<span class="tag ok">有</span>' : '<span class="tag mute">无</span>'}</td>
     <td>${!a.enabled ? '<span class="tag mute">已禁用</span>' : (a.cooling ? '<span class="tag warn">冷却至 ' + esc(fmtTime(a.cooldown_until)) + '</span>' : '<span class="tag ok">可用</span>')}</td>
@@ -1384,6 +1385,24 @@ function renderCodePoolRows() {
   $('cpRows').querySelectorAll('[data-cpact]').forEach(b => {
     b.onclick = () => codePoolAction(b.dataset.cpact, b.dataset.id, b.dataset.on === '1');
   });
+}
+
+function renderCodePoolEvents() {
+  const evs = (cpData && cpData.events) || [];
+  const box = $('cpLog');
+  if (!box) return;
+  const color = { error: 'var(--bad)', warn: 'var(--warn)', info: 'var(--ink-2)' };
+  box.innerHTML = evs.length
+    ? evs.map(e => {
+        const t = e.at ? new Date(e.at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+        const tag = ({ pick: '选号', ok: '成功', fail: '失败', exhausted: '无可用', add: '新增', remove: '删除', toggle: '启停', reset: '清冷却' })[e.kind] || e.kind;
+        return '<div style="margin:2px 0;color:' + (color[e.level] || 'var(--ink-2)') + '">' +
+          '<span class="mono" style="color:var(--ink-3)">' + esc(t) + '</span> ' +
+          '<b>[' + esc(tag) + ']</b> ' +
+          (e.account_label ? esc(e.account_label) + ' · ' : '') + esc(e.message || '') + '</div>';
+      }).join('')
+    : '（暂无动态）';
+  $('cpLogNote').textContent = evs.length ? '共 ' + evs.length + ' 条' : '';
 }
 
 async function codePoolAction(act, id, on) {

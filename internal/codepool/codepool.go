@@ -60,6 +60,46 @@ type Pool struct {
 	accounts []*Account
 	cursor   int
 	logf     func(string, ...any)
+	events   []Event
+}
+
+// Event Code 池动态（选号 / 成功 / 失败冷却 / 启停 / 增删），环形保留最近 200 条。
+type Event struct {
+	At           time.Time `json:"at"`
+	AccountID    string    `json:"account_id,omitempty"`
+	AccountLabel string    `json:"account_label,omitempty"`
+	Level        string    `json:"level"` // info | warn | error
+	Kind         string    `json:"kind"`  // pick / ok / fail / exhausted / reset / toggle / add / remove / load
+	Message      string    `json:"message"`
+}
+
+const maxEvents = 200
+
+func (p *Pool) record(level, kind string, a *Account, msg string) {
+	ev := Event{At: time.Now(), Level: level, Kind: kind, Message: msg}
+	if a != nil {
+		ev.AccountID, ev.AccountLabel = a.ID, a.Label
+	}
+	if len(p.events) >= maxEvents {
+		p.events = append(p.events[1:], ev)
+		return
+	}
+	p.events = append(p.events, ev)
+}
+
+// Events 返回最近动态（时间倒序）。
+func (p *Pool) Events(limit int) []Event {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.events)
+	if limit <= 0 || limit > n {
+		limit = n
+	}
+	out := make([]Event, 0, limit)
+	for i := n - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, p.events[i])
+	}
+	return out
 }
 
 // View 给面板/接口的脱敏视图。
@@ -243,6 +283,7 @@ func (p *Pool) AddNew(label string, seed func(*sat.Service) error) (*View, error
 	if err := p.saveLocked(); err != nil {
 		return nil, err
 	}
+	p.record("info", "add", a, "账号加入 Code 池（"+a.ID+"）")
 	v := p.viewOf(a, time.Now())
 	return &v, nil
 }
@@ -256,6 +297,7 @@ func (p *Pool) Remove(id string) bool {
 			if a.stateFile != "" && p.dir != "" {
 				_ = os.Remove(filepath.Join(p.dir, a.stateFile))
 			}
+			p.record("info", "remove", a, "账号从 Code 池移除")
 			p.accounts = append(p.accounts[:i], p.accounts[i+1:]...)
 			_ = p.saveLocked()
 			return true
@@ -271,6 +313,11 @@ func (p *Pool) SetEnabled(id string, on bool) bool {
 	for _, a := range p.accounts {
 		if a.ID == id {
 			a.Enabled = on
+			msg := "账号已禁用"
+			if on {
+				msg = "账号已启用"
+			}
+			p.record("info", "toggle", a, msg)
 			_ = p.saveLocked()
 			return true
 		}
@@ -300,6 +347,7 @@ func (p *Pool) ResetCooldown(id string) bool {
 		if a.ID == id {
 			a.CooldownUntil = time.Time{}
 			a.LastError = ""
+			p.record("info", "reset", a, "已清冷却与最近错误")
 			return true
 		}
 	}
@@ -405,19 +453,24 @@ func (p *Pool) markResult(a *Account, err error) {
 		a.Requests++
 		a.LastUsedAt = time.Now()
 		a.LastError = ""
+		p.record("info", "ok", a, fmt.Sprintf("取 SAT 成功（累计 %d 次）", a.Requests))
 		return
 	}
 	a.Errors++
 	a.LastError = err.Error()
 	msg := strings.ToLower(err.Error())
+	reason := "默认"
 	switch {
 	case strings.Contains(msg, "quota_exhausted") || strings.Contains(msg, "402"):
 		a.CooldownUntil = time.Now().Add(10 * time.Minute)
+		reason = "402 配额/额度耗尽"
 	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
 		a.CooldownUntil = time.Now().Add(60 * time.Second)
+		reason = "401 未授权"
 	default:
 		a.CooldownUntil = time.Now().Add(30 * time.Second)
 	}
+	p.record("error", "fail", a, fmt.Sprintf("取 SAT 失败（%s），冷却至 %s：%v", reason, a.CooldownUntil.Format("15:04:05"), err))
 	p.logf("[codepool] 账号 %s(%s) 失败，冷却至 %s: %v", a.Label, a.ID, a.CooldownUntil.Format("15:04:05"), err)
 }
 
@@ -447,6 +500,9 @@ func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 			break
 		}
 		tried[cand.ID] = true
+		p.mu.Lock()
+		p.record("info", "pick", cand, "选中该账号取 SAT")
+		p.mu.Unlock()
 		tok, exp, err := cand.svc.SATExpiring(ctx)
 		p.markResult(cand, err)
 		if err == nil {
@@ -455,7 +511,13 @@ func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 		lastErr = err
 	}
 	if lastErr != nil {
+		p.mu.Lock()
+		p.record("error", "exhausted", nil, fmt.Sprintf("Code 池无可用账号，最后一次错误：%v", lastErr))
+		p.mu.Unlock()
 		return "", 0, fmt.Errorf("Code 池无可用账号（最后一次错误: %w）", lastErr)
 	}
+	p.mu.Lock()
+	p.record("warn", "exhausted", nil, "Code 池无可用账号（未登录 / 已禁用 / 全部冷却）")
+	p.mu.Unlock()
 	return "", 0, errors.New("Code 池无可用账号（未登录 / 已禁用 / 全部冷却）")
 }

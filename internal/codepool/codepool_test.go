@@ -94,3 +94,27 @@ func TestRemoveAndDisablePrimary(t *testing.T) {
 		t.Fatalf("stats 不对: %v", pool.Stats())
 	}
 }
+
+func TestEventsRecorded(t *testing.T) {
+	p1 := &fakeProv{logged: true, err: errors.New("quota_exhausted, http 402")}
+	p2 := &fakeProv{logged: true, tok: "ok"}
+	pool := New("", satZeroTpl(), p1, "主账号")
+	_, _ = pool.Add("备用", p2)
+	if _, _, err := pool.SATExpiring(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	evs := pool.Events(0)
+	var kinds []string
+	for _, e := range evs {
+		kinds = append(kinds, e.Kind)
+	}
+	joined := strings.Join(kinds, ",")
+	for _, want := range []string{"add", "pick", "fail", "ok"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("事件缺 %s: %s", want, joined)
+		}
+	}
+	if evs[0].At.IsZero() || evs[0].Message == "" {
+		t.Fatalf("事件字段不完整: %+v", evs[0])
+	}
+}

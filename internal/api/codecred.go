@@ -45,6 +45,7 @@ func (s *Server) codeAccounts(w http.ResponseWriter, r *http.Request) {
 		"ok":       true,
 		"accounts": s.CodePool.List(),
 		"stats":    s.CodePool.Stats(),
+		"events":   s.CodePool.Events(100),
 	})
 }
 
