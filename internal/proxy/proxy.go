@@ -181,7 +181,7 @@ func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 // ServeV1 代理 /v1/* 全部路径。
 func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	rec := reqlog.Entry{At: start, Path: r.URL.Path}
+	rec := reqlog.Entry{At: start, Channel: reqlog.ChannelV1, Path: r.URL.Path}
 	// 用 defer 统一落账，避免换号/早退分支漏记。rec.Status == 0 表示
 	// 请求在到达上游前就被本地拒绝（未授权 / 读体失败），不计入明细。
 	defer func() {

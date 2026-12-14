@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/reqlog"
 )
 
 //go:embed code.html
@@ -72,8 +73,19 @@ func (s *Server) codeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
+	start := time.Now()
+	rec := reqlog.Entry{At: start, Channel: reqlog.ChannelCode, Path: r.URL.Path, Model: req.Model, Status: http.StatusOK, Stream: true}
+	defer func() {
+		if s.ReqLog == nil {
+			return
+		}
+		rec.LatencyMS = time.Since(start).Milliseconds()
+		s.ReqLog.Add(rec)
+	}()
 	events, errs, err := s.Code.Stream(r.Context(), req)
 	if err != nil {
+		rec.Status = http.StatusBadRequest
+		rec.Error = err.Error()
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

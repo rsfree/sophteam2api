@@ -466,16 +466,17 @@ func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
 		return
 	}
+	q := r.URL.Query()
 	if s.ReqLog == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "entries": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "entries": []any{}, "channels": s.channelOverview()})
 		return
 	}
-	q := r.URL.Query()
 	limit := 100
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 2000 {
 		limit = n
 	}
 	f := reqlog.Filter{
+		Channel:   q.Get("channel"),
 		Model:     q.Get("model"),
 		AccountID: q.Get("account"),
 		OnlyError: q.Get("errors") == "1",
@@ -486,5 +487,54 @@ func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 		"entries":    s.ReqLog.Recent(limit, f),
 		"stats":      st,
 		"top_models": st.TopModels(10),
+		"channels":   s.channelOverview(),
 	})
+}
+
+// channelOverview 三种调用方式（本质是三个池）的实时概览。
+//
+//	v1   /v1/*             号池：stkp- / 3ae_ / 服务密钥
+//	code /code、/code/v1/* Code 池：设备授权 → 租约 → SAT，耗 SOPHTEAM_CODE 额度
+//	sat  /sat/v1/*         SAT 直连：实验通道，默认关闭
+//
+// 会话池（Web 登录态）不直接参与推理调用，只服务福利 / 增长 / 只读管理面。
+func (s *Server) channelOverview() []map[string]any {
+	ks := pool.Stats{}
+	if s.Pool != nil {
+		ks = s.Pool.Stats()
+	}
+	code := map[string]any{
+		"id": "code", "name": "Code 池 · SAT", "route": "/code、/code/v1/*",
+		"proto": "SophCode 引擎 / OpenAI 兼容前门", "billing": "SOPHTEAM_CODE 额度（credits）",
+		"desc":      "设备授权 → 租约 → SAT；与服务密钥是两套凭证，互不通用",
+		"logged_in": false,
+	}
+	if s.SAT != nil {
+		st := s.SAT.Status()
+		code["logged_in"] = st["logged_in"]
+		if v, ok := st["access_token_expired"]; ok {
+			code["access_token_expired"] = v
+		}
+		if v, ok := st["access_token_expires_at"]; ok {
+			code["access_token_expires_at"] = v
+		}
+		if v, ok := st["sat"]; ok {
+			code["sat"] = v
+		}
+	}
+	return []map[string]any{
+		{
+			"id": "v1", "name": "号池 · API Key", "route": "/v1/*",
+			"proto":    "OpenAI Chat / Anthropic Messages / Responses",
+			"billing":  "stkp- 订阅额度 · 3ae_/服务密钥 按量余额",
+			"desc":     "密钥池按状态机调度，401/402/403/5xx 分类型处置",
+			"accounts": ks.Accounts, "healthy": ks.Healthy, "cooling": ks.Cooling, "disabled": ks.Disabled,
+		},
+		code,
+		{
+			"id": "sat", "name": "SAT 直连", "route": "/sat/v1/*",
+			"proto": "实验通道（默认关闭，返回 501）", "billing": "SOPHTEAM_CODE 额度",
+			"desc": "SAT 不是网关 Bearer，中继凭证未开通；仅在 SOPHTEAM_SAT_RELAY_PROXY=true 时启用",
+		},
+	}
 }

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/rsfree/sophteam2api/internal/reqlog"
 )
 
 // Proxy 把下游请求转发到推理中继，凭证由 SAT 服务按需签发。
@@ -22,6 +24,8 @@ type Proxy struct {
 
 	// Logf 便于观察 401 重试与上游错误。
 	Logf func(string, ...any)
+	// ReqLog 请求级明细；nil = 不记录。
+	ReqLog *reqlog.Log
 }
 
 // NewProxy 构造转发器。
@@ -116,16 +120,31 @@ func (p *Proxy) ServeV1(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid local api key", "invalid_api_key")
 		return
 	}
+	start := time.Now()
+	rec := reqlog.Entry{At: start, Channel: reqlog.ChannelSAT, Path: r.URL.Path}
+	defer func() {
+		if p.ReqLog == nil || rec.Status == 0 {
+			return
+		}
+		rec.LatencyMS = time.Since(start).Milliseconds()
+		p.ReqLog.Add(rec)
+	}()
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
+		rec.Status = http.StatusBadRequest
 		writeErr(w, http.StatusBadRequest, "读取请求体失败", "bad_request")
 		return
 	}
+	rec.Model = parseModel(raw)
 	if !p.Service.LoggedIn() {
+		rec.Status = http.StatusServiceUnavailable
+		rec.Error = "sat_not_logged_in"
 		writeErr(w, http.StatusServiceUnavailable, "SAT 未登录：先完成设备授权", "sat_not_logged_in")
 		return
 	}
-	if model := parseModel(raw); model != "" && p.Allowlist != nil && !p.Allowlist[model] {
+	if model := rec.Model; model != "" && p.Allowlist != nil && !p.Allowlist[model] {
+		rec.Status = http.StatusForbidden
+		rec.Error = "model_not_allowed"
 		writeErr(w, http.StatusForbidden, fmt.Sprintf("模型 %q 不在白名单内", model), "model_not_allowed")
 		return
 	}
@@ -136,6 +155,8 @@ func (p *Proxy) ServeV1(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := p.forward(r, path, raw)
 	if err != nil {
+		rec.Status = http.StatusBadGateway
+		rec.Error = "upstream_unavailable"
 		writeErr(w, http.StatusBadGateway, "上游不可达: "+err.Error(), "upstream_unavailable")
 		return
 	}
@@ -147,11 +168,18 @@ func (p *Proxy) ServeV1(w http.ResponseWriter, r *http.Request) {
 		p.Service.InvalidateSAT()
 		resp, err = p.forward(r, path, raw)
 		if err != nil {
+			rec.Status = http.StatusBadGateway
+			rec.Error = "upstream_unavailable"
 			writeErr(w, http.StatusBadGateway, "重签后仍不可达: "+err.Error(), "upstream_unavailable")
 			return
 		}
 	}
 	defer resp.Body.Close()
+	rec.Status = resp.StatusCode
+	rec.Stream = strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
+	if rec.Status >= 400 {
+		rec.Error = fmt.Sprintf("upstream %d", rec.Status)
+	}
 
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)

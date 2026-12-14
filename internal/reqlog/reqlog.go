@@ -11,9 +11,21 @@ import (
 	"time"
 )
 
+// 三种调用方式（本质是三个池）：
+//
+//	ChannelV1   /v1/*      —— 号池：stkp- / 3ae_ / 服务密钥
+//	ChannelCode /code、/code/v1/* —— Code 池：设备授权 + 租约 → SAT（SOPHTEAM_CODE 额度）
+//	ChannelSAT  /sat/v1/*  —— SAT 直连（实验通道，默认关闭）
+const (
+	ChannelV1   = "v1"
+	ChannelCode = "code"
+	ChannelSAT  = "sat"
+)
+
 // Entry 单次上游调用的明细。
 type Entry struct {
 	At           time.Time `json:"at"`
+	Channel      string    `json:"channel"`
 	AccountID    string    `json:"account_id"`
 	AccountLabel string    `json:"account_label,omitempty"`
 	Model        string    `json:"model"`
@@ -31,9 +43,18 @@ type Entry struct {
 
 // Filter 查询过滤条件，空值表示不限。
 type Filter struct {
+	Channel   string
 	Model     string
 	AccountID string
 	OnlyError bool
+}
+
+// ChannelOf 归一化通道名：旧记录没有该字段时按 v1 处理。
+func ChannelOf(e Entry) string {
+	if e.Channel == "" {
+		return ChannelV1
+	}
+	return e.Channel
 }
 
 // Stats 聚合统计。
@@ -47,6 +68,7 @@ type Stats struct {
 	ByModel      map[string]int64 `json:"by_model"`
 	ByAccount    map[string]int64 `json:"by_account"`
 	ByStatus     map[int]int64    `json:"by_status"`
+	ByChannel    map[string]int64 `json:"by_channel"`
 	// ModelTokens 按模型累计 token，用于判断额度花在哪。
 	ModelTokens map[string]int64 `json:"model_tokens"`
 }
@@ -69,6 +91,7 @@ type Log struct {
 	byModel  map[string]int64
 	byAcct   map[string]int64
 	byStatus map[int]int64
+	byChan   map[string]int64
 	mdlTok   map[string]int64
 }
 
@@ -83,6 +106,7 @@ func New(max int) *Log {
 		byModel:  map[string]int64{},
 		byAcct:   map[string]int64{},
 		byStatus: map[int]int64{},
+		byChan:   map[string]int64{},
 		mdlTok:   map[string]int64{},
 	}
 }
@@ -92,6 +116,7 @@ func (l *Log) Add(e Entry) {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
+	e.Channel = ChannelOf(e)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -120,6 +145,7 @@ func (l *Log) Add(e Entry) {
 	if e.AccountID != "" {
 		l.byAcct[e.AccountID]++
 	}
+	l.byChan[e.Channel]++
 	l.byStatus[e.Status]++
 }
 
@@ -138,6 +164,9 @@ func (l *Log) Recent(limit int, f Filter) []Entry {
 		idx := (l.head - 1 - i + l.max*2) % l.max
 		e := l.entries[idx]
 		if e.At.IsZero() {
+			continue
+		}
+		if f.Channel != "" && ChannelOf(e) != f.Channel {
 			continue
 		}
 		if f.Model != "" && e.Model != f.Model {
@@ -171,6 +200,7 @@ func (l *Log) Stats() Stats {
 		ByModel:     map[string]int64{},
 		ByAccount:   map[string]int64{},
 		ByStatus:    map[int]int64{},
+		ByChannel:   map[string]int64{},
 		ModelTokens: map[string]int64{},
 	}
 	if l.total > 0 {
@@ -184,6 +214,9 @@ func (l *Log) Stats() Stats {
 	}
 	for k, v := range l.byStatus {
 		s.ByStatus[k] = v
+	}
+	for k, v := range l.byChan {
+		s.ByChannel[k] = v
 	}
 	for k, v := range l.mdlTok {
 		s.ModelTokens[k] = v

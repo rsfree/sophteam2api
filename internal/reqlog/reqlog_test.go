@@ -79,3 +79,26 @@ func TestTopModelsOrdering(t *testing.T) {
 		t.Fatalf("TopModels(1) = %v，期望 [hot]", top)
 	}
 }
+
+func TestChannelFilterAndStats(t *testing.T) {
+	l := New(10)
+	l.Add(Entry{Channel: ChannelV1, Model: "GLM-5.2", Status: 200})
+	l.Add(Entry{Channel: ChannelCode, Model: "auto", Status: 200})
+	l.Add(Entry{Channel: ChannelSAT, Model: "auto", Status: 503})
+	// 旧记录缺 channel 字段时按 v1 处理
+	l.Add(Entry{Model: "old", Status: 200})
+
+	st := l.Stats()
+	if st.ByChannel[ChannelV1] != 2 || st.ByChannel[ChannelCode] != 1 || st.ByChannel[ChannelSAT] != 1 {
+		t.Fatalf("by_channel 不对: %+v", st.ByChannel)
+	}
+	if got := l.Recent(0, Filter{Channel: ChannelCode}); len(got) != 1 || got[0].Model != "auto" || got[0].Channel != ChannelCode {
+		t.Fatalf("按 channel 过滤不对: %+v", got)
+	}
+	if got := l.Recent(0, Filter{Channel: ChannelV1}); len(got) != 2 {
+		t.Fatalf("v1 应含旧记录，得到 %d 条", len(got))
+	}
+	if got := l.Recent(0, Filter{}); len(got) != 4 {
+		t.Fatalf("不传 channel 应返回全部，得到 %d", len(got))
+	}
+}

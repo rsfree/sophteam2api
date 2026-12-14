@@ -285,6 +285,9 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.6" cy="6" r="2.2"/><path d="M1.8 13c.5-2.1 2-3.2 3.8-3.2s3.3 1.1 3.8 3.2"/><circle cx="11.4" cy="5" r="1.8"/><path d="M9.6 9.4c.4-.1.9-.2 1.8-.2 1.6 0 2.9 1 3.3 2.8"/></svg>
         会话池</a></li>
       <li class="nav-h">观测</li>
+      <li class="nav-i"><a href="#logs" data-view="logs">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 3.4h11.2M2.4 6.5h11.2M2.4 9.6h7.2M2.4 12.7h5"/></svg>
+        请求日志</a></li>
       <li class="nav-i"><a href="#billing" data-view="billing">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="4.2" width="11.6" height="8.2" rx="1.6"/><path d="M2.2 6.8h11.6M5 9.9h3"/></svg>
         账单与用量</a></li>
@@ -463,6 +466,36 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
           <div class="sub" style="margin-top:8px">
             平台按手机号判重：同号只能领一次、不能邀请自己、邮箱注册不发奖励。
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── 请求日志（三种调用方式 = 三个池） ─────────────────────── -->
+    <section class="view" id="view-logs" hidden>
+      <div class="stats s3" id="lgPools"></div>
+      <div class="box">
+        <header>
+          <h3>三种调用方式 <span class="hint">本质是三个池：/v1 号池（API Key）· /code 池（SAT 凭证）· /sat 直连（默认关闭）</span></h3>
+        </header>
+        <div class="pad" id="lgModes"></div>
+      </div>
+      <div class="box">
+        <header>
+          <h3>请求明细 <span class="hint">内存环形缓冲，不落盘 · 每 5 秒自动刷新</span></h3>
+          <div class="grow"></div>
+          <div class="chips" id="lgChips"></div>
+          <label class="inline" style="gap:4px"><input type="checkbox" id="lgErrs" style="width:auto"> <span class="sub">只看失败</span></label>
+          <input id="lgQ" placeholder="模型 / 账号 / 错误" style="width:170px">
+        </header>
+        <div class="stats" id="lgStats" style="margin:0;border:none;border-radius:0;box-shadow:none"></div>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th>时间</th><th>通道 / 路径</th><th>模型</th><th>账号</th><th>状态</th>
+              <th>延迟</th><th>Token</th><th>换号</th><th>错误</th>
+            </tr></thead>
+            <tbody id="lgRows"></tbody>
+          </table>
         </div>
       </div>
     </section>

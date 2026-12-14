@@ -134,7 +134,18 @@ internal/panel/
 ```
 
 **壳层**：左侧 208px 导航（运营 / 观测 / 工具三组）+ 固定顶栏（标题、副标题、主题、刷新、当前视图主操作）+ 内容区。
-七个视图：账号池、福利中心、会话池、账单与用量、套餐、SAT 通道、SophCode。
+八个视图：账号池、福利中心、会话池、**请求日志**、账单与用量、套餐、SAT 通道、SophCode。
+
+**三种调用方式 = 三个池**（「请求日志」页签按通道区分并可筛选，`GET /panel/api/requests?channel=v1|code|sat`）：
+
+| 通道 | 入口 | 池 | 计费口径 |
+|---|---|---|---|
+| `v1` | `/v1/*`（chat/completions、messages、responses） | 号池：stkp- / 3ae_ / 服务密钥 | 订阅额度 / 按量余额 |
+| `code` | `/code`、`/code/v1/chat/completions`、面板 `/code/run` | Code 池：设备授权 → 租约 → SAT | SOPHTEAM_CODE 额度（credits） |
+| `sat` | `/sat/v1/*` | SAT 直连（实验，默认 501） | SOPHTEAM_CODE 额度 |
+
+会话池（Web 登录态）**不直接参与推理调用**，只服务福利 / 增长 / 只读管理面，所以不算第四种调用方式。
+`/panel/api/requests` 同时返回 `channels`（三池实时规模：号池账号数/健康数、Code 池授权状态、SAT 开关）。
 
 **设计令牌**：冷石墨底色 + 单一靛蓝强调色（仅交互），语义色只给状态；
 明暗两套独立色板（`[data-theme="light"]`），首访跟随系统，点击在浅/深之间翻转，

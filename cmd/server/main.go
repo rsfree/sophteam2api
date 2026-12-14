@@ -184,6 +184,7 @@ func main() {
 	}
 	satProxy := sat.NewProxy(satSvc, cfg.LocalKey, cfg.Allowlist, cfg.Timeout)
 	satProxy.Logf = log.Printf
+	satProxy.ReqLog = reqLog
 
 	// 编码代理：官方 SophCode 引擎 + 服务账号凭证（= Sophcode 页签同一条链路）。
 	codeRunner := code.New(code.Config{

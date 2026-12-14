@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/reqlog"
 )
 
 // chatCompat 把 SophCode 引擎投影成 OpenAI Chat Completions。
@@ -320,7 +321,65 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": out})
 }
 
+// statusWriter 记录实际写出的状态码，供请求日志落账；同时透传 Flusher（流式路径依赖它）。
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap 让 http.ResponseController 能穿透到原始 ResponseWriter。
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// intOf 兼容 JSON 数字解出的 float64 / int。
+func intOf(v any) int {
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case int64:
+		return int(t)
+	}
+	return 0
+}
+
 func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	sw := &statusWriter{ResponseWriter: w}
+	w = sw
+	rec := reqlog.Entry{At: start, Channel: reqlog.ChannelCode, Path: r.URL.Path}
+	defer func() {
+		// 未授权请求不算一次「调用」，与 /v1 口径一致不入账。
+		if s.ReqLog == nil || sw.status == 0 || sw.status == http.StatusUnauthorized {
+			return
+		}
+		rec.Status = sw.status
+		rec.LatencyMS = time.Since(start).Milliseconds()
+		if rec.Status >= 400 && rec.Error == "" {
+			rec.Error = fmt.Sprintf("http %d", rec.Status)
+		}
+		s.ReqLog.Add(rec)
+	}()
 	if !s.authorized(r) {
 		writePublicError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", msgAuth)
 		return
@@ -341,6 +400,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
 	}
+	rec.Stream = req.Stream
 	// 工具协商：客户端声明的 tools 注册成内嵌 MCP server，由客户端执行后回填。
 	// 旧版 functions 字段按 tools 兼容处理。
 	tools, toolsErr := parseTools(firstNonEmptyRaw(req.Tools, req.Functions))
@@ -375,6 +435,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if displayModel == "" {
 		displayModel = model
 	}
+	rec.Model = displayModel
 	if model == "" {
 		model = "auto"
 	}
@@ -489,6 +550,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if out.Engine.Credits > 0 || out.Engine.DurationMS > 0 {
 		log.Printf("[chat] model=%s credits=%.6f duration_ms=%d turns=%d",
 			displayModel, out.Engine.Credits, out.Engine.DurationMS, out.Engine.NumTurns)
+	}
+	if u, ok := resp["usage"].(map[string]any); ok {
+		rec.PromptTokens = intOf(u["prompt_tokens"])
+		rec.OutputTokens = intOf(u["completion_tokens"])
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(resp)

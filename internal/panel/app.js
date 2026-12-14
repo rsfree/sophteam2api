@@ -203,6 +203,7 @@ const VIEWS = {
   accounts: { ttl: '账号池', meta: '多密钥状态机 · 按错误分类处置', action: '添加账号' },
   welfare:  { ttl: '福利中心', meta: '签到 · 每日任务 · 交互会话 · 邀请', action: '一键日常' },
   sessions: { ttl: '会话池', meta: 'Web 会话 · 探活 / 刷新 / 增长档案', action: '导入会话' },
+  logs:     { ttl: '请求日志', meta: '三种调用方式 · /v1 号池 · /code 池 · /sat 直连', action: '刷新' },
   billing:  { ttl: '账单与用量', meta: '平台侧只读 · 余额与五维用量', action: '查询用量' },
   plan:     { ttl: '套餐', meta: 'Coding Plan · credits 与每日消耗', action: '刷新' },
   sat:      { ttl: 'SAT 通道', meta: '设备授权 → 租约 → SAT', action: '申请设备码' },
@@ -220,6 +221,7 @@ function showView(v) {
   $('btnAction').textContent = meta.action;
   if (location.hash.slice(1) !== v) history.replaceState(null, '', '#' + v);
   clearTimeout(welfareTimer); welfareTimer = null;
+  clearTimeout(logsTimer); logsTimer = null;
   stopSatPoll();
   loadView(v);
 }
@@ -234,6 +236,7 @@ async function loadView(v, force) {
     if (v === 'accounts') await loadAccounts();
     else if (v === 'welfare') await loadWelfare();
     else if (v === 'sessions') await loadSessions();
+    else if (v === 'logs') await loadLogs();
     else if (v === 'billing') await loadBilling(true);
     else if (v === 'plan') await loadPlan();
     else if (v === 'sat') await loadSAT();
@@ -1277,9 +1280,120 @@ async function loadCodeModels() {
   }
 }
 
+/* ── 请求日志（三种调用方式 = 三个池） ───────────────────────────── */
+let logsData = null;
+let logsChannel = 'all';
+let logsQ = '';
+let logsErrs = false;
+let logsTimer = null;
+
+const CH_META = {
+  v1:   { name: '/v1 号池', cls: 'ok' },
+  code: { name: '/code 池', cls: 'warn' },
+  sat:  { name: '/sat 直连', cls: 'mute' },
+};
+function chOf(e) { return (e && e.channel) || 'v1'; }
+function chTag(ch) {
+  const m = CH_META[ch] || { name: ch || '-', cls: 'mute' };
+  return '<span class="tag ' + m.cls + '">' + esc(m.name) + '</span>';
+}
+
+async function loadLogs() {
+  clearTimeout(logsTimer); logsTimer = null;
+  try {
+    const qs = new URLSearchParams({ limit: '200' });
+    if (logsChannel !== 'all') qs.set('channel', logsChannel);
+    if (logsErrs) qs.set('errors', '1');
+    logsData = await api('/requests?' + qs.toString(), { quiet: true });
+    renderLogPools();
+    renderLogStats();
+    renderLogChips();
+    renderLogTable();
+  } finally {
+    if (view === 'logs') logsTimer = setTimeout(() => { if (view === 'logs') loadLogs().catch(() => {}); }, 5000);
+  }
+}
+
+function renderLogPools() {
+  const chs = (logsData && logsData.channels) || [];
+  $('lgPools').innerHTML = chs.map(c => {
+    let v = c.route || '', cls = '';
+    if (c.id === 'v1') {
+      v = '账号 ' + fmt(c.accounts) + ' · 健康 ' + fmt(c.healthy);
+      cls = c.accounts ? (c.healthy ? 'good' : 'warn') : '';
+    } else if (c.id === 'code') {
+      v = c.logged_in ? '已授权' : '未授权';
+      cls = c.logged_in ? 'good' : 'warn';
+    } else {
+      v = '默认关闭';
+    }
+    return '<div class="stat ' + cls + '"><div class="v" style="font-size:15px">' + esc(c.name || c.id) +
+      '</div><div class="k">' + esc(v) + '</div></div>';
+  }).join('');
+  const rowsHtml = chs.map(c => {
+    let extra = '';
+    if (c.id === 'v1') extra = '池内账号 ' + fmt(c.accounts) + '（健康 ' + fmt(c.healthy) + ' · 冷却 ' + fmt(c.cooling) + ' · 禁用 ' + fmt(c.disabled) + '）';
+    else if (c.id === 'code') extra = (c.logged_in ? '设备凭证已授权' : '设备凭证未授权') + (c.access_token_expires_at ? ' · 到期 ' + fmtTime(c.access_token_expires_at) : '');
+    else if (c.id === 'sat') extra = '默认关闭（501）';
+    return '<div style="padding:7px 0;border-bottom:1px solid var(--line-soft)">' +
+      chTag(c.id) + ' <b>' + esc(c.route || '') + '</b> <span class="sub">' + esc(c.proto || '') + '</span>' +
+      '<div class="sub">' + esc(c.billing || '') + (extra ? ' · ' + esc(extra) : '') + '</div>' +
+      '<div class="sub">' + esc(c.desc || '') + '</div></div>';
+  }).join('') || '<div class="sub">-</div>';
+  $('lgModes').innerHTML = rowsHtml +
+    '<div class="sub" style="margin-top:8px">会话池（Web 登录态）不直接参与推理调用，只服务福利 / 增长 / 只读管理面。</div>';
+}
+
+function renderLogStats() {
+  const s = (logsData && logsData.stats) || {};
+  const bc = s.by_channel || {};
+  const items = [
+    ['总请求', fmt(s.total)], ['成功', fmt(s.ok), 'good'], ['失败', fmt(s.failed), s.failed ? 'bad' : ''],
+    ['平均延迟', fmt(s.avg_latency_ms) + 'ms'], ['Token', fmt(s.tokens)],
+    ['/v1 号池', fmt(bc.v1 || 0), 'good'], ['/code 池', fmt(bc.code || 0), 'warn'], ['/sat 直连', fmt(bc.sat || 0)],
+  ];
+  $('lgStats').innerHTML = items.map(([k, v, cls]) =>
+    `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+}
+
+function renderLogChips() {
+  const bc = ((logsData && logsData.stats) || {}).by_channel || {};
+  const total = (bc.v1 || 0) + (bc.code || 0) + (bc.sat || 0);
+  const defs = [['all', '全部', total], ['v1', '/v1 号池', bc.v1 || 0], ['code', '/code 池', bc.code || 0], ['sat', '/sat 直连', bc.sat || 0]];
+  $('lgChips').innerHTML = defs.map(([k, label, n]) =>
+    `<button class="chip ${logsChannel === k ? 'on' : ''}" data-ch="${k}">${esc(label)}<b class="n">${fmt(n)}</b></button>`).join('');
+  $('lgChips').querySelectorAll('[data-ch]').forEach(b => {
+    b.onclick = () => { logsChannel = b.dataset.ch; loadLogs().catch(() => {}); };
+  });
+}
+
+function renderLogTable() {
+  const all = (logsData && logsData.entries) || [];
+  let rows = all;
+  if (logsQ) {
+    const q = logsQ.toLowerCase();
+    rows = rows.filter(e => [e.model, e.account_label, e.account_id, e.error, e.path].join(' ').toLowerCase().includes(q));
+  }
+  $('lgRows').innerHTML = rows.map(e => {
+    const tok = (e.prompt_tokens || 0) + (e.output_tokens || 0);
+    return `<tr>
+      <td class="mono" style="font-size:11.5px;white-space:nowrap">${esc(fmtTime(e.at))}</td>
+      <td>${chTag(chOf(e))}<div class="id mono" style="font-size:11px;color:var(--ink-3)">${esc(e.path || '')}${e.stream ? ' · 流式' : ''}</div></td>
+      <td>${esc(e.model || '-')}</td>
+      <td>${esc(e.account_label || e.account_id || '-')}</td>
+      <td class="num">${esc(String(e.status || '-'))}</td>
+      <td class="num">${fmt(e.latency_ms)}ms</td>
+      <td class="num">${tok ? fmt(tok) : '-'}</td>
+      <td class="num">${e.attempts > 1 ? fmt(e.attempts) : '-'}</td>
+      <td class="mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.error || '')}">${e.error ? esc(e.error) : '-'}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="9"><div class="empty"><div class="big">暂无请求明细</div>发一条 /v1 或 /code/v1 请求后这里会出现记录（内存保留最近 2000 条）</div></td></tr>';
+}
+
 /* ── 顶栏动作与事件绑定 ───────────────────────────────────────────── */
 function topAction() {
   if (view === 'accounts') openAddAccount();
+  else if (view === 'logs') loadLogs();
   else if (view === 'welfare') wfDaily();
   else if (view === 'sessions') { $('ssText').focus(); $('ssText').scrollIntoView({ block: 'center' }); }
   else if (view === 'billing') loadUsage();
@@ -1316,6 +1430,8 @@ function bind() {
     } catch (err) { if (err.status !== 401) toast(err.message || '切换失败', 'err'); }
   };
   $('accQ').oninput = e => { accQ = e.target.value.trim(); renderAccTable(); };
+  $('lgQ').oninput = e => { logsQ = e.target.value.trim(); renderLogTable(); };
+  $('lgErrs').onchange = e => { logsErrs = e.target.checked; loadLogs().catch(() => {}); };
 
   $('wfBtnSession').onclick = openWelfareSession;
   $('wfBtnCheckIn').onclick = wfCheckIn;
