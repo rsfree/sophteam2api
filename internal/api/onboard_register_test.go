@@ -74,13 +74,40 @@ func TestOnboardRegistersNewAccount(t *testing.T) {
 	if out.Org.ID != "9001" || out.Project.ID != "7001" || out.Key.APIKey == "" {
 		t.Fatalf("后续步骤不对: %+v", out)
 	}
-	if orgBody["name"] == "" || orgBody["unifiedCode"] != "13900000001" {
-		t.Fatalf("建组织请求体不对: %v", orgBody)
+	if orgBody["name"] == "" || orgBody["unifiedCode"] != "13900000001" || orgBody["nickname"] == "" {
+		t.Fatalf("建组织请求体不对（name/unifiedCode/nickname 都必填）: %v", orgBody)
 	}
 	if projBody["name"] == "" {
 		t.Fatalf("建项目请求体不对: %v", projBody)
 	}
 	if !strings.Contains(rec.Body.String(), `"account"`) {
 		t.Fatalf("应已入池: %s", rec.Body.String())
+	}
+}
+
+// 上游拒绝建组织（400）时，错误体必须带上游原始 message，方便面板定位。
+func TestOnboardOrgCreateRejected(t *testing.T) {
+	h := newOnboardHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/sys/login/code":
+			_, _ = w.Write([]byte(`{"status":0,"result":{"token":"eyJhbGciOiJIUzI1NiJ9.session.token"}}`))
+		case r.URL.Path == "/api/orgs/joined-org":
+			_, _ = w.Write([]byte(`{"status":0,"result":[]}`))
+		case r.URL.Path == "/api/orgs" && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"status":1,"message":"组织名称长度需在 2-20 个字符之间","request_id":"rid-400-org"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	rec := h.post(t, `{"phone":"13900000002","code":"111111"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`"stage":"org"`, `"upstream":400`, "组织名称长度需在", `"raw"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("错误体缺少 %s: %s", want, body)
+		}
 	}
 }

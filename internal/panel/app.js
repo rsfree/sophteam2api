@@ -510,11 +510,21 @@ function openOnboard() {
     } catch (e) {
       if (e.status !== 401) {
         const d = e.data || {};
-        const bits = [];
-        if (d.stage) bits.push('环节 ' + d.stage);
-        if (d.code) bits.push(d.code);
-        if (d.upstream) bits.push('上游 ' + d.upstream);
-        say('err', (e.message || '接入失败') + (bits.length ? '（' + bits.join(' / ') + '）' : ''));
+        const meta = [];
+        if (d.stage) meta.push('环节 ' + d.stage);
+        if (d.upstream) meta.push('上游 HTTP ' + d.upstream);
+        if (d.code) meta.push('code ' + d.code);
+        if (d.request_id) meta.push('request_id ' + d.request_id);
+        let html = '<div class="state err">' + esc(e.message || '接入失败') + '</div>';
+        if (meta.length) html += '<div class="hint" style="margin-top:4px">' + esc(meta.join(' · ')) + '</div>';
+        if (d.hint) html += '<div class="hint">' + esc(d.hint) + '</div>';
+        if (d.raw) html += '<div class="hint mono" style="margin-top:4px;word-break:break-all;max-height:140px;overflow:auto;white-space:pre-wrap;background:var(--surface-2);padding:6px;border-radius:6px">' + esc(String(d.raw)) + '</div>';
+        html += '<div class="inline" style="margin-top:8px"><button class="xs" id="obDiagCopy">复制诊断信息</button><span class="sub">服务端日志：docker logs … | grep \[onboard\]</span></div>';
+        if ($('obState')) { $('obState').className = ''; $('obState').innerHTML = html; }
+        const diag = JSON.stringify(Object.assign({ at: new Date().toISOString(), error: e.message }, d), null, 2);
+        if ($('obDiagCopy')) $('obDiagCopy').onclick = async () => {
+          try { await navigator.clipboard.writeText(diag); toast('诊断信息已复制', 'ok'); } catch (_) { toast('复制失败', 'err'); }
+        };
       }
     } finally {
       if ($('obRun')) $('obRun').disabled = false;

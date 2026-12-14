@@ -404,16 +404,26 @@ func (c *Client) Orgs(ctx context.Context, token string) ([]Org, error) {
 // 契约来自控制台 CreateOrganization 表单：name / unifiedCode / nickname。
 // name ≤20、unifiedCode ≤30 且唯一（个人团队实测用手机号）。
 func (c *Client) CreateOrg(ctx context.Context, token, name, code, nickname string) (*Org, error) {
-	body := map[string]any{"name": strings.TrimSpace(name), "unifiedCode": strings.TrimSpace(code)}
-	if strings.TrimSpace(nickname) != "" {
-		body["nickname"] = strings.TrimSpace(nickname)
+	name = strings.TrimSpace(name)
+	// 控制台建组织表单里 name / unifiedCode / nickname 三项都是 required（实测前端规则），
+	// 少传 nickname 会被上游 400 拒绝。
+	if strings.TrimSpace(nickname) == "" {
+		nickname = name
 	}
-	_, status, err := c.do(ctx, http.MethodPost, "/api/orgs", token, nil, body)
+	body := map[string]any{
+		"name":        name,
+		"unifiedCode": strings.TrimSpace(code),
+		"nickname":    strings.TrimSpace(nickname),
+	}
+	raw, status, err := c.do(ctx, http.MethodPost, "/api/orgs", token, nil, body)
 	if err != nil {
 		return nil, err
 	}
 	if status >= 300 {
-		return nil, &APIError{HTTPStatus: status, Message: "建组织失败（HTTP " + strconv.Itoa(status) + "）"}
+		if _, aerr := parseEnvelope(raw, status); aerr != nil {
+			return nil, fmt.Errorf("建组织被上游拒绝: %w", aerr)
+		}
+		return nil, &APIError{HTTPStatus: status, Message: "建组织失败（HTTP " + strconv.Itoa(status) + "）", Raw: json.RawMessage(raw)}
 	}
 	orgs, err := c.Orgs(ctx, token)
 	if err != nil {
@@ -442,22 +452,36 @@ func (c *Client) CreateProject(ctx context.Context, token, orgID, name string) (
 		{"/api/projects", map[string]any{"name": name, "orgId": numOrString(orgID)}},
 	}
 	var last error
+	var notes []string
 	for _, cand := range candidates {
-		_, status, err := c.do(ctx, http.MethodPost, cand.path, token, nil, cand.body)
+		raw, status, err := c.do(ctx, http.MethodPost, cand.path, token, nil, cand.body)
 		if err != nil {
 			last = err
+			notes = append(notes, cand.path+" → "+err.Error())
 			continue
 		}
 		if status >= 300 {
-			last = &APIError{HTTPStatus: status, Message: "建项目失败 " + cand.path + "（HTTP " + strconv.Itoa(status) + "）"}
+			var msg string
+			if _, aerr := parseEnvelope(raw, status); aerr != nil {
+				last = fmt.Errorf("建项目 %s 被上游拒绝: %w", cand.path, aerr)
+				msg = aerr.Error()
+			} else {
+				last = &APIError{HTTPStatus: status, Message: "建项目失败 " + cand.path + "（HTTP " + strconv.Itoa(status) + "）", Raw: json.RawMessage(raw)}
+				msg = last.Error()
+			}
+			notes = append(notes, msg)
 			continue
 		}
 		if projs, perr := c.Projects(ctx, token, orgID); perr == nil && len(projs) > 0 {
 			return &projs[0], nil
 		}
+		notes = append(notes, cand.path+" → 返回成功但没有项目")
 	}
 	if last == nil {
 		last = &APIError{HTTPStatus: http.StatusBadGateway, Message: "建项目后仍没有项目"}
+	}
+	if len(notes) > 1 {
+		return nil, fmt.Errorf("%w（尝试记录：%s）", last, strings.Join(notes, "；"))
 	}
 	return nil, last
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -93,13 +94,26 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 		if status != 0 {
 			body["upstream"] = status
 		}
-		if status == http.StatusUnauthorized && stage != "login" {
+		switch {
+		case status == http.StatusUnauthorized && stage != "login":
 			body["hint"] = "会话已失效：换一条新 token，或改用手机号 + 验证码"
+		case status == http.StatusBadRequest && stage == "org":
+			body["hint"] = "上游拒绝了建组织请求体：看 raw 里的 message（常见是 name/unifiedCode 规则或已被占用）"
+		case status == http.StatusBadRequest && stage == "project":
+			body["hint"] = "上游拒绝了建项目请求体：看 raw 里的 message（可能是路径/字段名不符）"
 		}
+		rawText := ""
 		var ae *onboard.APIError
-		if errors.As(err, &ae) && len(ae.Raw) > 0 && len(ae.Raw) < 2000 {
-			body["raw"] = string(ae.Raw)
+		if errors.As(err, &ae) && len(ae.Raw) > 0 {
+			rawText = strings.TrimSpace(string(ae.Raw))
+			if len(rawText) > 800 {
+				rawText = rawText[:800] + "…"
+			}
+			body["raw"] = rawText
 		}
+		// 诊断信息落服务端日志（docker logs 可查），不含密钥
+		log.Printf("[onboard] FAIL stage=%s upstream=%d code=%s rid=%s msg=%q raw=%q err=%v",
+			stage, status, code, rid, msg, rawText, err)
 		writeJSON(w, httpStatusFor(err), body)
 	}
 
@@ -347,6 +361,15 @@ func (s *Server) onboardAccount(w http.ResponseWriter, r *http.Request) {
 		out["errors"] = errs
 	}
 	out["warnings"] = warnings
+	orgID, projID := "", ""
+	if o, ok := out["org"].(onboard.Org); ok {
+		orgID = o.ID
+	}
+	if pj, ok := out["project"].(onboard.Project); ok {
+		projID = pj.ID
+	}
+	log.Printf("[onboard] OK org=%s project=%s org_created=%v project_created=%v models=%v warnings=%d errors=%d",
+		orgID, projID, out["org_created"] == true, out["project_created"] == true, out["models_count"], len(warnings), len(errs))
 	writeJSON(w, http.StatusOK, out)
 }
 
