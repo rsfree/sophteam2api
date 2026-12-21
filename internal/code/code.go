@@ -75,6 +75,10 @@ func New(cfg Config) *Runner {
 	return &Runner{cfg: cfg}
 }
 
+func (r *Runner) DefaultModel() string { return strings.TrimSpace(r.cfg.DefaultModel) }
+
+func (r *Runner) DefaultWorkDir() string { return firstNonEmpty(r.cfg.DefaultWorkDir, "/tmp") }
+
 // Request 一次编码任务。
 type Request struct {
 	Prompt         string `json:"prompt"`
@@ -151,7 +155,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 	}
 
 	model := firstNonEmpty(req.Model, r.cfg.DefaultModel)
-	workDir := firstNonEmpty(req.WorkDir, r.cfg.DefaultWorkDir, "/tmp")
+	workDir := firstNonEmpty(req.WorkDir, r.DefaultWorkDir())
 	mode := firstNonEmpty(req.PermissionMode, r.cfg.PermissionMode)
 
 	args := []string{
@@ -255,7 +259,6 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 			}
 		})
 	})
-	defer initFail.Stop()
 
 	events := make(chan []byte, 64)
 	errs := make(chan error, 1)
@@ -276,6 +279,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 	}()
 
 	go func() {
+		defer initFail.Stop()
 		defer close(events)
 		defer os.RemoveAll(payloadDir)
 		defer cancel()
@@ -289,6 +293,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 			}
 			if done, ok := handledInit(line, initID); ok {
 				if done {
+					initFail.Stop()
 					initOnce.Do(sendPrompt)
 					continue
 				}

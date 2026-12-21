@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/rsfree/sophteam2api/internal/code"
 )
 
 func authReq(t *testing.T, token string) *http.Request {
@@ -44,5 +46,39 @@ func TestAuthorizedCode(t *testing.T) {
 	r.Header.Set("x-api-key", "loc")
 	if !s.authorizedCode(r) {
 		t.Fatal("x-api-key 也应接受 LOCAL_KEY")
+	}
+}
+
+func TestCodeNeverFallsBackToGenericAdmin(t *testing.T) {
+	s := &Server{LocalKey: randToken(16), Code: code.New(code.Config{})}
+	r := authReq(t, s.LocalKey)
+	if !s.authorized(r) || s.authorizedCode(r) {
+		t.Fatal("本地身份回落只能保留在通用管理入口")
+	}
+	s.CodeAllowLocalKey = true
+	if !s.authorizedCode(r) {
+		t.Fatal("显式启用后应允许推理")
+	}
+	mux := http.NewServeMux()
+	s.registerCode(mux, PanelAPI)
+	s.registerCodeCredential(mux, PanelAPI)
+	for _, tc := range []struct{ method, path string }{{"POST", "run"}, {"GET", "models"}, {"GET", "status"}, {"GET", "accounts"}, {"POST", "credential"}} {
+		req := httptest.NewRequest(tc.method, PanelAPI+"/code/"+tc.path, nil)
+		req.Header.Set("x-api-key", s.LocalKey)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != 401 {
+			t.Errorf("管理入口 %s 返回 %d", tc.path, w.Code)
+		}
+	}
+	s.LocalKey = ""
+	r = authReq(t, "")
+	r.RemoteAddr = "127.0.0.1:80"
+	if !s.authorized(r) || s.authorizedCode(r) || s.codeAdmin(r) {
+		t.Fatal("Code 接口不能回落到回环地址")
+	}
+	s.AdminKey = randToken(16)
+	if !s.codeAdmin(authReq(t, s.AdminKey)) {
+		t.Fatal("管理身份应通过")
 	}
 }

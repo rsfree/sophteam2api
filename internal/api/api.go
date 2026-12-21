@@ -155,10 +155,15 @@ func (s *Server) authorizedLocal(r *http.Request) bool {
 // 默认只认 ADMIN_KEY；SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true 时才接受 LOCAL_KEY。
 // 面板管理面与 /panel/api/code/run（dont_ask）始终只认 ADMIN_KEY。
 func (s *Server) authorizedCode(r *http.Request) bool {
-	if s.authorized(r) {
+	if s.codeAdmin(r) {
 		return true
 	}
 	return s.CodeAllowLocalKey && s.authorizedLocal(r)
+}
+
+// Code 管理接口禁止沿用通用管理面的本地身份回落。
+func (s *Server) codeAdmin(r *http.Request) bool {
+	return s.AdminKey != "" && callerToken(r) == s.AdminKey
 }
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {

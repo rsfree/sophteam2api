@@ -35,7 +35,7 @@ func (s *Server) codeGuard(w http.ResponseWriter, r *http.Request) bool {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "编码通道未启用"})
 		return false
 	}
-	if !s.authorized(r) {
+	if !s.codeAdmin(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
 		return false
 	}

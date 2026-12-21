@@ -20,6 +20,7 @@ type engineEventCompact struct {
 	InputTokens     int
 	OutputTokens    int
 	CacheReadTokens int
+	MessageID       string
 	Text            string
 	ToolID          string
 	Tool            string
@@ -65,25 +66,28 @@ type resultProbe struct {
 		CacheCreationInputTokens int     `json:"cacheCreationInputTokens"`
 		CostUSD                  float64 `json:"costUSD"`
 	} `json:"modelUsage"`
-	TotalCredits float64 `json:"total_credits"`
-	DurationMS   int64   `json:"duration_ms"`
-	NumTurns     int     `json:"num_turns"`
-	Message      struct {
-		// assistant 事件带 message.usage（真实 token + ratio + 该条回复 credits）。
-		// 首条同 id 的流式 assistant 事件（只有 text）usage 全 0，跳过。
-		Usage   usageProbe `json:"usage"`
-		Content []struct {
-			Type      string          `json:"type"`
-			Text      string          `json:"text"`
-			Thinking  string          `json:"thinking"`
-			ID        string          `json:"id"`
-			Name      string          `json:"name"`
-			Input     json.RawMessage `json:"input"`
-			ToolUseID string          `json:"tool_use_id"`
-			Content   json.RawMessage `json:"content"`
-			IsError   bool            `json:"is_error"`
-		} `json:"content"`
-	} `json:"message"`
+	TotalCredits float64         `json:"total_credits"`
+	DurationMS   int64           `json:"duration_ms"`
+	NumTurns     int             `json:"num_turns"`
+	Message      json.RawMessage `json:"message"`
+}
+
+type messageProbe struct {
+	// assistant 事件带 message.usage（真实 token + ratio + 该条回复 credits）。
+	// 首条同 id 的流式 assistant 事件（只有 text）usage 全 0，跳过。
+	ID      string     `json:"id"`
+	Usage   usageProbe `json:"usage"`
+	Content []struct {
+		Type      string          `json:"type"`
+		Text      string          `json:"text"`
+		Thinking  string          `json:"thinking"`
+		ID        string          `json:"id"`
+		Name      string          `json:"name"`
+		Input     json.RawMessage `json:"input"`
+		ToolUseID string          `json:"tool_use_id"`
+		Content   json.RawMessage `json:"content"`
+		IsError   bool            `json:"is_error"`
+	} `json:"content"`
 }
 
 // parseEngine 把一行引擎 JSON 拆成零到多个可下发事件。
@@ -101,6 +105,11 @@ func parseEngine(line []byte) []engineEventCompact {
 	if json.Unmarshal(line, &probe) != nil {
 		return nil
 	}
+	// 错误终态的 message 可以是字符串，不能让它遮蔽 result 的计数。
+	var message messageProbe
+	if (probe.Type == "assistant" || probe.Type == "user") && json.Unmarshal(probe.Message, &message) != nil {
+		return nil
+	}
 	switch probe.Type {
 	case "assistant":
 		var out []engineEventCompact
@@ -112,7 +121,7 @@ func parseEngine(line []byte) []engineEventCompact {
 			out = append(out, engineEventCompact{Kind: "text", Text: text.String()})
 			text.Reset()
 		}
-		for _, c := range probe.Message.Content {
+		for _, c := range message.Content {
 			switch c.Type {
 			case "thinking":
 				// 推理过程单独成事件，由上层决定映射成 reasoning_content
@@ -143,7 +152,7 @@ func parseEngine(line []byte) []engineEventCompact {
 		// assistant 的 message.usage 是该条模型回复的真实用量：引擎在发起工具调用
 		// 挂起（没有 result 事件）时，这是唯一能拿到的本轮 token 与扣费来源；
 		// 最终答复时随后到达的 result 事件会用会话累计值覆盖它。
-		if u := probe.Message.Usage; u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 {
+		if u := message.Usage; u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 || u.ContextRatio > 0 || u.Credits > 0 {
 			out = append(out, engineEventCompact{
 				Kind:            "usage",
 				InputTokens:     u.InputTokens,
@@ -153,10 +162,13 @@ func parseEngine(line []byte) []engineEventCompact {
 				Credits:         u.Credits,
 			})
 		}
+		for i := range out {
+			out[i].MessageID = message.ID
+		}
 		return out
 	case "user":
 		var out []engineEventCompact
-		for _, c := range probe.Message.Content {
+		for _, c := range message.Content {
 			if c.Type == "tool_result" {
 				out = append(out, engineEventCompact{
 					Kind:    "tool_result",
@@ -168,14 +180,15 @@ func parseEngine(line []byte) []engineEventCompact {
 		}
 		return out
 	case "result":
+		kind := "result"
 		if probe.IsError {
+			kind = "error"
 			if probe.ErrorCode == 406 {
-				return []engineEventCompact{{Kind: "refused"}}
+				kind = "refused"
 			}
-			return []engineEventCompact{{Kind: "error"}}
 		}
 		return []engineEventCompact{{
-			Kind:            "result",
+			Kind:            kind,
 			Ratio:           probe.Usage.ContextRatio,
 			Credits:         probe.TotalCredits,
 			DurationMS:      probe.DurationMS,
@@ -210,20 +223,15 @@ func rawText(raw json.RawMessage) string {
 	return ""
 }
 
-// sumModelUsage 汇总 modelUsage 里的输入/输出 token。
-//
-// 优先用 modelUsage（SDK 的 ModelUsage 按模型给出真实计数），顶层 usage
-// 只是兜底——实测它恒为 0，真值只在 modelUsage 里。
-//
-// 我们的 /code 每请求都是新会话，因此会话累计值等于本轮用量。
+// modelUsage 中无有效计数的字段回退到顶层 usage。
 func sumModelUsage(probe resultProbe, pick func(in, out int) int) int {
-	if len(probe.ModelUsage) > 0 {
-		var in, out int
-		for _, m := range probe.ModelUsage {
-			in += m.InputTokens
-			out += m.OutputTokens
-		}
-		return pick(in, out)
+	var in, out int
+	for _, m := range probe.ModelUsage {
+		in += m.InputTokens
+		out += m.OutputTokens
+	}
+	if n := pick(in, out); n > 0 {
+		return n
 	}
 	return pick(probe.Usage.InputTokens, probe.Usage.OutputTokens)
 }
@@ -236,7 +244,16 @@ func sumCacheReadTokens(probe resultProbe) int {
 		for _, m := range probe.ModelUsage {
 			n += m.CacheReadInputTokens
 		}
-		return n
+		if n > 0 {
+			return n
+		}
 	}
 	return probe.Usage.CacheReadInputTokens
+}
+
+func (ev engineEventCompact) meta() engineMeta {
+	return engineMeta{
+		Credits: ev.Credits, NumTurns: ev.NumTurns, DurationMS: ev.DurationMS, Ratio: ev.Ratio,
+		InputTokens: ev.InputTokens, OutputTokens: ev.OutputTokens, CacheReadTokens: ev.CacheReadTokens,
+	}
 }

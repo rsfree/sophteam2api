@@ -46,18 +46,18 @@ func TestParseToolsRejectsUnsupported(t *testing.T) {
 	}
 }
 
-func TestToolCallIDNormalizesBothForms(t *testing.T) {
-	cases := map[string]string{
-		`1`:     "1",
-		`"c1"`:  "c1",
-		`"a-b"`: "a-b",
-		`""`:    "",
-	}
-	for in, want := range cases {
-		got := toolCallID(json.RawMessage(in))
-		if got != want {
-			t.Errorf("toolCallID(%s) = %q，期望 %q", in, got, want)
+func TestToolCallIDPreservesBothForms(t *testing.T) {
+	p := toolPool{byID: make(map[string]*toolSession)}
+	for _, raw := range []string{`1`, `"1"`, `"c1"`, `"a-b"`, `""`, `1`} {
+		ts := &toolSession{}
+		p.put(ts, []mcp.Call{{ID: json.RawMessage(raw)}})
+		id := ts.calls[0].ID
+		if !strings.HasPrefix(id, toolIDPrefix) || string(ts.mcpIDs[id]) != raw || p.peek(id) != ts {
+			t.Fatalf("网关 ID 未映射原始 ID %s", raw)
 		}
+	}
+	if len(p.byID) != 6 {
+		t.Fatal("不同会话的相同 MCP ID 不能覆盖彼此")
 	}
 }
 
@@ -82,6 +82,10 @@ func TestLastToolMessagesNoneWhenMiddle(t *testing.T) {
 	if got := lastToolMessages(msgs); len(got) != 0 {
 		t.Fatalf("末尾不是工具结果时不应进入回填路径: %+v", got)
 	}
+}
+
+func driveTurn(ctx context.Context, sess *code.Session, onText func(string), pending int) *turnOutcome {
+	return (&toolSession{sess: sess, pending: pending}).driveTurn(ctx, onText)
 }
 
 func newDriveSession() (*code.Session, chan []byte, chan mcp.Call, chan error) {
@@ -174,7 +178,7 @@ func TestDriveTurnClosedEventsWithoutTerminal(t *testing.T) {
 
 // ── 输出帧契约 ────────────────────────────
 
-// 流式工具调用必须按 role → content → tool_calls → finish=tool_calls → [DONE] 输出，
+// 流式工具调用必须按 role → content → tool_calls → finish=tool_calls → usage → [DONE] 输出，
 // 且每帧是合法 JSON：客户端按帧解析，顺序错会拼不出调用。
 func TestWriteToolTurnCallsStreamFrameOrder(t *testing.T) {
 	calls := []toolCall{
@@ -229,7 +233,7 @@ func TestWriteToolTurnCallsStreamFrameOrder(t *testing.T) {
 		}
 	}
 	// 末帧前有一个标准 usage chunk（choices 为空数组）
-	want := []string{"role", "content", "tool_calls", "tool_calls", "usage", "finish", "done"}
+	want := []string{"role", "content", "tool_calls", "tool_calls", "finish", "usage", "done"}
 	if strings.Join(kinds, ",") != strings.Join(want, ",") {
 		t.Fatalf("帧序 = %v，期望 %v", kinds, want)
 	}
@@ -602,8 +606,7 @@ func TestSubtractAndAddUsage(t *testing.T) {
 func TestRecordToolUsage(t *testing.T) {
 	var e reqlog.Entry
 	meta := engineMeta{InputTokens: 1523, OutputTokens: 35, Credits: 0.0221}
-	usage := usageMap(meta, "x", 1_000_000)
-	recordToolUsage(&e, meta, usage)
+	meta.withEstimates("x", 1_000_000).record(&e)
 	if e.PromptTokens != 1523 || e.OutputTokens != 35 || e.Credits != 0.0221 {
 		t.Fatalf("reqlog = %+v", e)
 	}

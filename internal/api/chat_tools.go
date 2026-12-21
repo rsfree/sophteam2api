@@ -17,6 +17,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -30,14 +31,10 @@ import (
 )
 
 const (
-	// toolCollectWindow 收并行工具调用的静默窗口。
-	// 引擎在等回填时不会再发事件，所以窗口结束后可以安全返回。
+	// 收集并行调用及紧邻的用量修正。没有用量时额外等待 assistant 收尾。
 	toolCollectWindow = 120 * time.Millisecond
-	// toolUsageWait 是挂起前等待本轮 assistant 收尾事件（含 message.usage）的上限。
-	// 实测引擎先发 tools/call 控制请求，~200–300ms 后才输出带 usage 的 assistant
-	// 事件；不等待就会让首轮响应的 usage / credits 全为 0。仅作兜底，收到即返回。
-	toolUsageWait = 1500 * time.Millisecond
-	// toolSessionTTL 会话在池里的最长存活时间。
+	toolUsageWait     = 1500 * time.Millisecond
+	// toolSessionTTL 是挂起会话的空闲上限。
 	toolSessionTTL = 10 * time.Minute
 )
 
@@ -52,13 +49,13 @@ type openAIFunction struct {
 //	tools:     {"type":"function","function":{"name":...}}
 //	functions: {"name":...,"description":...,"parameters":...}   ← 旧字段，少一层
 type openAITool struct {
-	Type     string          `json:"type"`
+	Type     json.RawMessage `json:"type"`
 	Function *openAIFunction `json:"function"`
 	openAIFunction
 }
 
 // parseTools 把 OpenAI tools / 旧版 functions 转成 MCP 工具定义。
-// parameters 是 JSON Schema，与 MCP 的 inputSchema 同构，逐字节透传。
+// parameters 与 MCP 的 inputSchema 同构。
 func parseTools(raw json.RawMessage) ([]mcp.Tool, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
@@ -69,14 +66,18 @@ func parseTools(raw json.RawMessage) ([]mcp.Tool, error) {
 	}
 	out := make([]mcp.Tool, 0, len(list))
 	for _, t := range list {
+		if len(t.Type) > 0 {
+			var typ string
+			if json.Unmarshal(t.Type, &typ) != nil || typ != "function" {
+				return nil, fmt.Errorf("不支持的工具类型")
+			}
+		}
 		fn := t.Function
 		if fn == nil {
-			// 旧版 functions 形态：字段直接平铺。
 			fn = &t.openAIFunction
-		} else if t.Type != "" && t.Type != "function" {
-			// 只支持 type=function；其它类型（内置 web_search 等）显式拒绝，
-			// 静默忽略会让客户端以为工具已生效。
-			return nil, fmt.Errorf("不支持的工具类型: %s", t.Type)
+		}
+		if len(fn.Parameters) > 0 && fn.Parameters[0] != '{' {
+			return nil, fmt.Errorf("parameters 必须是 JSON 对象")
 		}
 		if strings.TrimSpace(fn.Name) == "" {
 			return nil, fmt.Errorf("工具缺少 name")
@@ -92,7 +93,8 @@ func parseTools(raw json.RawMessage) ([]mcp.Tool, error) {
 
 // toolChoiceNone 判断客户端是否要求禁用工具。
 func toolChoiceNone(raw json.RawMessage) bool {
-	return strings.Contains(string(raw), `"none"`)
+	var choice string
+	return json.Unmarshal(raw, &choice) == nil && choice == "none"
 }
 
 // firstNonEmptyRaw 返回第一个非空的 JSON 片段，用于 tools / functions 兼容。
@@ -105,92 +107,112 @@ func firstNonEmptyRaw(vals ...json.RawMessage) json.RawMessage {
 	return nil
 }
 
-// prepareToolTurn 决定本轮按哪条路径处理，并生成新会话所需的 prompt。
-//
-// 顺序是硬约束：脏历史折叠必须在生成 prompt 之前，否则孤儿工具结果进不了
-// 引擎（实测表现为模型对折叠内容一无所知，回一句「Ready — what would you
-// like me to work on」）。回填轮不需要 prompt，直接返回空串。
-func prepareToolTurn(req *chatRequest) (string, []chatMessage, error) {
-	if msgs, folded := foldOrphanToolResults(req.Messages); folded > 0 {
-		req.Messages = msgs
+// pairToolHistory 只把结果与它之前声明的调用配对。
+func pairToolHistory(msgs []chatMessage) (map[*toolCall]bool, map[int]bool) {
+	open := make(map[string]*toolCall)
+	closed, paired := make(map[*toolCall]bool), make(map[int]bool)
+	for i, m := range msgs {
+		switch m.Role {
+		case "assistant":
+			for j := range m.ToolCalls {
+				if id := strings.TrimSpace(m.ToolCalls[j].ID); id != "" {
+					open[id] = &m.ToolCalls[j]
+				}
+			}
+		case "tool", "function":
+			id := strings.TrimSpace(m.ToolCallID)
+			if tc := open[id]; tc != nil {
+				closed[tc], paired[i] = true, true
+				delete(open, id)
+			}
+		}
 	}
-	backfill := lastToolMessages(req.Messages)
+	return closed, paired
+}
+
+// 先检查原始尾段，避免重复结果折叠成 user 后挡住有效回填。
+func prepareToolTurn(req *chatRequest) (string, []chatMessage, error) {
+	tail := lastToolMessages(req.Messages)
+	var backfill []chatMessage
+	seen := make(map[string]bool)
+	invalid := false
+	for _, m := range tail {
+		id := strings.TrimSpace(m.ToolCallID)
+		if id != "" && seen[id] {
+			continue
+		}
+		seen[id] = true
+		if id == "" || toolsPool.peek(id) == nil {
+			// 已签发的调用不能因重放或过期而悄悄启动新进程。
+			if strings.HasPrefix(id, toolIDPrefix) {
+				return "", nil, fmt.Errorf("工具调用已失效")
+			}
+			invalid = true
+			continue
+		}
+		m.ToolCallID = id
+		backfill = append(backfill, m)
+	}
 	if len(backfill) > 0 {
+		_, paired := pairToolHistory(req.Messages)
+		for i, m := range req.Messages[:len(req.Messages)-len(tail)] {
+			if (m.Role == "tool" || m.Role == "function") && !paired[i] {
+				invalid = true
+			}
+		}
+		if invalid {
+			return "", nil, fmt.Errorf("不能混合孤儿结果和会话回填")
+		}
 		return "", backfill, nil
 	}
+	req.Messages, _ = foldOrphanToolResults(req.Messages)
 	prompt, err := flattenMessages(req.Messages)
-	if err != nil {
-		return "", nil, err
-	}
-	return prompt, nil, nil
+	return prompt, nil, err
 }
 
-// lastToolMessages 取出最后一段连续的 role:tool 消息（一次回填可能多个）。
 func lastToolMessages(msgs []chatMessage) []chatMessage {
-	var out []chatMessage
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "tool" && msgs[i].Role != "function" {
-			break
-		}
-		out = append([]chatMessage{msgs[i]}, out...)
+	i := len(msgs)
+	for i > 0 && (msgs[i-1].Role == "tool" || msgs[i-1].Role == "function") {
+		i--
 	}
-	return out
+	return msgs[i:]
 }
 
-// foldOrphanToolResults 把找不到挂起会话的工具结果折叠成用户文本。
-//
-// 这是 agent CLI 上下文压缩、工具中断后的典型脏历史：直接回 404 会让用户
-// 只能弃会话。按适配契约，孤儿结果折叠成文本不丢语义，模型能准确复述。
-// 同一 id 重复出现时只有第一次可能命中，其余按孤儿处理。
 func foldOrphanToolResults(msgs []chatMessage) ([]chatMessage, int) {
+	_, paired := pairToolHistory(msgs)
 	seen := map[string]bool{}
-	out := make([]chatMessage, 0, len(msgs))
+	out := append([]chatMessage(nil), msgs...)
 	folded := 0
-	for _, m := range msgs {
+	for i, m := range msgs {
 		if m.Role != "tool" && m.Role != "function" {
-			out = append(out, m)
 			continue
 		}
 		id := strings.TrimSpace(m.ToolCallID)
-		duplicate := id != "" && seen[id]
-		if id != "" {
+		if paired[i] || (id != "" && !seen[id] && toolsPool.peek(id) != nil) {
 			seen[id] = true
-		}
-		if !duplicate && id != "" && toolsPool.peek(id) != nil {
-			out = append(out, m)
 			continue
 		}
-		quoted, _ := json.Marshal("（工具返回：" + contentText(m.Content) + "）")
-		out = append(out, chatMessage{Role: "user", Content: quoted})
+		quoted, _ := json.Marshal(foldedToolResultText(contentText(m.Content)))
+		out[i] = chatMessage{Role: "user", Content: quoted}
 		folded++
 	}
 	return out, folded
 }
 
-// toolCallID 把 MCP 的 JSON-RPC id 规范成 OpenAI 的 tool_call_id 字符串。
-// MCP id 可能是数字 1 或字符串 "c1"，OpenAI 要求字符串。
-func toolCallID(id json.RawMessage) string {
-	s := strings.TrimSpace(string(id))
-	if unq := strings.Trim(s, `"`); unq != s {
-		return unq
-	}
-	return s
-}
-
-// ── 会话池 ────────────────────────────────────────────────
+const toolIDPrefix = "call_st_"
 
 type toolSession struct {
-	sess   *code.Session
-	mcpIDs map[string]json.RawMessage // tool_call_id → MCP JSON-RPC id
-	at     time.Time
-	// prior 是挂起前已上报给客户端的累计用量（会话累计口径）。
-	// 引擎 result.usage 是整个会话的累计值，续跑时减去它才得到本次 HTTP 请求的增量，
-	// 否则同一批 token 会在多轮响应里重复计数。
-	prior engineMeta
-	// pending 是同一条 assistant 消息里已声明、但引擎尚未交付的并行工具调用数。
-	// 引擎把多个 tool_use 依次交付（上一个回填后才发下一个 control_request），
-	// 后续交付没有新的模型推理、没有新的 usage 事件，不能按"新的一轮"去等用量。
-	pending int
+	// mu 覆盖一次完整的 Respond + driveTurn。池锁只保护索引和 at。
+	mu                      sync.Mutex
+	sess                    *code.Session
+	owner                   [sha256.Size]byte
+	alias, display, workdir string
+	mcpIDs                  map[string]json.RawMessage
+	calls                   []toolCall
+	at                      time.Time
+	prior                   engineMeta
+	pending                 int
+	seenMessages            map[string]bool
 }
 
 type toolPool struct {
@@ -200,63 +222,98 @@ type toolPool struct {
 
 var toolsPool = &toolPool{byID: map[string]*toolSession{}}
 
-func (p *toolPool) put(ids []string, ts *toolSession, idMap map[string]json.RawMessage) {
+// put 在发布索引前保存原始 JSON-RPC ID，数字和字符串不做归一化。
+func (p *toolPool) put(ts *toolSession, calls []mcp.Call) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	ts.mcpIDs = idMap
 	ts.at = time.Now()
-	for _, id := range ids {
-		p.byID[id] = ts
+	ts.calls = make([]toolCall, len(calls))
+	ts.mcpIDs = make(map[string]json.RawMessage, len(calls))
+	for i, c := range calls {
+		id := toolIDPrefix + randToken(16)
+		for p.byID[id] != nil {
+			id = toolIDPrefix + randToken(16)
+		}
+		tc := &ts.calls[i]
+		tc.ID, tc.Type = id, "function"
+		tc.Function.Name, tc.Function.Arguments = c.Name, string(c.Arguments)
+		ts.mcpIDs[id], p.byID[id] = c.ID, ts
 	}
 }
 
-// take 取出会话并从索引里移除指定 id；会话本身仍可被其它 id 引用
-// （并行调用会共享同一个 Session）。
-func (p *toolPool) take(id string) *toolSession {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	ts := p.byID[id]
-	if ts == nil {
-		return nil
-	}
-	delete(p.byID, id)
-	ts.at = time.Now()
-	return ts
-}
-
-// peek 只读查询，不消耗。用于判定某个 tool 消息是不是孤儿。
 func (p *toolPool) peek(id string) *toolSession {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.byID[id]
 }
 
+// lockBatch 成功后由调用方解锁。等待会话锁时不占池锁，拿到锁后重新验证全部索引。
+func (p *toolPool) lockBatch(batch []chatMessage, owner [sha256.Size]byte) *toolSession {
+	if len(batch) == 0 {
+		return nil
+	}
+	ts := p.peek(batch[0].ToolCallID)
+	if ts == nil || ts.owner != owner {
+		return nil
+	}
+	ts.mu.Lock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, m := range batch {
+		id := m.ToolCallID
+		if p.byID[id] != ts || ts.mcpIDs[id] == nil || time.Since(ts.at) >= toolSessionTTL {
+			ts.mu.Unlock()
+			return nil
+		}
+	}
+	return ts
+}
+
+// consume 只在整批校验及请求策略检查通过后调用，此时 ts.mu 已锁定。
+func (p *toolPool) consume(ts *toolSession, batch []chatMessage) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, m := range batch {
+		delete(p.byID, m.ToolCallID)
+	}
+	ts.at = time.Now()
+}
+
 func (p *toolPool) release(ts *toolSession) {
 	p.mu.Lock()
-	for id, v := range p.byID {
-		if v == ts {
+	defer p.mu.Unlock()
+	for id := range ts.mcpIDs {
+		if p.byID[id] == ts {
+			delete(p.byID, id)
+		}
+	}
+}
+
+func (p *toolPool) gc() int {
+	p.mu.Lock()
+	cutoff := time.Now().Add(-toolSessionTTL)
+	dead := make(map[*toolSession]bool)
+	for id, ts := range p.byID {
+		if ts.at.After(cutoff) {
+			continue
+		}
+		if _, checked := dead[ts]; !checked {
+			dead[ts] = ts.mu.TryLock()
+		}
+		if dead[ts] {
 			delete(p.byID, id)
 		}
 	}
 	p.mu.Unlock()
-}
-
-// gc 回收过期会话。会话是真实进程，漏回收会累积占用。
-func (p *toolPool) gc() {
-	p.mu.Lock()
-	var dead []*toolSession
-	seen := map[*toolSession]bool{}
-	for id, ts := range p.byID {
-		if time.Since(ts.at) > toolSessionTTL && !seen[ts] {
-			seen[ts] = true
-			dead = append(dead, ts)
+	closed := 0
+	for ts, locked := range dead {
+		if locked {
+			ts.sess.Close()
+			ts.mu.Unlock()
+			closed++
 		}
-		delete(p.byID, id)
 	}
-	p.mu.Unlock()
-	for _, ts := range dead {
-		ts.sess.Close()
-	}
+	return closed
 }
 
 func init() {
@@ -285,360 +342,168 @@ type turnOutcome struct {
 	ToolUses int
 }
 
-// driveTurn 读到「引擎给出最终结果」或「引擎发起工具调用」为止。
-// onText 非空时逐段下发正文（流式用）。
-func driveTurn(ctx context.Context, sess *code.Session, onText func(string), pendingParallel int) *turnOutcome {
-	var b strings.Builder
-	var rsn strings.Builder
-	var meta engineMeta
-	seenTools := map[string]struct{}{}
-	emit := func(t string) {
-		b.WriteString(t)
-		if onText != nil {
-			onText(t)
-		}
+// driveTurn 读到引擎终态或一批待回填调用。会话锁覆盖整个读取过程。
+func (ts *toolSession) driveTurn(ctx context.Context, onText func(string)) *turnOutcome {
+	sess := ts.sess
+	out := &turnOutcome{}
+	var b, rsn strings.Builder
+	seenTools := make(map[string]bool)
+	current := make(map[string]bool)
+	if ts.seenMessages == nil {
+		ts.seenMessages = make(map[string]bool)
 	}
-	think := func(t string) { rsn.WriteString(t) }
-	for {
-		// 先非阻塞地把已到达的事件消费掉：事件流是有序的（正文先于工具调用），
-		// 而 select 在多通道就绪时随机选择，直接双通道 select 会丢掉挂起前的正文。
-		select {
-		case line, ok := <-sess.Events:
-			if !ok {
-				out := finishOnEOF(b.String(), sess, meta)
-				out.Reasoning = rsn.String()
-				return out
-			}
-			if kind, err := applyEvents(line, emit, think, seenTools, &meta); kind != turnNone {
-				out := &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Err: err, Engine: meta}
-				out.Refused = kind == turnRefused
-				return out
-			}
-			continue
-		default:
+	defer func() {
+		out.Text, out.Reasoning, out.ToolUses = b.String(), rsn.String(), len(seenTools)
+		for id := range current {
+			ts.seenMessages[id] = true
 		}
+	}()
 
+	var quiet, deadline <-chan time.Time
+	calls, events := sess.Calls, sess.Events
+	for {
 		select {
 		case <-ctx.Done():
-			return &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Err: ctx.Err()}
-
-		case call, ok := <-sess.Calls:
+			out.Err = ctx.Err()
+			return out
+		case call, ok := <-calls:
 			if !ok {
-				return &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Err: fmt.Errorf("会话已结束")}
+				calls = nil
+				continue
 			}
-			calls := []mcp.Call{call}
-			// 并行调用会连发多条 mcp_message，用静默窗口收齐。
-			deadline := time.After(toolCollectWindow)
-			collecting := true
-			for collecting {
-				select {
-				case c, ok := <-sess.Calls:
-					if !ok {
-						collecting = false
+			if len(out.Calls) == 0 {
+				deadline = time.After(toolCollectWindow + toolUsageWait)
+			}
+			out.Calls = append(out.Calls, call)
+			quiet = time.After(toolCollectWindow)
+		case <-quiet:
+			if out.Engine.sawUsage || ts.pending > 0 {
+				return out
+			}
+			quiet = nil
+		case <-deadline:
+			return out
+		case line, ok := <-events:
+			if !ok {
+				out.Err = <-sess.Errs
+				if out.Err == nil {
+					out.Err = fmt.Errorf("事件流提前结束")
+				}
+				return out
+			}
+			for _, ev := range parseEngine(line) {
+				if ev.MessageID != "" {
+					if ts.seenMessages[ev.MessageID] {
 						continue
 					}
-					calls = append(calls, c)
-				case <-deadline:
-					collecting = false
-				case <-ctx.Done():
-					return &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Calls: calls, Err: ctx.Err()}
+					current[ev.MessageID] = true
 				}
-			}
-			// 引擎先发 tools/call，再输出本轮 assistant 的收尾事件（前导文本、
-			// 思考、message.usage）。挂起前等 usage 到达，避免首轮 usage/credits 为 0。
-			// 例外：pendingParallel>0 说明这是同一条 assistant 消息里排队中的并行调用，
-			// 引擎不会再有新的 usage 事件（该消息的用量已随首个调用报过），直接交付。
-			if !meta.sawUsage && pendingParallel <= 0 {
-				wait := time.NewTimer(toolUsageWait)
-			waitLoop:
-				for {
-					select {
-					case <-ctx.Done():
-						wait.Stop()
-						return &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Calls: calls, Engine: meta, Err: ctx.Err()}
-					case <-wait.C:
-						break waitLoop
-					case line, ok := <-sess.Events:
-						if !ok {
-							break waitLoop
-						}
-						if kind, err := applyEvents(line, emit, think, seenTools, &meta); kind != turnNone {
-							wait.Stop()
-							out := &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Calls: calls, Engine: meta, Err: err}
-							out.Refused = kind == turnRefused
-							return out
-						}
-						if meta.sawUsage {
-							break waitLoop
-						}
+				switch ev.Kind {
+				case "text":
+					b.WriteString(ev.Text)
+					if onText != nil {
+						onText(ev.Text)
 					}
+				case "thinking":
+					rsn.WriteString(ev.Text)
+				case "tool_use":
+					if strings.HasPrefix(ev.Tool, "mcp__") {
+						key := ev.ToolID
+						if key == "" {
+							key = ev.Tool + "\x00" + ev.Args
+						}
+						seenTools[key] = true
+					}
+				case "usage":
+					// 同轮快照只取最后一条。继续收取静默窗口内的修正和并行调用。
+					out.Engine = ev.meta()
+					out.Engine.sawUsage = true
+					if len(out.Calls) > 0 && ts.pending == 0 {
+						quiet = time.After(toolCollectWindow)
+					}
+				case "refused", "error", "result":
+					out.Calls = nil
+					out.Engine = ev.meta()
+					out.Refused = ev.Kind == "refused"
+					if ev.Kind == "error" {
+						out.Err = errEngine
+					}
+					return out
 				}
-				wait.Stop()
-			}
-			return &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Calls: calls, Engine: meta, ToolUses: len(seenTools)}
-
-		case line, ok := <-sess.Events:
-			if !ok {
-				out := finishOnEOF(b.String(), sess, meta)
-				out.Reasoning = rsn.String()
-				return out
-			}
-			if kind, err := applyEvents(line, emit, think, seenTools, &meta); kind != turnNone {
-				out := &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Err: err, Engine: meta}
-				out.Refused = kind == turnRefused
-				return out
 			}
 		}
 	}
 }
 
-// finishOnEOF 处理事件流提前关闭：必须报错，不能伪造成功终态。
-func finishOnEOF(text string, sess *code.Session, meta engineMeta) *turnOutcome {
-	if err := <-sess.Errs; err != nil {
-		return &turnOutcome{Text: text, Err: err, Engine: meta}
-	}
-	return &turnOutcome{Text: text, Err: fmt.Errorf("事件流提前结束"), Engine: meta}
-}
-
-// turnEnd 表示本轮为何终结。
-type turnEnd int
-
-const (
-	turnNone turnEnd = iota
-	turnResult
-	turnRefused
-	turnErr
-)
-
-// applyEvents 应用一条引擎事件，返回终结类型。
-// 不在这里构造 turnOutcome：正文要由调用方用当前累积值补上，
-// 否则「终结前最后一段正文」会丢。
-func applyEvents(line []byte, emit func(string), think func(string), seenTools map[string]struct{}, meta *engineMeta) (turnEnd, error) {
-	for _, ev := range parseEngine(line) {
-		switch ev.Kind {
-		case "text":
-			emit(ev.Text)
-		case "thinking":
-			if think != nil {
-				think(ev.Text)
-			}
-		case "tool_use":
-			// 只统计客户端工具（mcp__<server>__<tool>）：引擎内置工具不会被交付给
-			// 客户端，计进来会让「待交付并行调用数」漂移。
-			if seenTools != nil && strings.HasPrefix(ev.Tool, "mcp__") {
-				key := ev.ToolID
-				if key == "" {
-					key = ev.Tool + "\x00" + ev.Args
-				}
-				seenTools[key] = struct{}{}
-			}
-		case "usage":
-			// assistant 的 message.usage：单条模型回复的真实用量与扣费。
-			// 工具挂起轮没有 result 事件，靠它拿到本轮的 token / credits；
-			// 最终答复轮的 result 会随后用会话累计值覆盖。
-			if meta != nil {
-				meta.InputTokens = ev.InputTokens
-				meta.OutputTokens = ev.OutputTokens
-				meta.CacheReadTokens = ev.CacheReadTokens
-				meta.Ratio = ev.Ratio
-				if ev.Credits > 0 {
-					meta.Credits = ev.Credits
-				}
-				meta.sawUsage = true
-			}
-		case "refused":
-			return turnRefused, nil
-		case "error":
-			return turnErr, fmt.Errorf("引擎返回错误")
-		case "result":
-			if meta != nil {
-				*meta = engineMeta{
-					Credits:         ev.Credits,
-					NumTurns:        ev.NumTurns,
-					DurationMS:      ev.DurationMS,
-					Ratio:           ev.Ratio,
-					InputTokens:     ev.InputTokens,
-					OutputTokens:    ev.OutputTokens,
-					CacheReadTokens: ev.CacheReadTokens,
-				}
-			}
-			return turnResult, nil
-		}
-	}
-	return turnNone, nil
-}
-
-// chatWithTools 处理带工具声明或工具回填的请求。
-// rec 用于回填请求日志（token / credits）；工具路径不在普通路径上，必须显式传入。
-func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatRequest, model, prompt string, tools []mcp.Tool, rec *reqlog.Entry) {
-	ctx := r.Context()
-
-	// 回填轮：按 tool_call_id 找回会话并写入结果。
-	if backfill := lastToolMessages(req.Messages); len(backfill) > 0 {
-		s.resumeWithToolResults(w, r, req, model, backfill, rec)
-		return
-	}
-
-	workdir, wdOK := s.Chat.ResolveWorkDir(r.Header.Get("X-Sophteam-Workdir"))
-	if !wdOK {
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "workdir_denied", msgWorkDirDenied)
-		return
-	}
-
-	// 会话必须脱离 HTTP 请求的生命周期：本轮返回后客户端还要执行工具再回填，
-	// 用 r.Context() 会在响应写出时取消，把引擎一起杀掉（write |1: file already closed）。
-	// 生命周期交给 Session 自己的超时与 Close。
-	think, _ := parseThink(&req) // 外层 chatCompletions 已校验
-	sess, err := s.Code.RunSession(context.Background(), code.Request{
-		Prompt:          prompt,
-		Model:           model,
-		PermissionMode:  s.Chat.permission(),
-		WorkDir:         workdir,
-		MCPTools:        tools,
-		Thinking:        think.Mode,
-		ThinkingBudget:  think.Budget,
-		ReasoningEffort: think.Effort,
-	})
-	if err != nil {
-		s.chatMapEngineError(w, err)
-		return
-	}
-
-	out := driveTurn(ctx, sess, nil, 0)
-	if out.Err != nil {
-		sess.Close()
-		s.chatMapEngineError(w, out.Err)
-		return
-	}
-	if out.Refused {
-		sess.Close()
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "content_filter", msgFilter)
-		return
-	}
-	limits := parseOutputLimits(&req)
-	if len(out.Calls) == 0 {
-		sess.Close()
-		text, truncated := limits.truncate(out.Text)
-		usage := toolReplyUsage(out.Engine, text, "", s.usageWindow(model), truncated)
-		recordToolUsage(rec, out.Engine, usage)
-		s.writeToolTurnText(w, req.Stream, model, text, out.Reasoning, out.Engine, truncated)
-		return
-	}
-
-	// 挂起：会话进池，等客户端执行完工具再回填。
-	ids := make([]string, 0, len(out.Calls))
-	idMap := make(map[string]json.RawMessage, len(out.Calls))
-	calls := make([]toolCall, 0, len(out.Calls))
-	for _, c := range out.Calls {
-		id := toolCallID(c.ID)
-		ids = append(ids, id)
-		idMap[id] = c.ID
-		var tc toolCall
-		tc.ID = id
-		tc.Type = "function"
-		tc.Function.Name = c.Name
-		tc.Function.Arguments = string(c.Arguments)
-		calls = append(calls, tc)
-	}
-	// 挂起前的用量记入 prior，续跑时从 result 的会话累计值里减掉。
-	// pending 记录同一条 assistant 消息里还没交付的并行调用数（引擎逐个交付）。
-	pending := out.ToolUses - len(calls)
-	if pending < 0 {
-		pending = 0
-	}
-	toolsPool.put(ids, &toolSession{sess: sess, prior: out.Engine, pending: pending}, idMap)
-
-	text, truncated := limits.truncate(out.Text)
-	usage := toolReplyUsage(out.Engine, text, toolCallsEmitted(calls), s.usageWindow(model), truncated)
-	recordToolUsage(rec, out.Engine, usage)
-	s.writeToolTurnCalls(w, req.Stream, model, text, out.Reasoning, calls, out.Engine, truncated)
-}
-
-// resumeWithToolResults 把客户端的工具结果回填给挂起的会话。
-func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, req chatRequest, model string, backfill []chatMessage, rec *reqlog.Entry) {
-	ctx := r.Context()
-	var first *toolSession
-	var firstID string
-	for _, m := range backfill {
-		id := strings.TrimSpace(m.ToolCallID)
-		if id == "" {
-			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
-			return
-		}
-		ts := toolsPool.take(id)
-		if ts == nil {
-			// 会话已过期或不存在：明确告知，不要静默重开一轮
-			// （重开会让模型重复劳动，且历史里的工具结果对不上）。
-			writePublicError(w, http.StatusNotFound, "not_found_error", "not_found", msgNotFound)
-			return
-		}
-		if first == nil {
-			first, firstID = ts, id
-		}
-		mcpID := ts.mcpIDs[id]
-		delete(ts.mcpIDs, id)
-		if err := ts.sess.Respond(mcpID, []string{contentText(m.Content)}, false); err != nil {
+// resumeWithToolResults 调用时已经持有会话锁并验证了所有 ID。
+func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, req chatRequest, ts *toolSession, batch []chatMessage, rec *reqlog.Entry) {
+	toolsPool.consume(ts, batch)
+	for _, m := range batch {
+		id := m.ToolCallID
+		if err := ts.sess.Respond(ts.mcpIDs[id], []string{contentText(m.Content)}, false); err != nil {
+			toolsPool.release(ts)
 			ts.sess.Close()
 			s.chatMapEngineError(w, err)
 			return
 		}
+		delete(ts.mcpIDs, id)
 	}
-	if first == nil {
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+	if len(ts.mcpIDs) > 0 {
+		// 同批仍有调用等回填，持锁等待引擎会阻塞其余请求。
+		var remaining []toolCall
+		for _, c := range ts.calls {
+			if ts.mcpIDs[c.ID] != nil {
+				remaining = append(remaining, c)
+			}
+		}
+		s.writeToolTurnCalls(w, req.Stream, ts.display, "", "", remaining, engineMeta{accounted: true}, false)
+		return
+	}
+	s.driveToolSession(w, r, req, ts, rec)
+}
+
+func (s *Server) driveToolSession(w http.ResponseWriter, r *http.Request, req chatRequest, ts *toolSession, rec *reqlog.Entry) {
+	out := ts.driveTurn(r.Context(), nil)
+	window := s.usageWindow(ts.alias)
+	text, truncated := parseOutputLimits(&req).truncate(out.Text)
+	if out.Err != nil || out.Refused || len(out.Calls) == 0 {
+		ts.sess.Close()
+		total := out.Engine
+		prior := ts.prior
+		// 终态前中断时可能只收到单轮 assistant 快照。
+		if total.sawUsage {
+			prior = engineMeta{}
+		}
+		// 缺失侧的估算来自本轮正文或末轮 ratio，不是会话累计值。
+		if total.InputTokens == 0 {
+			prior.InputTokens = 0
+		}
+		if total.OutputTokens == 0 {
+			prior.OutputTokens = 0
+		}
+		meta := subtractUsage(total.withEstimates(out.Text, window), prior)
+		meta.record(rec)
+		if out.Err != nil {
+			s.chatMapEngineError(w, out.Err)
+			return
+		}
+		if out.Refused {
+			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "content_filter", msgFilter)
+			return
+		}
+		s.writeToolTurnText(w, req.Stream, ts.display, text, out.Reasoning, meta, truncated)
 		return
 	}
 
-	out := driveTurn(ctx, first.sess, nil, first.pending)
-	if out.Err != nil {
-		first.sess.Close()
-		s.chatMapEngineError(w, out.Err)
-		return
+	toolsPool.put(ts, out.Calls)
+	meta := engineMeta{accounted: true}
+	if ts.pending == 0 {
+		meta = out.Engine.withEstimates(out.Text+toolCallsEmitted(ts.calls), window)
+		ts.prior = addUsage(ts.prior, meta)
 	}
-	if out.Refused {
-		first.sess.Close()
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "content_filter", msgFilter)
-		return
-	}
-	prior := first.prior
-	limits := parseOutputLimits(&req)
-	if len(out.Calls) == 0 {
-		first.sess.Close()
-		// result.usage 是会话累计值；减掉挂起前已上报的部分，只报本次请求的增量。
-		turnMeta := subtractUsage(out.Engine, prior)
-		text, truncated := limits.truncate(out.Text)
-		usage := toolReplyUsage(turnMeta, text, "", s.usageWindow(model), truncated)
-		recordToolUsage(rec, turnMeta, usage)
-		s.writeToolTurnText(w, req.Stream, model, text, out.Reasoning, turnMeta, truncated)
-		return
-	}
-
-	// 又一轮工具调用：本轮没有 result，out.Engine 是 assistant 的单轮真值，
-	// 直接叠加进 prior 供下一次续跑扣减。
-	turnMeta := out.Engine
-	ids := make([]string, 0, len(out.Calls))
-	idMap := make(map[string]json.RawMessage, len(out.Calls))
-	calls := make([]toolCall, 0, len(out.Calls))
-	for _, c := range out.Calls {
-		id := toolCallID(c.ID)
-		ids = append(ids, id)
-		idMap[id] = c.ID
-		var tc toolCall
-		tc.ID = id
-		tc.Type = "function"
-		tc.Function.Name = c.Name
-		tc.Function.Arguments = string(c.Arguments)
-		calls = append(calls, tc)
-	}
-	nextPending := first.pending - len(calls) + out.ToolUses
-	if nextPending < 0 {
-		nextPending = 0
-	}
-	toolsPool.put(ids, &toolSession{sess: first.sess, prior: addUsage(prior, turnMeta), pending: nextPending}, idMap)
-	text, truncated := limits.truncate(out.Text)
-	usage := toolReplyUsage(turnMeta, text, toolCallsEmitted(calls), s.usageWindow(model), truncated)
-	recordToolUsage(rec, turnMeta, usage)
-	s.writeToolTurnCalls(w, req.Stream, model, text, out.Reasoning, calls, turnMeta, truncated)
-	_ = firstID
+	ts.pending = max(0, ts.pending+out.ToolUses-len(ts.calls))
+	meta.record(rec)
+	s.writeToolTurnCalls(w, req.Stream, ts.display, text, out.Reasoning, ts.calls, meta, truncated)
 }
 
 // ── 输出 ──────────────────────────────────────────────────
@@ -648,7 +513,7 @@ func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, r
 //   - 被 max_tokens / stop 截断时把 completion_tokens 夹到截断后实际下发内容
 //     （正文 + 工具调用参数）的估算值，与普通路径的 clamp 语义一致。
 func toolReplyUsage(meta engineMeta, text, extra string, window float64, truncated bool) map[string]any {
-	u := usageMap(meta, text, window)
+	u := usageMap(meta, text+extra, window)
 	if truncated {
 		clampTruncatedUsage(u, text+extra)
 	}
@@ -664,17 +529,6 @@ func toolCallsEmitted(calls []toolCall) string {
 		b.WriteString(c.Function.Arguments)
 	}
 	return b.String()
-}
-
-// recordToolUsage 把工具路径的真实用量回填到请求日志。
-// 普通路径走 rec 的字段赋值；工具路径原先直接 return 导致 pt/ct/credits 恒 0。
-func recordToolUsage(rec *reqlog.Entry, meta engineMeta, usage map[string]any) {
-	if rec == nil {
-		return
-	}
-	rec.Credits = meta.Credits
-	rec.PromptTokens = intOf(usage["prompt_tokens"])
-	rec.OutputTokens = intOf(usage["completion_tokens"])
 }
 
 func maxInt0(v int) int {
@@ -698,7 +552,7 @@ func subtractUsage(total, prior engineMeta) engineMeta {
 	return out
 }
 
-// addUsage 累加多轮挂起轮的用量（assistant 单轮真值），作为下一轮续跑的 prior。
+// addUsage 累加挂起轮的真值或补估值，供最终累计用量扣减。
 func addUsage(a, b engineMeta) engineMeta {
 	out := a
 	out.InputTokens = a.InputTokens + b.InputTokens
@@ -761,15 +615,12 @@ func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, te
 	if text != "" {
 		frame(map[string]any{"content": text}, nil)
 	}
-	// 流式末帧前补标准 usage chunk，与普通路径一致。
+	// finish 后补标准 usage chunk。
+	frame(map[string]any{}, finish)
 	if b, err := json.Marshal(map[string]any{
 		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 		"choices": []map[string]any{}, "usage": usage,
 	}); err == nil {
-		fmt.Fprintf(w, "data: %s\n\n", b)
-	}
-	last := chunkOf(map[string]any{}, finish)
-	if b, err := json.Marshal(last); err == nil {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 	}
 	fmt.Fprint(w, "data: [DONE]\n\n")
@@ -833,14 +684,11 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 			"function": map[string]any{"name": c.Function.Name, "arguments": c.Function.Arguments},
 		}}}, nil)
 	}
+	frame(map[string]any{}, "tool_calls")
 	if b, err := json.Marshal(map[string]any{
 		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 		"choices": []map[string]any{}, "usage": usage,
 	}); err == nil {
-		fmt.Fprintf(w, "data: %s\n\n", b)
-	}
-	last := chunkOf(map[string]any{}, "tool_calls")
-	if b, err := json.Marshal(last); err == nil {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 	}
 	fmt.Fprint(w, "data: [DONE]\n\n")

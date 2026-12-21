@@ -187,6 +187,9 @@ func TestNormalizeDropsUnnamedAndFillsSchema(t *testing.T) {
 	s := New("x", []Tool{
 		{Name: "", Description: "无名"},
 		{Name: "no_schema"},
+		{Name: "invalid", InputSchema: json.RawMessage(`{`)},
+		{Name: "array", InputSchema: json.RawMessage(`[]`)},
+		{Name: "null", InputSchema: json.RawMessage(`null`)},
 	})
 	tools := s.Tools()
 	if len(tools) != 1 {

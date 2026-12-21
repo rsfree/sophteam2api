@@ -16,6 +16,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -104,7 +105,11 @@ func normalizeTools(in []Tool) []Tool {
 		if t.Name == "" {
 			continue
 		}
-		if len(t.InputSchema) == 0 || string(t.InputSchema) == "null" {
+		schema := bytes.TrimSpace(t.InputSchema)
+		if len(schema) != 0 && (schema[0] != '{' || !json.Valid(schema)) {
+			continue
+		}
+		if len(schema) == 0 {
 			t.InputSchema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
 		out = append(out, t)

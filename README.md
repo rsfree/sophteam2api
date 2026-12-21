@@ -117,7 +117,7 @@ print(client.chat.completions.create(
 | 路径 | 公网 | 说明 |
 |---|---|---|
 | `/panel/` | 放行 | 面板页面；页面本身不含密钥 |
-| `/panel/api/*` | 放行 | 每个接口各自校验 admin 密钥（`SOPHTEAM_ADMIN_KEY`，空则回落 LOCAL_KEY） |
+| `/panel/api/*` | 放行 | Code 管理接口要求显式配置 `SOPHTEAM_ADMIN_KEY`，其余管理接口沿用通用鉴权 |
 | `/admin/*` | **404** | 旧路径别名，只在 SSH 隧道（回环端口）里可用 |
 
 面板既然公网可达，`SOPHTEAM_ADMIN_KEY` **必须是随机值**，不能沿用 `sk-<二级域名>-admin` 这种可推算形态。
@@ -142,7 +142,7 @@ internal/panel/
 **调用密钥**（`#keys`）：给不同调用方各发一把全局 key，只存 sha256，可单独启停/吊销，
 调用 `/v1`（以及开启 `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` 后的 `/code/v1`）时使用；
 一把 key 用整池，号池轮换对调用方透明。环境里的 `SOPHTEAM_LOCAL_KEY` 与之并存，
-面板管理面（`/panel/api/*`）仍只认 `ADMIN_KEY`。
+面板新建的调用密钥不能用于 Code 管理接口。
 
 **三种调用方式 = 三个池**（「请求日志」页签按通道区分并可筛选，`GET /panel/api/requests?channel=v1|code|sat`）：
 
@@ -285,7 +285,7 @@ code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, sa
 | `SOPHTEAM_API_KEYS` | 空 | 初始账号池，逗号分隔；单条可写 `key@https://api.sophnet.com` 指定入口 |
 | `SOPHTEAM_LOCAL_KEY` | 空 | 环境内置的全局调用密钥；与面板新建的调用密钥并存 |
 | `SOPHTEAM_KEYS_FILE` | `data/keys.json` | 面板调用密钥落盘位置（只存 sha256，0600） |
-| `SOPHTEAM_ADMIN_KEY` | 空 | 管理面密钥；空 = 回落 LOCAL_KEY |
+| `SOPHTEAM_ADMIN_KEY` | 空 | Code 管理接口必须配置。其余管理接口未配置时可回落至本地调用身份，两者都为空时仅限本机 |
 | `SOPHTEAM_STATE_FILE` | `data/pool.json` | 号池状态落盘（冷却/熔断/模型台账） |
 | `SOPHTEAM_STATE_KEY` | 空 | 32 字节密钥（base64/hex）；配了则 `api_key` 以 AES-256-GCM 密文落盘，并自动迁移旧明文。空 = 明文 + 启动告警 |
 | `SOPHTEAM_STRATEGY` | `weighted_random` | 选号策略 |
@@ -297,13 +297,15 @@ code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, sa
 | `SOPHTEAM_MODEL_BLOCK_TTL` | `86400` | 模型未开通的跳过时长（秒） |
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
 | `SOPHTEAM_MODEL_ALIASES` | 空 | 别名映射，`gmodel=GLM-5.3,fast=GLM-5.2`；非法条目自动丢弃 |
-| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | `/code/v1` 是否接受 `LOCAL_KEY`（默认只认 `ADMIN_KEY`）；打开前务必确认只读模式与工作目录限制 |
+| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | 启用后允许本地和面板调用身份使用 `/code/v1`，不授予 Code 管理权限 |
+| `SOPHTEAM_CODE_MODEL` | `auto` | 新请求省略 `model` 时使用，支持模型显示名和引擎别名 |
+| `SOPHTEAM_CODE_WORKDIR` | 进程工作目录 | 新请求未指定目录头时使用（管理员配置，不受客户端目录头约束） |
 | `SOPHTEAM_CHAT_PERMISSION` | `plan` | `/code/v1` 固定权限模式；`plan` = 只读（禁写、无 Bash） |
-| `SOPHTEAM_CHAT_WORKROOT` | 空 | 允许的工作目录根；空 = 拒绝 `X-Sophteam-Workdir` |
-| `SOPHTEAM_CHAT_MAX_PRICE` | `0` | 拒绝 priceFactor 超限的模型；0 = 不限，建议 4 |
+| `SOPHTEAM_CHAT_WORKROOT` | 空 | 空时拒绝 `X-Sophteam-Workdir`，非空时显式目录须在根内（未带头沿用默认目录） |
+| `SOPHTEAM_CHAT_MAX_PRICE` | `0` | 正数启用倍率上限，目录不可用时返回 503。0 表示不限价 |
 | `SOPHTEAM_CHAT_RPM` | `0` | `/code/v1` 每分钟请求上限；0 = 不限 |
 | `SOPHTEAM_CODE_CONTEXT_WINDOW` | `1000000` | 引擎 `--context-window`（200000 / 400000 / 1000000，0 = 不下发）；不匹配模型档位时回退模型默认窗口（`efficient` 只有 200000） |
-| `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS` | `32000` | 单轮输出上限，经 `--settings` 的 `model.preferences.<别名>.maxTokens` 下发（实测 `--max-output-tokens` 是死参数）；撞顶自动续写 ≤2 次后报错；0 = 不下发 |
+| `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS` | `32000` | 单轮输出偏好（`auto` 例外），经 `--settings` 的 `model.preferences.<别名>.maxTokens` 下发（实测 `--max-output-tokens` 是死参数）；撞顶自动续写 ≤2 次后报错；0 = 不下发 |
 | `SOPHTEAM_ERROR_FORMAT` | `legacy` | `legacy` 透传上游错误体；`openai` 收敛为四键信封 |
 | `SOPHTEAM_REQLOG_SIZE` | `2000` | 请求明细保留条数（内存环形缓冲，不落盘） |
 | `SOPHTEAM_CACHE_TTL` | `0` | 非流式响应缓存秒数；0 = 关闭 |
@@ -468,7 +470,7 @@ open http://127.0.0.1:8788/code
 
 **入口以真实模型名为主键**，客户端直接写 `GLM-5.3` / `Qwen4-Max` 即可，不必记别名。
 别名（`gmodel` 等）仍兼容，**且大小写不敏感**（`glm-5.3` / `Glm-5.3` 都能路由）。
-`/code/v1/models` 的 `id` 是真实模型名，`_alias` 给出对应的引擎别名。
+`/code/v1/models` 的 `id` 优先使用显示名，显示名为空时使用别名。目录响应仅含标准字段。
 
 | 入口模型名 | 引擎别名 | 倍率 | 实测延迟 |
 |---|---|---|---|
@@ -497,7 +499,7 @@ open http://127.0.0.1:8788/code
 
 **上下文窗口与最大输出**：
 
-- 窗口：所有引擎调用默认下发 `--context-window 1000000`（`SOPHTEAM_CODE_CONTEXT_WINDOW`，0 = 不下发）。
+- 窗口：两条生成路径默认下发 `--context-window 1000000`（`SOPHTEAM_CODE_CONTEXT_WINDOW`，0 = 不下发）。
   引擎只接受模型目录 `availableContextWindows` 列出的档位（200K / 400K / 1M），不匹配时**静默回退**
   模型默认窗口（= 目录 `maxInputTokens`，如 180K 档模型回退 180K）；`efficient` 只有 200K 档位，是唯一
   拿不到 1M 的模型。实测 180K 档模型在 1M 配置下上游照常放行 250K–400K 输入（非硬上限）。
@@ -507,7 +509,7 @@ open http://127.0.0.1:8788/code
   `generateContentConfig.maxOutputTokens`，实测传 8/16/32/100 均不截断），已不再使用。
   偏好按**具体模型别名**逐一枚举（`internal/code` 的 `outputLimitAliases`），抽象路由别名 `auto` 不认该偏好。
   撞顶（`stop_reason=max_tokens`）时引擎自动续写最多 2 次（`num_turns≤3`，输出/输入/缓存计数累加）；
-  3 轮仍未写完返回 `is_error=true`，网关按 `stream_interrupted` 报错。实测 `mmodel` 设 `maxTokens=64000`
+  3 轮仍未写完返回 `is_error=true`，普通流式返回 `stream_interrupted`，非流式和工具路径通常返回 `invalid_upstream_response`。实测 `mmodel` 设 `maxTokens=64000`
   时单轮输出 42,460 token 放行、`num_turns=1`（上游不强制 32K 上限）。
 - `/code/v1` 的 `usage` 来自引擎真实计数（见 5.9 `usage` 段）；`context_usage_ratio` 的分母即这里的生效窗口
   （映射见 `internal/code/windows.go`）。
@@ -526,19 +528,21 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 | POST | `/code/v1/chat/completions`（同时注册 `/chat/completions`） |
 | GET | `/code/v1/models` |
 
-**投影规则**（这是 agent，不是同构上游）
+**投影规则**
 
 | 输入 | 处理 |
 |---|---|
 | system/developer | 前置「系统指令：…」 |
-| user / assistant | 依次拼成「用户：…」「助手：…」 |
+| `model` | 新会话省略时取 `SOPHTEAM_CODE_MODEL`，仍为空才使用 `auto`。解析别名后检查倍率，响应和日志保留入口名称 |
+| user / assistant | 依次拼成「用户：…」「助手：…」。普通和工具新会话均支持最后一条 user 消息中的 `image_url` |
+| `thinking` / `reasoning_effort` | `disabled` 清除思考预算和强度，其他模式的正预算上限为 128000 |
 | tool / function | 折叠成「（工具返回：…）」；`tool_call_id` 命中挂起会话时改走 MCP 回填（见 5.10） |
 | `tools` / `functions` | 注册成内嵌 MCP server，由客户端执行，见 5.10 |
-| `tool_choice: "none"` | 不注册工具 |
+| `tool_choice: "none"` | 仅字符串 `"none"` 关闭新会话的客户端工具，函数名为 `none` 的对象不受影响 |
 | `tool_choice` 其它取值 | 全量注册；引擎不保证一定调用，语义弱于 OpenAI |
 | `n>1` | `400 unsupported_parameter` |
-| `temperature` / `top_p` | 引擎不可控，忽略（仅服务端日志记录，不写进响应体） |
-| `max_tokens` / `max_completion_tokens` / `stop` | 网关**事后截断**：按 2 字符/token 裁剪正文（`finish_reason:"length"`），引擎照常生成并计费，不省成本；`reasoning_content` 不受限 |
+| `temperature` / `top_p` | 普通和工具请求均忽略，仅在服务端 `ignored_params` 日志中记录，不加响应头 |
+| `max_tokens` / `max_completion_tokens` / `stop` | 优先采用正的 `max_tokens`，其次为正的 `max_completion_tokens`，两者均不为正时不限长。网关按每 token 2 个字符裁剪，停止词取正文中最早命中位置，正文截断返回 `length`。不裁剪 `reasoning_content` |
 
 **错误契约**：只回四键信封，不回显上游文本、request id、URL 或异常字符串。
 
@@ -551,14 +555,18 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 |---|---|
 | 本地密钥错误 | 401 `authentication_error/invalid_api_key` |
 | 未知模型 | 404 `not_found_error/not_found` |
-| 工具会话已过期或不存在 | 404 `not_found_error/not_found` |
+| 末尾网关调用 ID 已过期或已消费、混合回填、身份或模型不符 | 400 `invalid_request_error/invalid_request` |
+| 工作目录不符合策略或与会话不符 | 400 `invalid_request_error/workdir_denied` |
+| 模型超限 / 启用限价且目录不可用 | 403 `model_price_exceeded` / 503 `service_unavailable` |
 | `n>1` 等不支持参数 | 400 `invalid_request_error/unsupported_parameter` |
 | 引擎安全拒答（406） | 400 `invalid_request_error/content_filter` |
 | 流缺终态 / 引擎异常 | 502 `api_error/stream_interrupted` 或 `invalid_upstream_response` |
 | 引擎超时 | 504 `timeout_error/upstream_timeout` |
 
-**流式**：每段 assistant 文本一个 delta，收到 `result` 才发 `finish_reason:"stop"` + `[DONE]`；
-没有终态时发一帧公开 error 再 `[DONE]`，**不伪造 stop**。
+**流式输出**按正文顺序发送。普通流式请求保留最长停止词长度减一的尾部字符，支持跨块匹配。
+命中后不发送停止词及后续正文，仍读取引擎终态来结算全量费用。网关裁剪不会减少生成成本。
+成功收尾顺序统一为 `finish_reason` → 独立 `usage` 块（`choices: []`）→ `[DONE]`。
+缺少终态时发送公开错误和 `[DONE]`，不伪造 `stop`。工具协商路径按轮缓冲，见 5.10。
 
 **usage**：本服务给引擎注入 `QODER_EXPOSE_TOKEN_USAGE=1`（`engineEnv` 强制，引擎默认会把 token
 计数清零），`result.usage` / `modelUsage` 上报真实计数，`usage` 直接用真值：
@@ -576,13 +584,13 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 | 多轮自动续写 | 三个计数是**各轮累加之和**（如首轮 32K 撞顶 + 续写轮）；`context_usage_ratio` 只反映**末轮**上下文占比 |
 | 客户端工具调用（5.10） | `result.usage` 同样是会话累计值；续跑轮由网关减去前序轮次，**按 HTTP 请求下发增量** |
 
-流式在 `finish_reason` 之后补一个只带 `usage` 的 chunk；非流式、工具路径的 `usage` 同口径。
-引擎未上报时（旧引擎 / 开关失效）回退估算：`prompt_tokens = context_usage_ratio × 生效窗口`，
-`completion_tokens` 按字符折算（CJK 2 字/token，其余 4 字/token）。真实扣费 `total_credits`
-不进响应体，只写服务端日志与请求日志（`/panel/api/requests` 的 `credits` / `prompt_tokens` / `output_tokens`）。
-**截断时钳制**：请求带 `max_tokens` / `stop` 被网关截断后，`completion_tokens` 取
-`min(真实 output_tokens, 截断正文的字符估算)`，`total_tokens` 同步重算（客户端看到的 usage 与收到的正文一致；
-全量扣费仍看请求日志的 `credits`）。
+网关优先使用 `modelUsage` 的有效计数，缺失或全零时检查顶层 `usage`。
+输入、输出分别补估。输入取 `context_usage_ratio × 生效窗口`，输出按字符折算
+（CJK 2 字/token，其余 4 字/token），缓存读取是输入的子集，不重复相加。
+
+请求日志 `/panel/api/requests` 记录未经裁剪的引擎用量和 `credits`，缺少真值时按完整正文补估。
+客户端正文截断时，`completion_tokens` 取原计数与实际下发内容估算值的较小者，`total_tokens` 同步重算。
+SSE 已写出 HTTP 200 后发生中断，日志会记为 502 和 `stream_interrupted`，计入失败统计。
 
 ## 5.9.1 安全边界（生产必读）
 
@@ -590,7 +598,7 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 
 | 约束 | 默认 | 作用 |
 |---|---|---|
-| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | 打开后 `/code/v1` 也接受下游 `LOCAL_KEY`；`/panel/api/code/run`（dont_ask）始终只认 ADMIN |
+| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | 默认仅接受显式管理身份，启用后推理口也接受本地和面板调用身份。`/panel/api/code/*` 与 `/admin/code/*` 始终要求管理身份，不回落到本地调用身份或回环地址 |
 | `SOPHTEAM_CHAT_PERMISSION` | `plan` | 只读投影。实测 `plan` 下引擎禁写文件、不暴露 Bash；`default` 仍可执行命令 |
 | `SOPHTEAM_CHAT_WORKROOT` | 空 | 空 = 拒绝任何 `X-Sophteam-Workdir` 头；非空时必须是解析软链后仍在根内的目录 |
 | `SOPHTEAM_STATE_KEY` | 空 | 32 字节密钥，配了之后 `pool.json` 只存 `api_key_enc`（AES-256-GCM） |
@@ -601,15 +609,15 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 
 配套措施：
 
-- `/code/v1/models` 返回 `_price_factor` / `_display_name`，超限模型带 `_blocked_reason`；
-- `SOPHTEAM_CHAT_MAX_PRICE` 拒绝高倍率模型（建议 4，挡掉 8× 档位）；
+- 新会话和回填都检查模型倍率。`SOPHTEAM_CHAT_MAX_PRICE` 为正时，目录不可用返回 503，超限返回 403。未启用限价时，目录故障仍允许引擎尝试生成。
+- 外链图片由网关下载。每次连接和重定向均检查目标，拒绝私网、回环、链路本地及元数据地址，按已校验 IP 拨号。非 `image/*`、超限或下载失败的图片会跳过。
 - `SOPHTEAM_CHAT_RPM` 按分钟限流；
 - 引擎自执行工具**失败**时结果固定为「（工具执行失败，错误详情已省略）」，不回显容器路径与命令。
 - `/v1` 切 `SOPHTEAM_ERROR_FORMAT=openai` 可把上游错误体收敛为四键信封（默认透传）。
 
 **tool_calls（引擎自执行）**：引擎自己的 `tool_use` 映射为标准 `tool_calls`
 （id / name / arguments），`tool_result` 通过扩展字段 `delta.tool_result` 下发；
-非流式在 `message.tool_results`。这类调用在引擎内部执行完毕才下发，
+非流式只列出调用。这类工具由引擎自行执行，
 `finish_reason` 仍是 `stop`。
 
 **tool_calls（客户端执行）**：请求里带 `tools` 时走协商路径，`finish_reason` 为
@@ -617,7 +625,9 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 
 `/code` 页面已切到这条通道（`/code/v1/chat/completions` + `stream:true`），
 多轮上下文由前端维护；工作目录经 `X-Sophteam-Workdir` 头传递，
-但只有配置了 `SOPHTEAM_CHAT_WORKROOT` 且在根内才会被接受，否则 400 `workdir_denied`。
+仅配置 `SOPHTEAM_CHAT_WORKROOT` 时允许指定。显式目录须为解析软链后仍在根内的现有目录，
+空值、重复的目录头或普通文件均返回 400 `workdir_denied`。未带目录头时沿用管理员配置的默认工作目录
+（`SOPHTEAM_CODE_WORKDIR`，客户端不可影响，不受根目录约束）。回填未带头时沿用会话目录，带头时必须解析到同一目录。
 
 ## 5.10 客户端工具调用（MCP 协商）
 
@@ -637,17 +647,18 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
          ← finish_reason:"stop"，最终回答
 ```
 
-第 2 轮可以不重复传 `tools`：只要 messages 末尾是 `role:"tool"`，就会走回填路径。
+回填使用与首轮相同的调用身份。省略 `model` 时沿用首轮模型，显式切换模型返回 400。
+同一模型可用显示名或别名，响应始终回显首轮名称，限价和用量窗口均按首轮引擎别名计算。
+回填忽略新传的 `tools`、`functions`、`tool_choice`、`thinking` 和 `reasoning_effort`，沿用已启动进程的设置。
+首轮和回填都可指定本次响应的截断参数。工具流式按轮收集后输出，
+调用轮和最终回答均按 `finish_reason` → `usage` → `[DONE]` 收尾。
 
 **用量、截断与思考口径**（与普通路径对齐）
 
-- `tool_calls` 轮没有 `result` 事件：`usage` 取自引擎 assistant 事件的 `message.usage`
-  （单轮真实 `input_tokens` / `output_tokens` / `cache_read_input_tokens` / `credits`）。
-  引擎先发 tools/call、约 200–300ms 后才输出该 assistant 收尾事件，网关在挂起前会等它
-  （上限 1.5s），因此首轮响应同样带 `usage` 与 `prompt_tokens_details.cached_tokens`。
-- 续跑轮的 `result.usage` 是**会话累计值**：网关减去挂起前已上报的部分，只报本次 HTTP 请求的
-  增量（各轮相加等于引擎总消耗）。请求日志 `/panel/api/requests` 的 `pt / ct / credits`
-  在工具路径同样回填（此前恒 0）。
+- 挂起轮没有 `result`，网关按 assistant 消息 ID 排除已交付轮的重复事件，使用本轮最后一条有效 `message.usage` 快照。
+  仅有 ratio 或 credits 时也保留。收集调用后最多再等 1.5 秒，缺少输出真值时用完整正文、函数名及参数估算。
+- 每次真实推理将未裁剪的计数（缺失侧含估算）记入 `prior`。最终 `result` 的累计真值扣除 `prior`，
+  负差钳到 0。估算误差和客户端截断会使响应之和偏离引擎总量，已发送的响应不会追溯改写。
 - `max_tokens` / `max_completion_tokens` / `stop` 在工具路径同样生效：截断时
   `finish_reason:"length"`，`completion_tokens` 钳制到截断后实际下发内容（正文 + 工具调用参数）
   的估算；`tool_calls` 响应里的前导文本会被截断，但 `finish_reason` 保持 `tool_calls`
@@ -656,36 +667,40 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 - **并行工具调用**（一条 assistant 消息含多个 `tool_use`）：引擎按顺序逐个交付——上一个回填后才发
   下一个 control_request，且整条消息的 `message.usage` 只报一次。网关按 OpenAI 客户端的循环语义逐轮返回
   `tool_calls`：承载首个调用的响应 `usage` 含整条消息的用量，之后只交付剩余调用的响应**无新推理**，
-  `usage` 为 0（且不再等待收尾窗口，实测续交付响应约 125ms）。各响应 `usage` 相加 = 引擎总消耗。
+  `usage` 为 0，不再等待额外的用量事件。
+- 一批并行调用可一次回填或分批回填。网关串行处理同一会话，先验证整批 ID，拒绝时不消费任何调用。
+  部分回填会返回尚未完成的原调用及其 ID（`usage` 为 0），客户端应按 ID 去重，收齐后再继续推理。
 - `RunSession` 与 `Stream` 共用 `--system-prompt`（`SOPHTEAM_CODE_SYSTEM_PROMPT`）与
   `--tools ""`（`SOPHTEAM_CODE_DISABLE_TOOLS`），以及 `--context-window` / 输出上限 `--settings`。
   实测同一工具 prompt 的 `prompt_tokens` 从 ~22K 降到 ~1.5K，MCP 工具调用不受 `--tools ""` 影响。
 
-**实现要点**（都是实测踩出来的）
+**实现要点**
 
-- 工具定义用 **JSON Schema**，与 OpenAI 的 `function.parameters` 同构、逐字节透传，
-  不做任何转换。
+- 仅接受 `function` 类型，旧版平铺定义可省略类型。`parameters` 须为 JSON 对象，省略时补空对象 schema。
+- 两条路径均在进程启动后等待 initialize 成功，25 秒未完成则终止进程。
 - 工具名在引擎侧是 `mcp__<server>__<tool>`，启动时必须显式
   `--allowed-tools`，否则 `dont_ask` 模式下会被判「需要审批但无法弹窗」而拒绝。
-- 每个挂起的工具调用会保留一个**常驻引擎会话**（真实进程），按 `tool_call_id`
-  索引，**10 分钟 TTL** 后强制回收。不回填也不超时就会一直占着引擎配额。
-- `tool_call_id` 直接复用 MCP 的 JSON-RPC id（数字或字符串都可），不再二次编码。
+- 每个挂起会话保留一个引擎进程。网关为每次调用生成独立随机 `tool_call_id`，内部映射到原始 MCP ID，
+  会话只保存调用凭据的摘要用于校验归属。共用同一凭据的客户端视为同一身份。
+- 挂起或成功部分回填后重新计时，闲置 10 分钟即失效。后台每分钟清理过期索引，同一会话只关闭一次。
+  进程总超时仍然生效。
 
 **脏历史自愈**
 
-agent CLI 在上下文压缩、工具中断后会留下两类脏数据，直接拒绝会让用户只能弃会话：
+先按 ID 配对历史中的调用与结果，已闭环的调用不再标记为缺失结果。
 
 | 形态 | 处置 |
 |---|---|
-| 孤儿结果（找不到挂起会话） | 折叠成「（工具返回：…）」作为用户消息，继续对话；不返回 404 |
+| 无有效回填的外部孤儿结果 | 折叠成「（工具返回：…）」作为用户消息继续对话 |
 | 未闭环调用（有 `tool_calls` 无结果） | 写进助手文本「（曾调用：name(args)，结果未回传）」，避免模型重复调用 |
-| 同一 `tool_call_id` 重复 | 只有第一次消费会话，其余按孤儿折叠 |
+| 末尾重复提交同一个有效 `tool_call_id` | 本次只取最先出现的结果，忽略后续重复项 |
+| 有效回填混入孤儿、无效 ID 或其他会话的结果 | 整批返回 400，不向运行中的引擎写入任何结果 |
 
 **限制**
 
 - 不支持 `tool_choice` 强制调用某个函数：注册后由模型自行决定。
-- 工具结果以文本回填，不支持图片/多模态内容。
-- 会话保留 10 分钟后回收；回收后的回填按孤儿结果折叠处理，不会静默重开会话。
+- 工具新会话支持用户图片，工具结果仍以文本回填。
+- 请求末尾重放已消费或已过期的网关调用 ID 会返回 400。
 
 ## 6. 行为约定
 

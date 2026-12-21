@@ -687,11 +687,11 @@ func TestResolveImageURLsFetchesAndInlines(t *testing.T) {
 	defer srv.Close()
 
 	in := []code.ImageBlock{
-		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/a.png"}},
-		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/notimage"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: "http://images.example/a.png"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: "http://images.example/notimage"}},
 		{Type: "image", Source: code.ImageSource{Type: "base64", MediaType: "image/png", Data: "AAA"}},
 	}
-	out := resolveImageURLs(in)
+	out := resolveImagesWithClient(in, localImageClient(t, srv))
 	if len(out) != 2 {
 		t.Fatalf("结果 = %d，期望 2（非图片被丢弃，base64 保留）", len(out))
 	}
@@ -727,12 +727,12 @@ func TestResolveImageURLsParallel(t *testing.T) {
 	defer srv.Close()
 
 	in := []code.ImageBlock{
-		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/1.png"}},
-		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/2.png"}},
-		{Type: "image", Source: code.ImageSource{Type: "url", URL: srv.URL + "/3.png"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: "http://images.example/1.png"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: "http://images.example/2.png"}},
+		{Type: "image", Source: code.ImageSource{Type: "url", URL: "http://images.example/3.png"}},
 	}
 	start := time.Now()
-	out := resolveImageURLs(in)
+	out := resolveImagesWithClient(in, localImageClient(t, srv))
 	el := time.Since(start)
 
 	if len(out) != 3 {

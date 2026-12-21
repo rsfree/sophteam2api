@@ -33,7 +33,7 @@ func (s *Server) registerCodeCredential(mux *http.ServeMux, p string) {
 }
 
 func (s *Server) codePoolGuard(w http.ResponseWriter, r *http.Request) bool {
-	if !s.authorized(r) {
+	if !s.codeAdmin(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
 		return false
 	}
@@ -180,7 +180,7 @@ func (s *Server) codeAccountReset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) codeCredential(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
+	if !s.codeAdmin(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
 		return
 	}

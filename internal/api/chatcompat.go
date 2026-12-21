@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,10 +33,7 @@ import (
 // 契约：公开错误体固定四键；不泄露上游 message / request id / URL / 异常字符串；
 // 流式缺终态不伪造 stop。
 //
-// 语义边界：引擎是自带工具的 agent，工具由它自己执行。因此
-//   - tool_calls 以「已执行」的形式返回（finish_reason 仍是 stop）；
-//   - 客户端无法代替执行工具，`tools` 参数不参与协商；
-//   - 工具结果通过扩展字段 delta.tool_result 下发，供本项目的页面渲染。
+// 引擎内置工具自行执行。客户端声明的工具由 MCP 协商并等待回填。
 
 type chatMessage struct {
 	Role       string          `json:"role"`
@@ -185,6 +184,10 @@ func (p *ChatPolicy) ResolveWorkDir(raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	info, err := os.Stat(real)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
 	rel, err := filepath.Rel(realRoot, real)
 	if err != nil {
 		return "", false
@@ -216,6 +219,8 @@ type engineMeta struct {
 	CacheReadTokens int
 	// sawUsage 标记本轮的 assistant usage 事件已到达（工具路径等待收尾用，不对外）。
 	sawUsage bool
+	// 已补估或完成累计差分时，零值就是本轮的实际增量。
+	accounted bool
 }
 
 func engineMetaMap(m engineMeta) map[string]any {
@@ -372,7 +377,8 @@ func (c *creditTap) wrap(in <-chan []byte) <-chan []byte {
 // statusWriter 记录实际写出的状态码，供请求日志落账；同时透传 Flusher（流式路径依赖它）。
 type statusWriter struct {
 	http.ResponseWriter
-	status int
+	status    int
+	streamErr bool
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -386,7 +392,11 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	if err != nil {
+		w.streamErr = true
+	}
+	return n, err
 }
 
 func (w *statusWriter) Flush() {
@@ -397,19 +407,6 @@ func (w *statusWriter) Flush() {
 
 // Unwrap 让 http.ResponseController 能穿透到原始 ResponseWriter。
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// intOf 兼容 JSON 数字解出的 float64 / int。
-func intOf(v any) int {
-	switch t := v.(type) {
-	case float64:
-		return int(t)
-	case int:
-		return t
-	case int64:
-		return int(t)
-	}
-	return 0
-}
 
 func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -422,6 +419,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec.Status = sw.status
+		if rec.Stream && rec.Status == http.StatusOK && sw.streamErr {
+			rec.Status, rec.Error = http.StatusBadGateway, "stream_interrupted"
+		}
 		rec.LatencyMS = time.Since(start).Milliseconds()
 		if rec.Status >= 400 && rec.Error == "" {
 			rec.Error = fmt.Sprintf("http %d", rec.Status)
@@ -449,16 +449,6 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec.Stream = req.Stream
-	// 工具协商：客户端声明的 tools 注册成内嵌 MCP server，由客户端执行后回填。
-	// 旧版 functions 字段按 tools 兼容处理。
-	tools, toolsErr := parseTools(firstNonEmptyRaw(req.Tools, req.Functions))
-	if toolsErr != nil {
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
-		return
-	}
-	if toolChoiceNone(req.ToolChoice) {
-		tools = nil
-	}
 	if req.N != nil && *req.N > 1 {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_parameter", msgUnsupported)
 		return
@@ -467,49 +457,86 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
 	}
-	// 思考参数非法时直接 400：静默忽略会让调用方以为设置生效了，
-	// 而这类参数的差异只体现在延迟和费用上，用户很难自己发现。
-	if _, err := parseThink(&req); err != nil {
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
-		return
-	}
-
-	entryModel := strings.TrimSpace(req.Model)
-	// 入口暴露真实模型名（GLM-5.3），引擎只认别名（gmodel）：这里做重定向。
-	// 别名本身也照旧可用，且大小写不敏感。
-	model := s.resolveCodeModel(r.Context(), entryModel)
-	// 回显用客户端自己写的名字，否则它发 GLM-5.3 却收到 gmodel 会以为被替换了。
-	displayModel := entryModel
-	if displayModel == "" {
-		displayModel = model
-	}
-	rec.Model = displayModel
-	if model == "" {
-		model = "auto"
-	}
-	factor, ok := s.chatModelFactor(r.Context(), model)
-	if !ok {
-		writePublicError(w, http.StatusNotFound, "not_found_error", "not_found", msgNotFound)
-		return
-	}
-	if s.Chat.MaxPrice > 0 && factor > s.Chat.MaxPrice {
-		writePublicError(w, http.StatusForbidden, "invalid_request_error", "model_price_exceeded", msgPriceExceeded)
-		return
-	}
-
 	prompt, backfill, err := prepareToolTurn(&req)
 	if err != nil {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 		return
 	}
-
-	// 带工具声明、或本轮是工具回填时，走 MCP 协商路径。
-	if len(tools) > 0 || len(backfill) > 0 {
-		s.chatWithTools(w, r, req, model, prompt, tools, &rec)
-		return
+	owner := sha256.Sum256([]byte(callerToken(r)))
+	var ts *toolSession
+	if len(backfill) > 0 {
+		ts = toolsPool.lockBatch(backfill, owner)
+		if ts == nil {
+			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+			return
+		}
+		defer ts.mu.Unlock()
 	}
 
-	// 引擎不接受采样/长度类参数：显式在响应头列出被忽略的项，避免「静默丢弃」。
+	workdir, ok := s.chatWorkDir(r, ts)
+	if !ok {
+		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "workdir_denied", msgWorkDirDenied)
+		return
+	}
+	// 回填只使用已启动进程的工具与思考参数。
+	var runReq code.Request
+	if ts == nil {
+		tools, err := parseTools(firstNonEmptyRaw(req.Tools, req.Functions))
+		think, thinkErr := parseThink(&req)
+		if err != nil || thinkErr != nil {
+			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+			return
+		}
+		if toolChoiceNone(req.ToolChoice) {
+			tools = nil
+		}
+		runReq = code.Request{
+			Prompt:          prompt,
+			WorkDir:         workdir,
+			PermissionMode:  s.Chat.permission(),
+			MCPTools:        tools,
+			Thinking:        think.Mode,
+			ThinkingBudget:  think.Budget,
+			ReasoningEffort: think.Effort,
+		}
+	}
+
+	displayModel := strings.TrimSpace(req.Model)
+	if ts != nil {
+		displayModel = ts.display
+	} else if displayModel == "" {
+		displayModel = s.Code.DefaultModel()
+		if displayModel == "" {
+			displayModel = "auto"
+		}
+	}
+	rec.Model = displayModel
+	models, catalogErr := s.codeCatalog(r.Context())
+	if catalogErr != nil && s.Chat.MaxPrice > 0 {
+		writePublicError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
+		return
+	}
+	model := matchModel(models, displayModel)
+	if ts != nil {
+		model = ts.alias
+		name := strings.TrimSpace(req.Model)
+		if name != "" && !strings.EqualFold(name, displayModel) && !strings.EqualFold(matchModel(models, name), model) {
+			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
+			return
+		}
+	}
+	if catalogErr == nil {
+		factor, found := chatModelFactor(models, model)
+		if !found {
+			writePublicError(w, http.StatusNotFound, "not_found_error", "not_found", msgNotFound)
+			return
+		}
+		if s.Chat.MaxPrice > 0 && factor > s.Chat.MaxPrice {
+			writePublicError(w, http.StatusForbidden, "invalid_request_error", "model_price_exceeded", msgPriceExceeded)
+			return
+		}
+	}
+
 	var ignored []string
 	if req.Temperature != nil {
 		ignored = append(ignored, "temperature")
@@ -517,39 +544,32 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if req.TopP != nil {
 		ignored = append(ignored, "top_p")
 	}
-	if len(req.Stop) > 0 {
-		ignored = append(ignored, "stop")
-	}
-	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
-		ignored = append(ignored, "max_tokens")
-	}
-	// 引擎不接受采样类参数，这里只留服务端日志，不向客户端暴露任何
-	// 自定义响应头（响应表面严格保持 OpenAI 原样）。
 	if len(ignored) > 0 {
 		log.Printf("[chat] model=%s ignored_params=%s", model, strings.Join(ignored, ","))
 	}
-
-	// 工作目录不是标准参数，用显式头传递，但必须落在策略允许的根之下。
-	workdir, wdOK := s.Chat.ResolveWorkDir(r.Header.Get("X-Sophteam-Workdir"))
-	if !wdOK {
-		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "workdir_denied", msgWorkDirDenied)
+	if ts != nil {
+		s.resumeWithToolResults(w, r, req, ts, backfill, &rec)
 		return
 	}
-	// 权限模式由服务端策略固定：调用方无权借此打开写/执行能力。
-	think, _ := parseThink(&req) // 已在上文校验过，此处不会出错
-	if think.Mode != "" || think.Budget > 0 || think.Effort != "" {
+
+	runReq.Model = model
+	runReq.Images = resolveImageURLs(extractImages(req.Messages))
+	if runReq.Thinking != "" || runReq.ThinkingBudget > 0 || runReq.ReasoningEffort != "" {
 		log.Printf("[chat] model=%s thinking=%s budget=%d effort=%s",
-			model, think.Mode, think.Budget, think.Effort)
+			model, runReq.Thinking, runReq.ThinkingBudget, runReq.ReasoningEffort)
 	}
-	runReq := code.Request{
-		Prompt:          prompt,
-		Model:           model,
-		Images:          resolveImageURLs(extractImages(req.Messages)),
-		PermissionMode:  s.Chat.permission(),
-		WorkDir:         workdir,
-		Thinking:        think.Mode,
-		ThinkingBudget:  think.Budget,
-		ReasoningEffort: think.Effort,
+	if len(runReq.MCPTools) > 0 {
+		// 挂起会话跨 HTTP 请求存活，由 Session 负责超时和关闭。
+		sess, err := s.Code.RunSession(context.Background(), runReq)
+		if err != nil {
+			s.chatMapEngineError(w, err)
+			return
+		}
+		ts = &toolSession{sess: sess, owner: owner, alias: model, display: displayModel, workdir: workdir}
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		s.driveToolSession(w, r, req, ts, &rec)
+		return
 	}
 	events, errs, err := s.Code.Stream(r.Context(), runReq)
 	if err != nil {
@@ -560,21 +580,20 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if req.Stream {
 		tap := &creditTap{}
 		meta := s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), tap.wrap(events), errs)
-		rec.Credits = meta.Credits
+		meta.record(&rec)
 		if rec.Credits == 0 {
 			rec.Credits = tap.get()
 		}
-		rec.PromptTokens = meta.InputTokens
-		rec.OutputTokens = meta.OutputTokens
 		return
 	}
 
 	out, err := collectCompletion(events, errs)
+	out.Engine = out.Engine.withEstimates(out.Content, s.usageWindow(model))
+	out.Engine.record(&rec)
 	if err != nil {
 		s.chatMapEngineError(w, err)
 		return
 	}
-	rec.Credits = out.Engine.Credits
 	limits := parseOutputLimits(&req)
 	content, truncated := limits.truncate(out.Content)
 	message := map[string]any{"role": "assistant", "content": content}
@@ -588,7 +607,6 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	// 严格 OpenAI Chat Completions 字段：不注入 _alias / _engine /
 	// _usage_estimated 这类扩展键（chat-adapter 规范要求隔离扩展字段）。
-	// 引擎的真实扣费与耗时改走响应头，不污染 body。
 	usage := usageMap(out.Engine, content, s.usageWindow(model))
 	if truncated {
 		clampTruncatedUsage(usage, content)
@@ -610,10 +628,6 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if out.Engine.Credits > 0 || out.Engine.DurationMS > 0 {
 		log.Printf("[chat] model=%s credits=%.6f duration_ms=%d turns=%d",
 			displayModel, out.Engine.Credits, out.Engine.DurationMS, out.Engine.NumTurns)
-	}
-	if u, ok := resp["usage"].(map[string]any); ok {
-		rec.PromptTokens = intOf(u["prompt_tokens"])
-		rec.OutputTokens = intOf(u["completion_tokens"])
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -645,7 +659,7 @@ type completionResult struct {
 // chatStream 逐块发送 SSE。引擎按整段 assistant 文本给内容，因此每个文本块一条 delta；
 // 工具调用与结果分别是 tool_calls 与扩展的 tool_result，收到 result 才给 finish_reason。
 // chatStream 推流。displayModel 是回显给客户端的名字（客户端自己写的），
-// alias 是引擎实际使用的别名，随首帧以 _alias 下发。
+// alias 是用于计算窗口的引擎别名。
 // 返回值是 result 事件里的引擎元数据（credits / 真实 token），供调用方记请求日志。
 func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel, alias string, limits outputLimits, events <-chan []byte, errs <-chan error) (meta engineMeta) {
 	flusher, ok := w.(http.Flusher)
@@ -670,18 +684,63 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		return true
 	}
 
-	// content 与 ratio 必须早于 sendDone 声明：收尾时要靠它们构造 usage。
 	var content strings.Builder
-	var ratio float64
-	var limited bool
-	// 引擎真实 token（result 事件，多轮续写时为各轮之和）；全 0 时退回估算。
-	var realIn, realOut, realCache int
+	var sent, sentRunes, hold int
+	var limited, complete bool
+	window := s.usageWindow(alias)
+	for _, stop := range limits.Stops {
+		hold = max(hold, utf8.RuneCountInString(stop)-1)
+	}
+	defer func() {
+		meta = meta.withEstimates(content.String(), window)
+		if sw, ok := w.(*statusWriter); ok && !complete {
+			sw.streamErr = true
+		}
+	}()
 
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{
 			"id": id, "object": "chat.completion.chunk", "created": created, "model": displayModel,
 			"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}},
 		}
+	}
+
+	// 只提交已能排除更早停止词的前缀。即使已匹配短词，前面也可能有跨块的长词。
+	pushText := func(text string, final bool) bool {
+		content.WriteString(text)
+		if limited {
+			return true
+		}
+		tail := content.String()[sent:]
+		safe := utf8.RuneCountInString(tail)
+		if !final {
+			safe -= hold
+		}
+		if safe < 0 {
+			return true
+		}
+		piece := tail[:limits.stopIndex(tail)]
+		pieceRunes := utf8.RuneCountInString(piece)
+		n := pieceRunes
+		if limits.MaxRunes > 0 {
+			n = min(n, limits.MaxRunes-sentRunes)
+		}
+		if n <= safe && (len(piece) < len(tail) || n < pieceRunes) {
+			limited = true
+		}
+		n = min(n, safe)
+		if n == 0 {
+			return true
+		}
+		if n < pieceRunes {
+			piece = string([]rune(piece)[:n])
+		}
+		if !send(chunk(map[string]any{"content": piece}, nil)) {
+			return false
+		}
+		sent += len(piece)
+		sentRunes += n
+		return true
 	}
 
 	errorSent := false
@@ -705,12 +764,10 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		doneSent = true
 		// OpenAI 流式的约定：finish 之后补一个只带 usage 的 chunk。
 		// 有引擎真值用真值（含缓存命中明细）；否则回退到 ratio × 窗口 与字符折算的估算。
-		if content.Len() > 0 || ratio > 0 || realIn > 0 || realOut > 0 {
-			usage := usageMap(engineMeta{
-				Ratio: ratio, InputTokens: realIn, OutputTokens: realOut, CacheReadTokens: realCache,
-			}, content.String(), s.usageWindow(alias))
+		if !errorSent || content.Len() > 0 || meta.Ratio > 0 || meta.InputTokens > 0 || meta.OutputTokens > 0 {
+			usage := usageMap(meta, content.String(), window)
 			if limited {
-				clampTruncatedUsage(usage, content.String())
+				clampTruncatedUsage(usage, content.String()[:sent])
 			}
 			if !send(map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created,
@@ -741,17 +798,11 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 			return
 		case line, ok := <-events:
 			if !ok {
-				// 已经给出 finish_reason 的流不再补错误帧：终态之后追加 error
-				// 会让客户端把成功响应判成失败。
-				_ = <-errs
-				if !finished {
-					if !sendUpstreamError() {
-						return
-					}
-				}
-				if !sendDone() {
+				err := <-errs
+				if !finished && (!pushText("", true) || !sendUpstreamError()) {
 					return
 				}
+				complete = sendDone() && !errorSent && err == nil
 				return
 			}
 			evs := parseEngine(line)
@@ -771,28 +822,8 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 						return
 					}
 				case "text":
-					// 客户端设了输出限制时逐段裁剪并停推。引擎那边仍会把内容
-					// 生成完（费用已发生），但客户端看到的长度与停止词符合预期。
-					piece := ev.Text
-					if limits.MaxRunes > 0 {
-						remain := limits.MaxRunes - utf8.RuneCountInString(content.String())
-						if remain <= 0 {
-							limited = true
-							continue
-						}
-						if rs := []rune(piece); len(rs) > remain {
-							piece = string(rs[:remain])
-							limited = true
-						}
-					}
-					content.WriteString(piece)
-					if limits.hitStop(content.String()) {
-						limited = true
-					}
-					if piece != "" {
-						if !send(chunk(map[string]any{"content": piece}, nil)) {
-							return
-						}
+					if !pushText(ev.Text, false) {
+						return
 					}
 				case "tool_use":
 					if seenToolCalls[ev.ToolID] {
@@ -815,8 +846,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 				case "tool_result":
 					if !seenToolCalls[ev.ToolID] {
 						folded := foldedToolResultText(safeToolResult(ev.Result, ev.IsError))
-						content.WriteString(folded)
-						if !send(chunk(map[string]any{"content": folded}, nil)) {
+						if !pushText(folded, false) {
 							return
 						}
 						continue
@@ -829,7 +859,8 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 						return
 					}
 				case "refused":
-					if !sendError(publicError{Error: publicErrorBody{
+					meta = ev.meta()
+					if !pushText("", true) || !sendError(publicError{Error: publicErrorBody{
 						Message: msgFilter, Type: "invalid_request_error", Param: nil, Code: "content_filter",
 					}}) {
 						return
@@ -840,16 +871,15 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 					return
 				case "error":
 					finished = true
-					if !sendUpstreamError() {
+					meta = ev.meta()
+					if !pushText("", true) || !sendUpstreamError() {
 						return
 					}
 				case "result":
 					finished = true
-					ratio = ev.Ratio
-					realIn, realOut, realCache = ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens
-					meta = engineMeta{
-						Credits: ev.Credits, NumTurns: ev.NumTurns, DurationMS: ev.DurationMS, Ratio: ev.Ratio,
-						InputTokens: ev.InputTokens, OutputTokens: ev.OutputTokens, CacheReadTokens: ev.CacheReadTokens,
+					meta = ev.meta()
+					if !pushText("", true) {
+						return
 					}
 					if !send(chunk(map[string]any{}, finishReason(limited))) {
 						return
@@ -861,10 +891,10 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 }
 
 // collectCompletion 非流式：聚合正文、工具调用与结果，等 result 取终态。
-func collectCompletion(events <-chan []byte, errs <-chan error) (completionResult, error) {
-	var out completionResult
+func collectCompletion(events <-chan []byte, errs <-chan error) (out completionResult, err error) {
 	var b strings.Builder
 	var reasoning strings.Builder
+	defer func() { out.Content = b.String() }()
 	finished := false
 	seen := map[string]bool{}
 	for line := range events {
@@ -896,22 +926,16 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 					IsError:    ev.IsError,
 				})
 			case "refused":
+				out.Engine = ev.meta()
 				return out, errRefused
 			case "error":
+				out.Engine = ev.meta()
 				return out, errEngine
 			case "result":
 				finished = true
 				log.Printf("[code] result usage in=%d out=%d cache_read=%d ratio=%.6f credits=%.6f",
 					ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.Ratio, ev.Credits)
-				out.Engine = engineMeta{
-					Credits:         ev.Credits,
-					NumTurns:        ev.NumTurns,
-					DurationMS:      ev.DurationMS,
-					Ratio:           ev.Ratio,
-					InputTokens:     ev.InputTokens,
-					OutputTokens:    ev.OutputTokens,
-					CacheReadTokens: ev.CacheReadTokens,
-				}
+				out.Engine = ev.meta()
 			}
 		}
 	}
@@ -921,7 +945,6 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 	if !finished {
 		return out, errInterrupted
 	}
-	out.Content = b.String()
 	out.Reasoning = reasoning.String()
 	return out, nil
 }
@@ -953,13 +976,36 @@ func (s *Server) chatMapEngineError(w http.ResponseWriter, err error) {
 	}
 }
 
-// chatModelFactor 返回模型的计费倍率；目录取不到时放行（factor=0，由引擎给出真实失败）。
-// 放行而非拒绝：目录握手依赖引擎启动，此时报 404 会把「暂不可用」误报成「模型不存在」。
-func (s *Server) chatModelFactor(ctx context.Context, model string) (float64, bool) {
-	models, err := s.codeCatalog(ctx)
-	if err != nil {
-		return 0, true
+// chatWorkDir 解析客户端显式声明的 X-Sophteam-Workdir。
+//
+// 未带该头时返回空串（交给 Runner 用管理员配置的默认目录 / 会话原目录）：
+// 默认目录来自服务端配置（SOPHTEAM_CODE_WORKDIR），客户端无法影响，因此不受
+// WorkRoot 约束——生产容器默认目录是 /app，WorkRoot 配成 /tmp 时若把默认目录也
+// 纳入校验会让所有未带头的请求 400。WorkRoot 只约束客户端可指定的目录。
+// 带了头则必须唯一、非空、解析软链后在 WorkRoot 内，且回填时与会话原目录一致。
+func (s *Server) chatWorkDir(r *http.Request, ts *toolSession) (string, bool) {
+	values := r.Header.Values("X-Sophteam-Workdir")
+	if len(values) == 0 {
+		return "", true
 	}
+	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+		return "", false
+	}
+	if s.Chat.WorkRoot == "" {
+		return "", false
+	}
+	dir, ok := s.Chat.ResolveWorkDir(values[0])
+	if !ok {
+		return "", false
+	}
+	if ts != nil && ts.workdir != dir {
+		return "", false
+	}
+	return dir, true
+}
+
+// 别名解析和倍率校验必须使用同一份目录快照。
+func chatModelFactor(models []code.Model, model string) (float64, bool) {
 	for _, m := range models {
 		if m.Value == model {
 			return m.PriceFactor, true
@@ -971,6 +1017,7 @@ func (s *Server) chatModelFactor(ctx context.Context, model string) (float64, bo
 // flattenMessages 把对话压成引擎可读的文本记录。
 // tool 结果按契约折叠成文本，不伪造 tool_calls；system 作为前置指令。
 func flattenMessages(msgs []chatMessage) (string, error) {
+	closed, _ := pairToolHistory(msgs)
 	var b strings.Builder
 	for _, m := range msgs {
 		text := contentText(m.Content)
@@ -986,20 +1033,16 @@ func flattenMessages(msgs []chatMessage) (string, error) {
 		case "assistant":
 			b.WriteString("助手：")
 			b.WriteString(text)
-			// 有调用、无结果的未闭环历史必须留下痕迹：
-			// 静默丢弃会让模型以为没调用过，重复执行同一个工具。
-			if len(m.ToolCalls) > 0 {
+			for i, tc := range m.ToolCalls {
 				b.WriteString("\n（曾调用：")
-				for i, tc := range m.ToolCalls {
-					if i > 0 {
-						b.WriteString("；")
-					}
-					b.WriteString(tc.Function.Name)
-					b.WriteString("(")
-					b.WriteString(tc.Function.Arguments)
-					b.WriteString(")")
+				b.WriteString(tc.Function.Name)
+				b.WriteString("(")
+				b.WriteString(tc.Function.Arguments)
+				b.WriteString(")")
+				if !closed[&m.ToolCalls[i]] {
+					b.WriteString("，结果未回传")
 				}
-				b.WriteString("，结果未回传）")
+				b.WriteString("）")
 			}
 			b.WriteString("\n\n")
 		case "tool", "function":
@@ -1061,26 +1104,6 @@ func displayOrValue(m code.Model) string {
 		return n
 	}
 	return m.Value
-}
-
-// resolveCodeModel 把入口模型名重定向成引擎别名。
-//
-// 三种输入都认，且大小写不敏感：
-//   - 真实模型名（"GLM-5.3" / "glm-5.3"）→ 引擎别名（"gmodel"）
-//   - 引擎别名（"gmodel" / "GMODEL"）    → 归一化成 "gmodel"
-//   - 未知名字                            → 原样返回，让引擎自己报 404
-//
-// 目录有 10 分钟缓存，这里不会每个请求都打引擎。
-func (s *Server) resolveCodeModel(ctx context.Context, name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" || s.Code == nil {
-		return name
-	}
-	models, err := s.codeCatalog(ctx)
-	if err != nil {
-		return name
-	}
-	return matchModel(models, name)
 }
 
 // matchModel 在模型目录里做大小写不敏感的匹配，返回引擎别名。
@@ -1157,30 +1180,44 @@ func clampTruncatedUsage(u map[string]any, content string) {
 
 // usageMap 构造 OpenAI 风格的 usage 对象。
 //
-// 引擎上报了真实 token（QODER_EXPOSE_TOKEN_USAGE=1 打开后恒有值）时直接用真值：
+// 引擎上报了真实 token 时优先使用真值：
 //   - prompt_tokens = InputTokens（已含缓存命中的部分，OpenAI 口径）
 //   - prompt_tokens_details.cached_tokens = CacheReadTokens（有缓存命中时才带）
 //   - completion_tokens = OutputTokens（多轮续写时为各轮之和）
 //
 // 否则回退到按 context_usage_ratio 与生效窗口（window）的估算。
 func usageMap(meta engineMeta, completion string, window float64) map[string]any {
-	if meta.InputTokens > 0 || meta.OutputTokens > 0 {
-		u := map[string]any{
-			"prompt_tokens":     meta.InputTokens,
-			"completion_tokens": meta.OutputTokens,
-			"total_tokens":      meta.InputTokens + meta.OutputTokens,
-		}
-		if meta.CacheReadTokens > 0 {
-			u["prompt_tokens_details"] = map[string]any{"cached_tokens": meta.CacheReadTokens}
-		}
-		return u
+	meta = meta.withEstimates(completion, window)
+	u := map[string]any{
+		"prompt_tokens":     meta.InputTokens,
+		"completion_tokens": meta.OutputTokens,
+		"total_tokens":      meta.InputTokens + meta.OutputTokens,
 	}
-	p, c, t := estimateTokens(meta.Ratio, completion, window)
-	return map[string]any{
-		"prompt_tokens":     p,
-		"completion_tokens": c,
-		"total_tokens":      t,
+	if cached := min(meta.InputTokens, meta.CacheReadTokens); cached > 0 {
+		u["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
 	}
+	return u
+}
+
+func (m engineMeta) withEstimates(completion string, window float64) engineMeta {
+	if m.accounted {
+		return m
+	}
+	if m.InputTokens <= 0 {
+		p, _, _ := estimateTokens(m.Ratio, "", window)
+		m.InputTokens = max(p, m.CacheReadTokens)
+	}
+	if m.OutputTokens <= 0 {
+		m.OutputTokens = estimateCompletion(completion)
+	}
+	m.accounted = true
+	return m
+}
+
+func (m engineMeta) record(rec *reqlog.Entry) {
+	rec.Credits = m.Credits
+	rec.PromptTokens = m.InputTokens
+	rec.OutputTokens = m.OutputTokens
 }
 
 // maxInlineImage 单张内联图片的 base64 上限。引擎走 stdin 接收，过大的块会
@@ -1194,7 +1231,7 @@ const maxInlineImage = 5 << 20
 //
 // 两种来源都支持：
 //   - data:image/<type>;base64,<payload>  → base64 块
-//   - http(s)://...                       → url 块（引擎自行拉取）
+//   - http(s)://...                       → url 块（网关校验并下载）
 func extractImages(msgs []chatMessage) []code.ImageBlock {
 	var last *chatMessage
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -1247,27 +1284,89 @@ func extractImages(msgs []chatMessage) []code.ImageBlock {
 	return out
 }
 
-// privateURL 判断 URL 是否指向私有/回环/链路本地地址。
-// 解析失败一律按不允许处理——宁可少识别一张图，也不当 SSRF 跳板。
+// privateURL 预检 URL 和字面地址。域名在实际拨号前解析并固定到已验证的 IP。
 func privateURL(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 		return true
 	}
-	host := u.Hostname()
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false // 域名交给引擎/上游解析，这里只拦字面 IP
-	}
-	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+	ip, err := netip.ParseAddr(host)
+	return err == nil && !publicImageIP(ip)
 }
 
-// imageHTTPClient 专用于拉取图片：独立超时，避免拖慢主请求。
-var imageHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var blockedImageRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"), // 包含云元数据服务地址
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("2001::/32"),
+}
+
+func publicImageIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	// 只允许全球单播 IPv6 段，排除本地转换前缀。
+	if ip.Is6() && ip.As16()[0]&0xe0 != 0x20 {
+		return false
+	}
+	for _, network := range blockedImageRanges {
+		if network.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func newImageHTTPClient(
+	lookup func(context.Context, string, string) ([]netip.Addr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) *http.Client {
+	denied := fmt.Errorf("图片地址不可用")
+	// 禁用环境代理和连接复用，每个跳转都重新校验实际目标，TLS 仍使用原域名。
+	transport := &http.Transport{DisableKeepAlives: true}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, denied
+		}
+		ips, err := lookup(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, denied
+		}
+		for _, ip := range ips {
+			if !publicImageIP(ip) {
+				return nil, denied
+			}
+		}
+		for _, ip := range ips {
+			conn, err := dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if err == nil {
+				return conn, nil
+			}
+		}
+		return nil, denied
+	}
+	return &http.Client{
+		Transport: transport, Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 || privateURL(req.URL.String()) {
+				return denied
+			}
+			return nil
+		},
+	}
+}
+
+var imageHTTPClient = newImageHTTPClient(net.DefaultResolver.LookupNetIP, (&net.Dialer{}).DialContext)
 
 // resolveImageURLs 把 url 型图片块就地下载成 base64。
 //
@@ -1275,6 +1374,10 @@ var imageHTTPClient = &http.Client{Timeout: 30 * time.Second}
 // 本服务取回再内联下发。下载失败的图片直接丢弃——宁可少识别一张，也不让
 // 整个请求因为一张挂掉的外链失败。
 func resolveImageURLs(imgs []code.ImageBlock) []code.ImageBlock {
+	return resolveImagesWithClient(imgs, imageHTTPClient)
+}
+
+func resolveImagesWithClient(imgs []code.ImageBlock, client *http.Client) []code.ImageBlock {
 	if len(imgs) == 0 {
 		return imgs
 	}
@@ -1294,7 +1397,7 @@ func resolveImageURLs(imgs []code.ImageBlock) []code.ImageBlock {
 			defer wg.Done()
 			limit <- struct{}{}
 			defer func() { <-limit }()
-			if b, ok := fetchImage(url); ok {
+			if b, ok := fetchImage(client, url); ok {
 				out[i] = b
 			}
 		}(i, img.Source.URL)
@@ -1315,12 +1418,15 @@ func resolveImageURLs(imgs []code.ImageBlock) []code.ImageBlock {
 // 只接受 Content-Type 为 image/* 的响应，且限制在 maxInlineImage 以内：
 // 不校验类型的话，调用方可以让服务把任意二进制（甚至内网服务的响应体）
 // 当作图片塞进上下文。
-func fetchImage(raw string) (code.ImageBlock, bool) {
+func fetchImage(client *http.Client, raw string) (code.ImageBlock, bool) {
+	if privateURL(raw) {
+		return code.ImageBlock{}, false
+	}
 	req, err := http.NewRequest(http.MethodGet, raw, nil)
 	if err != nil {
 		return code.ImageBlock{}, false
 	}
-	resp, err := imageHTTPClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return code.ImageBlock{}, false
 	}
@@ -1363,9 +1469,9 @@ type outputLimits struct {
 func parseOutputLimits(req *chatRequest) outputLimits {
 	var l outputLimits
 	if req.MaxTokens != nil && *req.MaxTokens > 0 {
-		l.MaxRunes = *req.MaxTokens * 2
+		l.MaxRunes = min(*req.MaxTokens, math.MaxInt/2) * 2
 	} else if req.MaxCompletionTokens != nil && *req.MaxCompletionTokens > 0 {
-		l.MaxRunes = *req.MaxCompletionTokens * 2
+		l.MaxRunes = min(*req.MaxCompletionTokens, math.MaxInt/2) * 2
 	}
 	if len(req.Stop) > 0 {
 		var one string
@@ -1389,14 +1495,9 @@ func parseOutputLimits(req *chatRequest) outputLimits {
 
 // truncate 按停止词与长度上限裁剪，返回是否发生了截断。
 func (l outputLimits) truncate(content string) (string, bool) {
-	cut := false
-	for _, s := range l.Stops {
-		if i := strings.Index(content, s); i >= 0 {
-			content = content[:i]
-			cut = true
-			break
-		}
-	}
+	end := l.stopIndex(content)
+	cut := end < len(content)
+	content = content[:end]
 	if l.MaxRunes > 0 {
 		if r := []rune(content); len(r) > l.MaxRunes {
 			content = string(r[:l.MaxRunes])
@@ -1414,16 +1515,20 @@ func finishReason(truncated bool) string {
 	return "stop"
 }
 
-// hitStop 判断已累计的内容里是否出现了停止词。
-// 流式下已经推送的片段无法撤回，只能停止后续输出——与 OpenAI 流式的
-// 行为一致（停止词本身仍可能已经到达客户端）。
-func (l outputLimits) hitStop(content string) bool {
-	for _, s := range l.Stops {
-		if s != "" && strings.Contains(content, s) {
-			return true
+func (l outputLimits) stopIndex(content string) int {
+	end := len(content)
+	for _, stop := range l.Stops {
+		if stop != "" {
+			if i := strings.Index(content, stop); i >= 0 && i < end {
+				end = i
+			}
 		}
 	}
-	return false
+	return end
+}
+
+func (l outputLimits) hitStop(content string) bool {
+	return l.stopIndex(content) < len(content)
 }
 
 // thinkSpec 是解析后的思考控制参数，直接映射到引擎的三个 flag。
@@ -1494,7 +1599,7 @@ func parseThink(req *chatRequest) (thinkSpec, error) {
 			if b == 0 {
 				b = obj.Budget
 			}
-			if b < 0 || b > maxThinkBudget {
+			if b < 0 || (sp.Mode != "disabled" && b > maxThinkBudget) {
 				return sp, fmt.Errorf("thinking budget %d out of range", b)
 			}
 			sp.Budget = b
@@ -1504,7 +1609,8 @@ func parseThink(req *chatRequest) (thinkSpec, error) {
 	// thinking=disabled 与 reasoning_effort 相互矛盾（一个要求不思考、
 	// 一个要求高强度思考）。以更明确的 disabled 为准，避免把矛盾参数
 	// 直接丢给引擎导致行为不可预测。
-	if sp.Mode == "disabled" && sp.Effort != "" {
+	if sp.Mode == "disabled" {
+		sp.Budget = 0
 		sp.Effort = ""
 	}
 

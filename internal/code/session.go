@@ -79,7 +79,7 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 	}
 
 	model := firstNonEmpty(req.Model, r.cfg.DefaultModel)
-	workDir := firstNonEmpty(req.WorkDir, r.cfg.DefaultWorkDir, "/tmp")
+	workDir := firstNonEmpty(req.WorkDir, r.DefaultWorkDir())
 	mode := firstNonEmpty(req.PermissionMode, r.cfg.PermissionMode)
 
 	// 内嵌 MCP server 名：引擎侧工具名是 mcp__<name>__<tool>。
@@ -239,10 +239,10 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 			}
 		})
 	})
-	defer initFail.Stop()
 
 	go func() {
 		defer close(s.done)
+		defer initFail.Stop()
 		defer close(events)
 		defer close(calls)
 		defer os.RemoveAll(payloadDir)
@@ -258,6 +258,7 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 					select {
 					case calls <- *call:
 					case <-timeoutCtx.Done():
+						errs <- timeoutCtx.Err()
 						return
 					}
 					continue
@@ -270,6 +271,7 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 
 			if done, ok := handledInit(line, initID); ok {
 				if done {
+					initFail.Stop()
 					initOnce.Do(func() {
 						// initialize 响应到达时引擎的 mainToolRegistry 可能尚未 attach，
 						// 此时注册会被静默跳过（warn: called before main registries were attached）。
