@@ -94,7 +94,11 @@ type config struct {
 	CodeClearSystemPrompt bool
 	CodeSystemPrompt      string
 	CodeDisableTools      bool
-	CodeTimeout           time.Duration
+	// CodeContextWindow / CodeMaxOutputTokens：传给引擎的 --context-window 与
+	// --max-output-tokens，默认全部拉满（1M / 32000）。
+	CodeContextWindow   int
+	CodeMaxOutputTokens int
+	CodeTimeout         time.Duration
 
 	// /code/v1 投影策略（安全与成本边界）
 	ChatWorkRoot      string
@@ -237,6 +241,8 @@ func main() {
 		ClearSystemPrompt: cfg.CodeClearSystemPrompt,
 		SystemPrompt:      cfg.CodeSystemPrompt,
 		DisableTools:      cfg.CodeDisableTools,
+		ContextWindow:     cfg.CodeContextWindow,
+		MaxOutputTokens:   cfg.CodeMaxOutputTokens,
 		Timeout:           cfg.CodeTimeout,
 		SAT:               codePool,
 		Logf:              log.Printf,
@@ -406,7 +412,10 @@ func loadConfig() config {
 		CodeClearSystemPrompt: envBool("SOPHTEAM_CODE_CLEAR_SYSTEM_PROMPT", false),
 		CodeSystemPrompt:      os.Getenv("SOPHTEAM_CODE_SYSTEM_PROMPT"),
 		CodeDisableTools:      envBool("SOPHTEAM_CODE_DISABLE_TOOLS", false),
-		CodeTimeout:           time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
+		// 上下文窗口与最大输出 token 默认拉满（引擎目录：窗口档位 200K/400K/1M、maxOutputTokens=32000）。
+		CodeContextWindow:   envInt("SOPHTEAM_CODE_CONTEXT_WINDOW", code.DefaultContextWindow),
+		CodeMaxOutputTokens: envInt("SOPHTEAM_CODE_MAX_OUTPUT_TOKENS", code.DefaultMaxOutputTokens),
+		CodeTimeout:         time.Duration(envInt("SOPHTEAM_CODE_TIMEOUT", 1800)) * time.Second,
 
 		// /code/v1 投影：默认不开放工作目录头、强制只读、不限价不限流。
 		KeysFile:          envOr("SOPHTEAM_KEYS_FILE", "data/keys.json"),

@@ -302,6 +302,8 @@ code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, sa
 | `SOPHTEAM_CHAT_WORKROOT` | 空 | 允许的工作目录根；空 = 拒绝 `X-Sophteam-Workdir` |
 | `SOPHTEAM_CHAT_MAX_PRICE` | `0` | 拒绝 priceFactor 超限的模型；0 = 不限，建议 4 |
 | `SOPHTEAM_CHAT_RPM` | `0` | `/code/v1` 每分钟请求上限；0 = 不限 |
+| `SOPHTEAM_CODE_CONTEXT_WINDOW` | `1000000` | 引擎 `--context-window`（200000 / 400000 / 1000000，0 = 不下发）；不匹配模型档位时回退模型默认窗口（`efficient` 只有 200000） |
+| `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS` | `32000` | 引擎 `--max-output-tokens`（目录 `maxOutputTokens`；0 = 不下发） |
 | `SOPHTEAM_ERROR_FORMAT` | `legacy` | `legacy` 透传上游错误体；`openai` 收敛为四键信封 |
 | `SOPHTEAM_REQLOG_SIZE` | `2000` | 请求明细保留条数（内存环形缓冲，不落盘） |
 | `SOPHTEAM_CACHE_TTL` | `0` | 非流式响应缓存秒数；0 = 关闭 |
@@ -492,6 +494,13 @@ open http://127.0.0.1:8788/code
 
 **注意**：引擎带文件写入与命令执行工具，`permission_mode` 默认 `dont_ask`（自动放行）。
 只做问答时请在 prompt 里显式要求只读，或把权限模式改成更保守的值。
+
+**上下文窗口与最大输出**：所有引擎调用默认下发 `--context-window 1000000` 与
+`--max-output-tokens 32000`（`SOPHTEAM_CODE_CONTEXT_WINDOW` / `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS`，0 = 不下发）。
+引擎只接受模型目录 `availableContextWindows` 列出的档位（200K / 400K / 1M），不匹配时**静默回退**
+模型默认窗口（= 目录 `maxInputTokens`，如 180K 档模型回退 180K）；`efficient` 只有 200K 档位，是唯一
+拿不到 1M 的模型。`/code/v1` 的 `usage.prompt_tokens` 按 `context_usage_ratio × 生效窗口` 估算
+（映射见 `internal/code/windows.go`）。
 
 ## 5.9 OpenAI 兼容前门（Sophcode → Chat Completions）
 

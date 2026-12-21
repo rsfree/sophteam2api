@@ -35,9 +35,15 @@ type Config struct {
 	SystemPrompt      string
 	// DisableTools 禁用引擎内置工具（--tools ""），纯聊天场景可显著降延迟。
 	DisableTools bool
-	Timeout      time.Duration
-	SAT          SATProvider
-	Logf         func(string, ...any)
+	// ContextWindow 非 0 时给引擎传 --context-window <n>；默认 0 = 不传（引擎默认窗口
+	// 因模型而异），生产默认拉满到 1M（见 DefaultContextWindow / windows.go）。
+	ContextWindow int
+	// MaxOutputTokens 非 0 时传 --max-output-tokens <n>；默认 0 = 不传，
+	// 生产默认拉满到 32000（见 DefaultMaxOutputTokens）。
+	MaxOutputTokens int
+	Timeout         time.Duration
+	SAT             SATProvider
+	Logf            func(string, ...any)
 }
 
 // SATProvider 是引擎取 SAT 令牌的最小接口：*sat.Service（单账号）与
@@ -162,6 +168,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 		args = append(args, "--tools", "")
 	}
 	args = append(args, thinkingArgs(req.Thinking, req.ThinkingBudget, req.ReasoningEffort)...)
+	args = append(args, limitArgs(r.cfg)...)
 	if req.SessionID != "" {
 		if req.Resume {
 			args = append(args, "--resume", req.SessionID)
@@ -353,13 +360,24 @@ func (r *Runner) Status() map[string]any {
 	ok := statErr == nil
 	loggedIn := r.cfg.SAT != nil && r.cfg.SAT.LoggedIn()
 	return map[string]any{
-		"engine":          r.cfg.EnginePath,
-		"engine_ready":    ok,
-		"logged_in":       loggedIn,
-		"default_model":   r.cfg.DefaultModel,
-		"default_workdir": r.cfg.DefaultWorkDir,
-		"permission_mode": r.cfg.PermissionMode,
+		"engine":            r.cfg.EnginePath,
+		"engine_ready":      ok,
+		"logged_in":         loggedIn,
+		"default_model":     r.cfg.DefaultModel,
+		"default_workdir":   r.cfg.DefaultWorkDir,
+		"permission_mode":   r.cfg.PermissionMode,
+		"context_window":    r.cfg.ContextWindow,
+		"max_output_tokens": r.cfg.MaxOutputTokens,
 	}
+}
+
+// ContextWindow 返回配置的 --context-window 值（0 = 不传），
+// 供上游 usage 估算换算 context_usage_ratio。
+func (r *Runner) ContextWindow() int {
+	if r == nil {
+		return 0
+	}
+	return r.cfg.ContextWindow
 }
 
 // engineEnv 组装引擎环境变量：注入载荷文件，清掉可能泄漏的凭证变量。
@@ -648,6 +666,21 @@ func contentBlocks(prompt string, images []ImageBlock) []any {
 		blocks = append(blocks, img)
 	}
 	return blocks
+}
+
+// limitArgs 构造上下文窗口与最大输出 token 的引擎参数。
+// 两者都为 0 时返回 nil（不传 flag，保持引擎默认）；任一非 0 时分别下发对应 flag。
+// 注意：--context-window 只接受模型目录 availableContextWindows 列出的档位，
+// 不匹配时引擎静默回退默认窗口（见 windows.go），不会报错。
+func limitArgs(cfg Config) []string {
+	var out []string
+	if cfg.ContextWindow > 0 {
+		out = append(out, "--context-window", strconv.Itoa(cfg.ContextWindow))
+	}
+	if cfg.MaxOutputTokens > 0 {
+		out = append(out, "--max-output-tokens", strconv.Itoa(cfg.MaxOutputTokens))
+	}
+	return out
 }
 
 // thinkingArgs 把思考控制参数转成引擎参数。

@@ -130,3 +130,25 @@ func TestThinkingArgsOrder(t *testing.T) {
 		t.Fatalf("仅 budget 时应只有 2 项，实际 %v", only)
 	}
 }
+
+// 上下文窗口 / 最大输出 token：0 表示不传 flag；非 0 各自下发对应 flag。
+func TestLimitArgs(t *testing.T) {
+	if got := limitArgs(Config{}); got != nil {
+		t.Fatalf("默认应不传任何 flag，实际 %v", got)
+	}
+	got := limitArgs(Config{ContextWindow: 1_000_000, MaxOutputTokens: 32_000})
+	want := []string{"--context-window", "1000000", "--max-output-tokens", "32000"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("= %#v，期望 %#v", got, want)
+	}
+	if only := limitArgs(Config{ContextWindow: 400_000}); !reflect.DeepEqual(only, []string{"--context-window", "400000"}) {
+		t.Fatalf("仅窗口 = %#v", only)
+	}
+	if only := limitArgs(Config{MaxOutputTokens: 32_000}); !reflect.DeepEqual(only, []string{"--max-output-tokens", "32000"}) {
+		t.Fatalf("仅输出 = %#v", only)
+	}
+	// 负数视为未设置（不下发非法值）
+	if got := limitArgs(Config{ContextWindow: -1, MaxOutputTokens: -5}); got != nil {
+		t.Fatalf("负数不应下发，实际 %v", got)
+	}
+}

@@ -390,10 +390,10 @@ func TestDisplayOrValue(t *testing.T) {
 // ── token 估算 ─────────────────────────────
 
 func TestEstimateTokens(t *testing.T) {
-	// ratio 0.001114 → 约 1114 token（含固定系统开销）
-	p, c, tt := estimateTokens(0.001114, "你好世界", "gmodel")
-	if p != 223 {
-		t.Fatalf("prompt = %d，期望 223（A 簇 ratio×200000）", p)
+	// ratio = 输入 token / 生效窗口：0.001114 × 1M → 1114 token（含固定系统开销）
+	p, c, tt := estimateTokens(0.001114, "你好世界", 1_000_000)
+	if p != 1114 {
+		t.Fatalf("prompt = %d，期望 1114（ratio×生效窗口 1M）", p)
 	}
 	// 4 个 CJK 字符 → 2 token
 	if c != 2 {
@@ -404,32 +404,38 @@ func TestEstimateTokens(t *testing.T) {
 	}
 
 	// ASCII 4 字符/token
-	_, c2, _ := estimateTokens(0, "abcdefgh", "gmodel")
+	_, c2, _ := estimateTokens(0, "abcdefgh", 1_000_000)
 	if c2 != 2 {
 		t.Fatalf("ASCII completion = %d，期望 2", c2)
 	}
 
 	// 混合：4 CJK + 8 ASCII → 2 + 2 = 4
-	_, c3, _ := estimateTokens(0, "你好世界abcdefgh", "gmodel")
+	_, c3, _ := estimateTokens(0, "你好世界abcdefgh", 1_000_000)
 	if c3 != 4 {
 		t.Fatalf("混合 completion = %d，期望 4", c3)
 	}
 
 	// 非空但极短时至少 1，避免显示 0
-	_, c4, _ := estimateTokens(0, "a", "gmodel")
+	_, c4, _ := estimateTokens(0, "a", 1_000_000)
 	if c4 != 1 {
 		t.Fatalf("极短 completion = %d，期望 1", c4)
 	}
 
 	// 空响应
-	p5, c5, t5 := estimateTokens(0, "", "gmodel")
+	p5, c5, t5 := estimateTokens(0, "", 1_000_000)
 	if p5 != 0 || c5 != 0 || t5 != 0 {
 		t.Fatalf("空响应应全 0，实际 %d/%d/%d", p5, c5, t5)
+	}
+
+	// 窗口为 0（未知）时不估算 prompt，避免凭空放大/缩小
+	p6, _, _ := estimateTokens(0.01, "", 0)
+	if p6 != 0 {
+		t.Fatalf("窗口为 0 时 prompt = %d，期望 0", p6)
 	}
 }
 
 func TestUsageMapShape(t *testing.T) {
-	m := usageMap(engineMeta{Ratio: 0.002}, "你好", "gmodel")
+	m := usageMap(engineMeta{Ratio: 0.002}, "你好", 1_000_000)
 	for _, k := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
 		if _, ok := m[k]; !ok {
 			t.Fatalf("缺少字段 %s", k)
@@ -437,35 +443,50 @@ func TestUsageMapShape(t *testing.T) {
 	}
 }
 
-// 两簇系数：A 簇 ×200K、B 簇 ×1M，未列出的走默认。
-func TestUsageScale(t *testing.T) {
-	cases := map[string]float64{
-		"auto":          200_000,
-		"gmodel":        200_000,
-		"qmodel_38max":  200_000,
-		"qfmodel":       200_000,
-		"kmodel_latest": 200_000,
-		"mmodel":        200_000,
-		"gfmodel":       1_000_000, // GLM-5.3-Flash 在 B 簇
-		"dmodel":        1_000_000,
-		"qmodel_latest": 1_000_000,
-		"xmodel":        1_000_000,
-		"ultimate":      1_000_000, // 未列入，走默认
-		"":              1_000_000,
+// usageWindow 是 context_usage_ratio 的分母，必须跟随 Runner 的 --context-window 配置：
+// 全部拉满 1M 时除 efficient（只有 200K 档位）外都是 1M；关闭 flag 时回退模型默认窗口。
+func TestUsageWindow(t *testing.T) {
+	// 未装配 Runner：按生产默认（全部拉满 1M）
+	s := &Server{}
+	if got := s.usageWindow("gmodel"); got != 1_000_000 {
+		t.Errorf("未装配 Runner gmodel = %v，期望 1_000_000", got)
 	}
-	for alias, want := range cases {
-		if got := usageScale(alias); got != want {
-			t.Errorf("usageScale(%q) = %v，期望 %v", alias, got, want)
+	if got := s.usageWindow("efficient"); got != 200_000 {
+		t.Errorf("未装配 Runner efficient = %v，期望 200_000", got)
+	}
+
+	// Runner 配置 400K
+	s2 := &Server{Code: code.New(code.Config{ContextWindow: 400_000})}
+	if got := s2.usageWindow("gmodel"); got != 400_000 {
+		t.Errorf("400K 配置 gmodel = %v，期望 400_000", got)
+	}
+	if got := s2.usageWindow("efficient"); got != 200_000 {
+		t.Errorf("400K 配置 efficient = %v，期望 200_000（档位不匹配回退默认）", got)
+	}
+
+	// 关闭 flag（0）：回退各模型默认窗口 = maxInputTokens
+	s3 := &Server{Code: code.New(code.Config{})}
+	for alias, want := range map[string]float64{
+		"gmodel": 180_000, "mmodel_latest": 180_000, "auto": 200_000,
+		"efficient": 200_000, "dfmodel": 1_000_000, "qmodel_latest": 1_000_000,
+	} {
+		if got := s3.usageWindow(alias); got != want {
+			t.Errorf("无 flag %s = %v，期望 %v", alias, got, want)
 		}
+	}
+
+	// 关闭 flag 且模型未知：按默认 1M
+	if got := s3.usageWindow("new-model"); got != 1_000_000 {
+		t.Errorf("无 flag 未知模型 = %v，期望 1_000_000", got)
 	}
 }
 
-// 同比例下 B 簇的估算值应是 A 簇的 5 倍。
-func TestEstimateTokensClusterDifference(t *testing.T) {
-	pa, _, _ := estimateTokens(0.01, "", "gmodel")
-	pb, _, _ := estimateTokens(0.01, "", "qmodel_latest")
+// 同一 ratio 随生效窗口线性换算：窗口越大，估算出的 token 越多。
+func TestEstimateTokensFollowsWindow(t *testing.T) {
+	pa, _, _ := estimateTokens(0.01, "", 200_000)
+	pb, _, _ := estimateTokens(0.01, "", 1_000_000)
 	if pa != 2000 || pb != 10000 {
-		t.Fatalf("A=%d B=%d，期望 2000 / 10000", pa, pb)
+		t.Fatalf("200K=%d 1M=%d，期望 2000 / 10000", pa, pb)
 	}
 }
 

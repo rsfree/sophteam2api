@@ -535,7 +535,7 @@ func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, te
 				"finish_reason": "stop",
 			}},
 			// 工具路径此前漏了 usage：客户端在这里拿不到任何用量信息。
-			"usage": usageMap(meta, text, model),
+			"usage": usageMap(meta, text, s.usageWindow(model)),
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -566,7 +566,7 @@ func (s *Server) writeToolTurnText(w http.ResponseWriter, stream bool, model, te
 		frame(map[string]any{"content": text}, nil)
 	}
 	// 流式末帧前补标准 usage chunk（此位置此前放的是 _engine 扩展字段）。
-	if u := usageMap(meta, text, model); len(u) > 0 {
+	if u := usageMap(meta, text, s.usageWindow(model)); len(u) > 0 {
 		if b, err := json.Marshal(map[string]any{
 			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 			"choices": []map[string]any{}, "usage": u,
@@ -594,7 +594,7 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 				"message":       msg,
 				"finish_reason": "tool_calls",
 			}},
-			"usage": usageMap(meta, text, model),
+			"usage": usageMap(meta, text, s.usageWindow(model)),
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -630,7 +630,7 @@ func (s *Server) writeToolTurnCalls(w http.ResponseWriter, stream bool, model, t
 			"function": map[string]any{"name": c.Function.Name, "arguments": c.Function.Arguments},
 		}}}, nil)
 	}
-	if u := usageMap(meta, text, model); len(u) > 0 {
+	if u := usageMap(meta, text, s.usageWindow(model)); len(u) > 0 {
 		if b, err := json.Marshal(map[string]any{
 			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 			"choices": []map[string]any{}, "usage": u,

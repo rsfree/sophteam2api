@@ -587,7 +587,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"finish_reason": finishReason(truncated),
 		}},
 		// usage 必须基于截断后的内容：否则客户端看到 40 字符的输出却被告知用了 99 token。
-		"usage": usageMap(out.Engine, content, model),
+		"usage": usageMap(out.Engine, content, s.usageWindow(model)),
 	}
 	// 扣费与耗时只写日志：客户端响应头保持干净。
 	if out.Engine.Credits > 0 || out.Engine.DurationMS > 0 {
@@ -686,7 +686,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		// OpenAI 流式的约定：finish 之后补一个只带 usage 的 chunk。
 		// 引擎不回报 token，这里给估算值并明确标注。
 		if content.Len() > 0 || ratio > 0 {
-			pt, ct, tt := estimateTokens(ratio, content.String(), alias)
+			pt, ct, tt := estimateTokens(ratio, content.String(), s.usageWindow(alias))
 			if !send(map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created,
 				"model":   displayModel,
@@ -1074,15 +1074,16 @@ func matchModel(models []code.Model, name string) string {
 // estimateTokens 估算 token 用量。
 //
 // 引擎不回报 token（result 事件的 usage 全为 0），但给了 context_usage_ratio：
-// 实测该比例与输入字符数线性相关，1e6 对应约 1M token 的上下文窗口，其中
-// 约 1110 token 是固定的系统开销（agent 人设 + 工具定义）。
+// 实测该比例 = 输入 token / 生效上下文窗口，其中约 1110 token 是固定的系统开销
+// （agent 人设 + 工具定义）。window 由调用方按模型与 --context-window 配置给出
+// （见 Server.usageWindow / code.EffectiveContextWindow）。
 //
 // completion 按字符折算：CJK 与全角符号 2 字符/token，其余 4 字符/token。
 // 这是估算，误差可达 ±30%（代码、数字的 token 密度与自然语言不同），
 // 扣费只能看服务端日志（credits=...），响应头与 body 均不暴露。
-func estimateTokens(ratio float64, completion, alias string) (prompt, comp, total int) {
-	if ratio > 0 {
-		prompt = int(math.Round(ratio * usageScale(alias)))
+func estimateTokens(ratio float64, completion string, window float64) (prompt, comp, total int) {
+	if ratio > 0 && window > 0 {
+		prompt = int(math.Round(ratio * window))
 	}
 	var cjk, other int
 	for _, r := range completion {
@@ -1103,9 +1104,9 @@ func estimateTokens(ratio float64, completion, alias string) (prompt, comp, tota
 // usageMap 构造 OpenAI 风格的 usage 对象。
 //
 // 引擎若自报了 input/output token（实测极少），直接用真值；否则回退到
-// 按 context_usage_ratio 与字符数的估算。这样一旦上游开始回报 token，
+// 按 context_usage_ratio 与生效窗口（window）的估算。这样一旦上游开始回报 token，
 // 无需改代码就能自动变准。
-func usageMap(meta engineMeta, completion, alias string) map[string]any {
+func usageMap(meta engineMeta, completion string, window float64) map[string]any {
 	if meta.InputTokens > 0 || meta.OutputTokens > 0 {
 		return map[string]any{
 			"prompt_tokens":     meta.InputTokens,
@@ -1113,7 +1114,7 @@ func usageMap(meta engineMeta, completion, alias string) map[string]any {
 			"total_tokens":      meta.InputTokens + meta.OutputTokens,
 		}
 	}
-	p, c, t := estimateTokens(meta.Ratio, completion, alias)
+	p, c, t := estimateTokens(meta.Ratio, completion, window)
 	return map[string]any{
 		"prompt_tokens":     p,
 		"completion_tokens": c,
