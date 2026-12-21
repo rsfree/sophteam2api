@@ -198,16 +198,22 @@ func (p *ChatPolicy) ResolveWorkDir(raw string) (string, bool) {
 	return real, true
 }
 
-// engineMeta 是引擎给出的真实执行代价。token 三键恒为 0（引擎不回报），
-// 因此不映射成 usage，而是以扩展字段 _engine 下发，避免伪造标准语义。
+// engineMeta 是引擎给出的真实执行代价。
+//
+// Token 三键来自 result 的 modelUsage（engineEnv 强制注入 QODER_EXPOSE_TOKEN_USAGE=1
+// 后引擎才上报）；若为 0（旧引擎 / 开关失效）则退回 context_usage_ratio × 生效窗口
+// 与字符折算的估算。实测语义（qodercli 1.1.71）：
+//   - InputTokens 含 CacheReadTokens（OpenAI prompt_tokens 口径）；
+//   - 多轮自动续写时 InputTokens / OutputTokens / CacheReadTokens 是各轮之和，
+//     Ratio 仅反映末轮上下文占比。
 type engineMeta struct {
-	Credits    float64
-	NumTurns   int
-	DurationMS int64
-	Ratio      float64
-	// 引擎自报的 token 数。实测多数情况为 0，因此只在 >0 时采信。
-	InputTokens  int
-	OutputTokens int
+	Credits         float64
+	NumTurns        int
+	DurationMS      int64
+	Ratio           float64
+	InputTokens     int
+	OutputTokens    int
+	CacheReadTokens int
 }
 
 func engineMetaMap(m engineMeta) map[string]any {
@@ -551,8 +557,13 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if req.Stream {
 		tap := &creditTap{}
-		s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), tap.wrap(events), errs)
-		rec.Credits = tap.get()
+		meta := s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), tap.wrap(events), errs)
+		rec.Credits = meta.Credits
+		if rec.Credits == 0 {
+			rec.Credits = tap.get()
+		}
+		rec.PromptTokens = meta.InputTokens
+		rec.OutputTokens = meta.OutputTokens
 		return
 	}
 
@@ -576,6 +587,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 严格 OpenAI Chat Completions 字段：不注入 _alias / _engine /
 	// _usage_estimated 这类扩展键（chat-adapter 规范要求隔离扩展字段）。
 	// 引擎的真实扣费与耗时改走响应头，不污染 body。
+	usage := usageMap(out.Engine, content, s.usageWindow(model))
+	if truncated {
+		clampTruncatedUsage(usage, content)
+	}
 	resp := map[string]any{
 		"id":      "chatcmpl-" + randToken(12),
 		"object":  "chat.completion",
@@ -587,7 +602,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			"finish_reason": finishReason(truncated),
 		}},
 		// usage 必须基于截断后的内容：否则客户端看到 40 字符的输出却被告知用了 99 token。
-		"usage": usageMap(out.Engine, content, s.usageWindow(model)),
+		"usage": usage,
 	}
 	// 扣费与耗时只写日志：客户端响应头保持干净。
 	if out.Engine.Credits > 0 || out.Engine.DurationMS > 0 {
@@ -629,7 +644,8 @@ type completionResult struct {
 // 工具调用与结果分别是 tool_calls 与扩展的 tool_result，收到 result 才给 finish_reason。
 // chatStream 推流。displayModel 是回显给客户端的名字（客户端自己写的），
 // alias 是引擎实际使用的别名，随首帧以 _alias 下发。
-func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel, alias string, limits outputLimits, events <-chan []byte, errs <-chan error) {
+// 返回值是 result 事件里的引擎元数据（credits / 真实 token），供调用方记请求日志。
+func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel, alias string, limits outputLimits, events <-chan []byte, errs <-chan error) (meta engineMeta) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writePublicError(w, http.StatusInternalServerError, "server_error", "internal_error", msgInternal)
@@ -652,10 +668,12 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		return true
 	}
 
-	// content 与 ratio 必须早于 sendDone 声明：收尾时要靠它们估算 usage。
+	// content 与 ratio 必须早于 sendDone 声明：收尾时要靠它们构造 usage。
 	var content strings.Builder
 	var ratio float64
 	var limited bool
+	// 引擎真实 token（result 事件，多轮续写时为各轮之和）；全 0 时退回估算。
+	var realIn, realOut, realCache int
 
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{
@@ -684,14 +702,19 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		}
 		doneSent = true
 		// OpenAI 流式的约定：finish 之后补一个只带 usage 的 chunk。
-		// 引擎不回报 token，这里给估算值并明确标注。
-		if content.Len() > 0 || ratio > 0 {
-			pt, ct, tt := estimateTokens(ratio, content.String(), s.usageWindow(alias))
+		// 有引擎真值用真值（含缓存命中明细）；否则回退到 ratio × 窗口 与字符折算的估算。
+		if content.Len() > 0 || ratio > 0 || realIn > 0 || realOut > 0 {
+			usage := usageMap(engineMeta{
+				Ratio: ratio, InputTokens: realIn, OutputTokens: realOut, CacheReadTokens: realCache,
+			}, content.String(), s.usageWindow(alias))
+			if limited {
+				clampTruncatedUsage(usage, content.String())
+			}
 			if !send(map[string]any{
 				"id": id, "object": "chat.completion.chunk", "created": created,
 				"model":   displayModel,
 				"choices": []map[string]any{},
-				"usage":   map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt},
+				"usage":   usage,
 			}) {
 				return false
 			}
@@ -821,6 +844,11 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 				case "result":
 					finished = true
 					ratio = ev.Ratio
+					realIn, realOut, realCache = ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens
+					meta = engineMeta{
+						Credits: ev.Credits, NumTurns: ev.NumTurns, DurationMS: ev.DurationMS, Ratio: ev.Ratio,
+						InputTokens: ev.InputTokens, OutputTokens: ev.OutputTokens, CacheReadTokens: ev.CacheReadTokens,
+					}
 					if !send(chunk(map[string]any{}, finishReason(limited))) {
 						return
 					}
@@ -871,17 +899,16 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (completionResul
 				return out, errEngine
 			case "result":
 				finished = true
-				// 诊断：引擎是否真的自报了 token（实测多为 0，留一行日志便于
-				// 上游开始回报时能立即发现）。
-				log.Printf("[code] result usage in=%d out=%d ratio=%.6f credits=%.6f",
-					ev.InputTokens, ev.OutputTokens, ev.Ratio, ev.Credits)
+				log.Printf("[code] result usage in=%d out=%d cache_read=%d ratio=%.6f credits=%.6f",
+					ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.Ratio, ev.Credits)
 				out.Engine = engineMeta{
-					Credits:      ev.Credits,
-					NumTurns:     ev.NumTurns,
-					DurationMS:   ev.DurationMS,
-					Ratio:        ev.Ratio,
-					InputTokens:  ev.InputTokens,
-					OutputTokens: ev.OutputTokens,
+					Credits:         ev.Credits,
+					NumTurns:        ev.NumTurns,
+					DurationMS:      ev.DurationMS,
+					Ratio:           ev.Ratio,
+					InputTokens:     ev.InputTokens,
+					OutputTokens:    ev.OutputTokens,
+					CacheReadTokens: ev.CacheReadTokens,
 				}
 			}
 		}
@@ -1085,6 +1112,13 @@ func estimateTokens(ratio float64, completion string, window float64) (prompt, c
 	if ratio > 0 && window > 0 {
 		prompt = int(math.Round(ratio * window))
 	}
+	comp = estimateCompletion(completion)
+	total = prompt + comp
+	return
+}
+
+// estimateCompletion 按字符折算完成 token：CJK 与全角符号 2 字符/token，其余 4 字符/token。
+func estimateCompletion(completion string) int {
 	var cjk, other int
 	for _, r := range completion {
 		if r >= 0x2E80 {
@@ -1093,26 +1127,51 @@ func estimateTokens(ratio float64, completion string, window float64) (prompt, c
 			other++
 		}
 	}
-	comp = cjk/2 + other/4
+	comp := cjk/2 + other/4
 	if comp == 0 && completion != "" {
 		comp = 1
 	}
-	total = prompt + comp
-	return
+	return comp
+}
+
+// clampTruncatedUsage 在网关按请求的 max_tokens / stop 截断正文后，把 usage 的
+// completion_tokens 夹到「截断后正文」的字符估算值（min(真实值, 截断估算)），
+// total_tokens 同步重算。引擎实际生成并计费了全量输出（credits 仍记全量），
+// 但客户端只收到截断后的内容，沿用既有约定：usage 必须基于截断后的内容。
+func clampTruncatedUsage(u map[string]any, content string) {
+	ct, ok := u["completion_tokens"].(int)
+	if !ok || ct <= 0 {
+		return
+	}
+	est := estimateCompletion(content)
+	if est >= ct {
+		return
+	}
+	u["completion_tokens"] = est
+	if pt, ok := u["prompt_tokens"].(int); ok {
+		u["total_tokens"] = pt + est
+	}
 }
 
 // usageMap 构造 OpenAI 风格的 usage 对象。
 //
-// 引擎若自报了 input/output token（实测极少），直接用真值；否则回退到
-// 按 context_usage_ratio 与生效窗口（window）的估算。这样一旦上游开始回报 token，
-// 无需改代码就能自动变准。
+// 引擎上报了真实 token（QODER_EXPOSE_TOKEN_USAGE=1 打开后恒有值）时直接用真值：
+//   - prompt_tokens = InputTokens（已含缓存命中的部分，OpenAI 口径）
+//   - prompt_tokens_details.cached_tokens = CacheReadTokens（有缓存命中时才带）
+//   - completion_tokens = OutputTokens（多轮续写时为各轮之和）
+//
+// 否则回退到按 context_usage_ratio 与生效窗口（window）的估算。
 func usageMap(meta engineMeta, completion string, window float64) map[string]any {
 	if meta.InputTokens > 0 || meta.OutputTokens > 0 {
-		return map[string]any{
+		u := map[string]any{
 			"prompt_tokens":     meta.InputTokens,
 			"completion_tokens": meta.OutputTokens,
 			"total_tokens":      meta.InputTokens + meta.OutputTokens,
 		}
+		if meta.CacheReadTokens > 0 {
+			u["prompt_tokens_details"] = map[string]any{"cached_tokens": meta.CacheReadTokens}
+		}
+		return u
 	}
 	p, c, t := estimateTokens(meta.Ratio, completion, window)
 	return map[string]any{

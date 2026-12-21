@@ -303,7 +303,7 @@ code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, sa
 | `SOPHTEAM_CHAT_MAX_PRICE` | `0` | 拒绝 priceFactor 超限的模型；0 = 不限，建议 4 |
 | `SOPHTEAM_CHAT_RPM` | `0` | `/code/v1` 每分钟请求上限；0 = 不限 |
 | `SOPHTEAM_CODE_CONTEXT_WINDOW` | `1000000` | 引擎 `--context-window`（200000 / 400000 / 1000000，0 = 不下发）；不匹配模型档位时回退模型默认窗口（`efficient` 只有 200000） |
-| `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS` | `32000` | 引擎 `--max-output-tokens`（目录 `maxOutputTokens`；0 = 不下发） |
+| `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS` | `32000` | 单轮输出上限，经 `--settings` 的 `model.preferences.<别名>.maxTokens` 下发（实测 `--max-output-tokens` 是死参数）；撞顶自动续写 ≤2 次后报错；0 = 不下发 |
 | `SOPHTEAM_ERROR_FORMAT` | `legacy` | `legacy` 透传上游错误体；`openai` 收敛为四键信封 |
 | `SOPHTEAM_REQLOG_SIZE` | `2000` | 请求明细保留条数（内存环形缓冲，不落盘） |
 | `SOPHTEAM_CACHE_TTL` | `0` | 非流式响应缓存秒数；0 = 关闭 |
@@ -495,12 +495,22 @@ open http://127.0.0.1:8788/code
 **注意**：引擎带文件写入与命令执行工具，`permission_mode` 默认 `dont_ask`（自动放行）。
 只做问答时请在 prompt 里显式要求只读，或把权限模式改成更保守的值。
 
-**上下文窗口与最大输出**：所有引擎调用默认下发 `--context-window 1000000` 与
-`--max-output-tokens 32000`（`SOPHTEAM_CODE_CONTEXT_WINDOW` / `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS`，0 = 不下发）。
-引擎只接受模型目录 `availableContextWindows` 列出的档位（200K / 400K / 1M），不匹配时**静默回退**
-模型默认窗口（= 目录 `maxInputTokens`，如 180K 档模型回退 180K）；`efficient` 只有 200K 档位，是唯一
-拿不到 1M 的模型。`/code/v1` 的 `usage.prompt_tokens` 按 `context_usage_ratio × 生效窗口` 估算
-（映射见 `internal/code/windows.go`）。
+**上下文窗口与最大输出**：
+
+- 窗口：所有引擎调用默认下发 `--context-window 1000000`（`SOPHTEAM_CODE_CONTEXT_WINDOW`，0 = 不下发）。
+  引擎只接受模型目录 `availableContextWindows` 列出的档位（200K / 400K / 1M），不匹配时**静默回退**
+  模型默认窗口（= 目录 `maxInputTokens`，如 180K 档模型回退 180K）；`efficient` 只有 200K 档位，是唯一
+  拿不到 1M 的模型。实测 180K 档模型在 1M 配置下上游照常放行 250K–400K 输入（非硬上限）。
+- 输出：默认单轮上限 32000（目录 `maxOutputTokens`），经 `--settings` 内联 JSON
+  `{"model":{"preferences":{"<别名>":{"maxTokens":N}, ...}}}` 下发（`SOPHTEAM_CODE_MAX_OUTPUT_TOKENS`，0 = 不下发）。
+  **引擎 1.1.71 的 `--max-output-tokens` CLI flag 是死参数**（只挂了主循环不读的
+  `generateContentConfig.maxOutputTokens`，实测传 8/16/32/100 均不截断），已不再使用。
+  偏好按**具体模型别名**逐一枚举（`internal/code` 的 `outputLimitAliases`），抽象路由别名 `auto` 不认该偏好。
+  撞顶（`stop_reason=max_tokens`）时引擎自动续写最多 2 次（`num_turns≤3`，输出/输入/缓存计数累加）；
+  3 轮仍未写完返回 `is_error=true`，网关按 `stream_interrupted` 报错。实测 `mmodel` 设 `maxTokens=64000`
+  时单轮输出 42,460 token 放行、`num_turns=1`（上游不强制 32K 上限）。
+- `/code/v1` 的 `usage` 来自引擎真实计数（见 5.9 `usage` 段）；`context_usage_ratio` 的分母即这里的生效窗口
+  （映射见 `internal/code/windows.go`）。
 
 ## 5.9 OpenAI 兼容前门（Sophcode → Chat Completions）
 
@@ -527,7 +537,8 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 | `tool_choice: "none"` | 不注册工具 |
 | `tool_choice` 其它取值 | 全量注册；引擎不保证一定调用，语义弱于 OpenAI |
 | `n>1` | `400 unsupported_parameter` |
-| `temperature` / `top_p` / `stop` / `max_tokens` | 引擎不可控，忽略；被忽略的项通过响应头 `X-Sophteam-Ignored-Params` 列出，不写进响应体 |
+| `temperature` / `top_p` | 引擎不可控，忽略（仅服务端日志记录，不写进响应体） |
+| `max_tokens` / `max_completion_tokens` / `stop` | 网关**事后截断**：按 2 字符/token 裁剪正文（`finish_reason:"length"`），引擎照常生成并计费，不省成本；`reasoning_content` 不受限 |
 
 **错误契约**：只回四键信封，不回显上游文本、request id、URL 或异常字符串。
 
@@ -549,16 +560,28 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 **流式**：每段 assistant 文本一个 delta，收到 `result` 才发 `finish_reason:"stop"` + `[DONE]`；
 没有终态时发一帧公开 error 再 `[DONE]`，**不伪造 stop**。
 
-**usage**：引擎不回报 token（`result.usage` 的 input/output 恒为 0），
-按适配契约「usage 不完整就省略，不要补零」，响应里**不返回 `usage` 字段**。
-但真实扣费必须可见，因此以扩展字段下发：
+**usage**：本服务给引擎注入 `QODER_EXPOSE_TOKEN_USAGE=1`（`engineEnv` 强制，引擎默认会把 token
+计数清零），`result.usage` / `modelUsage` 上报真实计数，`usage` 直接用真值：
 
 ```json
-"_engine": {"credits": 0.2686, "num_turns": 1, "duration_ms": 776, "context_usage_ratio": 0.1065}
+"usage": {"prompt_tokens": 1279, "completion_tokens": 151, "total_tokens": 1430,
+          "prompt_tokens_details": {"cached_tokens": 384}}
 ```
 
-流式在 `finish_reason:"stop"` 那一帧携带同一个 `_engine`。字段来源是引擎
-`result.total_credits` / `duration_ms` / `num_turns` / `usage.context_usage_ratio`，未做任何估算。
+| 字段 | 口径（实测 qodercli 1.1.71） |
+|---|---|
+| `prompt_tokens` | `input_tokens`，**已包含**缓存命中的部分（OpenAI 口径） |
+| `prompt_tokens_details.cached_tokens` | `cache_read_input_tokens`（仅 >0 时带此键；它是 `prompt_tokens` 的子集，计费打折） |
+| `completion_tokens` | `output_tokens`（含思考 token） |
+| 多轮自动续写 | 三个计数是**各轮累加之和**（如首轮 32K 撞顶 + 续写轮）；`context_usage_ratio` 只反映**末轮**上下文占比 |
+
+流式在 `finish_reason` 之后补一个只带 `usage` 的 chunk；非流式、工具路径的 `usage` 同口径。
+引擎未上报时（旧引擎 / 开关失效）回退估算：`prompt_tokens = context_usage_ratio × 生效窗口`，
+`completion_tokens` 按字符折算（CJK 2 字/token，其余 4 字/token）。真实扣费 `total_credits`
+不进响应体，只写服务端日志与请求日志（`/panel/api/requests` 的 `credits` / `prompt_tokens` / `output_tokens`）。
+**截断时钳制**：请求带 `max_tokens` / `stop` 被网关截断后，`completion_tokens` 取
+`min(真实 output_tokens, 截断正文的字符估算)`，`total_tokens` 同步重算（客户端看到的 usage 与收到的正文一致；
+全量扣费仍看请求日志的 `credits`）。
 
 ## 5.9.1 安全边界（生产必读）
 

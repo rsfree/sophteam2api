@@ -443,6 +443,120 @@ func TestUsageMapShape(t *testing.T) {
 	}
 }
 
+// 引擎上报真实 token 后 usage 优先用真值（不随窗口/字符估算变化）：
+// prompt_tokens 已含缓存命中部分，缓存明细走 prompt_tokens_details.cached_tokens。
+func TestUsageMapRealTokens(t *testing.T) {
+	m := usageMap(engineMeta{InputTokens: 1285, OutputTokens: 175, CacheReadTokens: 384, Ratio: 0.001285}, "你好", 1_000_000)
+	if m["prompt_tokens"] != 1285 || m["completion_tokens"] != 175 || m["total_tokens"] != 1460 {
+		t.Fatalf("usage = %v", m)
+	}
+	det, ok := m["prompt_tokens_details"].(map[string]any)
+	if !ok || det["cached_tokens"] != 384 {
+		t.Fatalf("prompt_tokens_details = %v", m["prompt_tokens_details"])
+	}
+	// 无缓存命中时不带 details 键
+	m2 := usageMap(engineMeta{InputTokens: 10, OutputTokens: 2}, "ok", 1_000_000)
+	if _, ok := m2["prompt_tokens_details"]; ok {
+		t.Fatalf("无缓存不应带 details: %v", m2)
+	}
+}
+
+// 流式路径：result 带真实 token 时，末尾 usage chunk 用真值而不是估算，
+// 并且 chatStream 把同一份元数据返回给调用方（记请求日志）。
+func TestChatStreamUsesRealTokens(t *testing.T) {
+	events := make(chan []byte, 3)
+	errs := make(chan error, 1)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"1,2,3"}]}}`)
+	events <- []byte(`{"type":"result","subtype":"success","is_error":false,"total_credits":0.02,"num_turns":1,"usage":{"input_tokens":1500,"output_tokens":900,"cache_read_input_tokens":384,"context_usage_ratio":0.0015},"modelUsage":{"mmodel":{"inputTokens":1500,"outputTokens":900,"cacheReadInputTokens":384}}}`)
+	close(events)
+	errs <- nil
+	close(errs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	meta := (&Server{}).chatStream(rec, req, "model", "model", outputLimits{}, events, errs)
+	body := rec.Body.String()
+	if !strings.Contains(body, `"prompt_tokens":1500`) || !strings.Contains(body, `"completion_tokens":900`) {
+		t.Fatalf("流式 usage 未使用真实 token：%s", body)
+	}
+	if !strings.Contains(body, `"cached_tokens":384`) {
+		t.Fatalf("流式 usage 缺少缓存明细：%s", body)
+	}
+	if strings.Contains(body, `"completion_tokens":1,`) {
+		t.Fatalf("仍走了估算路径：%s", body)
+	}
+	if meta.InputTokens != 1500 || meta.OutputTokens != 900 || meta.CacheReadTokens != 384 || meta.Credits != 0.02 {
+		t.Fatalf("chatStream 返回的元数据不完整: %+v", meta)
+	}
+}
+
+// 流式被 max_tokens 截断：引擎真实 output_tokens 被夹到截断正文的估算值，
+// 客户端看到的 usage 与收到的正文一致（credits 仍记全量，在请求日志里）。
+func TestChatStreamClampsUsageWhenTruncated(t *testing.T) {
+	events := make(chan []byte, 3)
+	errs := make(chan error, 1)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"你好世界你好世界"}]}}`)
+	events <- []byte(`{"type":"result","subtype":"success","is_error":false,"total_credits":0.5,"num_turns":1,"usage":{"input_tokens":1000,"output_tokens":900,"context_usage_ratio":0.001},"modelUsage":{"mmodel":{"inputTokens":1000,"outputTokens":900}}}`)
+	close(events)
+	errs <- nil
+	close(errs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	// 8 runes 截到 4 runes → 4 CJK / 2 = 2 token
+	meta := (&Server{}).chatStream(rec, req, "model", "model", outputLimits{MaxRunes: 4}, events, errs)
+	body := rec.Body.String()
+	if !strings.Contains(body, `"finish_reason":"length"`) {
+		t.Fatalf("应为 length 截断：%s", body)
+	}
+	if !strings.Contains(body, `"prompt_tokens":1000`) || !strings.Contains(body, `"completion_tokens":2`) || !strings.Contains(body, `"total_tokens":1002`) {
+		t.Fatalf("截断后 usage 应夹到估算值：%s", body)
+	}
+	if meta.OutputTokens != 900 || meta.Credits != 0.5 {
+		t.Fatalf("返回给请求日志的元数据应保留全量真值: %+v", meta)
+	}
+}
+
+// 截断钳制只下调不上调：真实值不超过估算值时保持真实值。
+func TestClampTruncatedUsage(t *testing.T) {
+	u := map[string]any{"prompt_tokens": 100, "completion_tokens": 900, "total_tokens": 1000}
+	clampTruncatedUsage(u, "你好世界") // 4 字 → 2 token
+	if u["completion_tokens"] != 2 || u["total_tokens"] != 102 {
+		t.Fatalf("clamp 后 = %v", u)
+	}
+	u2 := map[string]any{"prompt_tokens": 100, "completion_tokens": 1, "total_tokens": 101}
+	clampTruncatedUsage(u2, "你好世界")
+	if u2["completion_tokens"] != 1 {
+		t.Fatalf("不应上调 completion_tokens: %v", u2)
+	}
+	// 估算路径同样适用：估算 ct=2，不变化
+	u3 := usageMap(engineMeta{Ratio: 0.001}, "你好世界", 1_000_000)
+	clampTruncatedUsage(u3, "你好世界")
+	if u3["completion_tokens"] != 2 {
+		t.Fatalf("估算 usage 不应被改: %v", u3)
+	}
+}
+
+// 非流式 collectCompletion 同样带出真实 token（含缓存命中）。
+func TestCollectCompletionRealTokens(t *testing.T) {
+	events := make(chan []byte, 3)
+	errs := make(chan error, 1)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}`)
+	events <- []byte(`{"type":"result","is_error":false,"total_credits":0.05,"num_turns":2,"usage":{"input_tokens":320,"output_tokens":40,"cache_read_input_tokens":100,"context_usage_ratio":0.00032}}`)
+	close(events)
+	errs <- nil
+	close(errs)
+
+	out, err := collectCompletion(events, errs)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	e := out.Engine
+	if e.InputTokens != 320 || e.OutputTokens != 40 || e.CacheReadTokens != 100 || e.NumTurns != 2 {
+		t.Fatalf("engine meta = %+v", e)
+	}
+}
+
 // usageWindow 是 context_usage_ratio 的分母，必须跟随 Runner 的 --context-window 配置：
 // 全部拉满 1M 时除 efficient（只有 200K 档位）外都是 1M；关闭 flag 时回退模型默认窗口。
 func TestUsageWindow(t *testing.T) {

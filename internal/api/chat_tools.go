@@ -368,10 +368,13 @@ func applyEvents(line []byte, emit func(string), meta *engineMeta) (turnEnd, err
 		case "result":
 			if meta != nil {
 				*meta = engineMeta{
-					Credits:    ev.Credits,
-					NumTurns:   ev.NumTurns,
-					DurationMS: ev.DurationMS,
-					Ratio:      ev.Ratio,
+					Credits:         ev.Credits,
+					NumTurns:        ev.NumTurns,
+					DurationMS:      ev.DurationMS,
+					Ratio:           ev.Ratio,
+					InputTokens:     ev.InputTokens,
+					OutputTokens:    ev.OutputTokens,
+					CacheReadTokens: ev.CacheReadTokens,
 				}
 			}
 			return turnResult, nil

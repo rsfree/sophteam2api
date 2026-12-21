@@ -1,6 +1,7 @@
 package code
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -131,24 +132,52 @@ func TestThinkingArgsOrder(t *testing.T) {
 	}
 }
 
-// 上下文窗口 / 最大输出 token：0 表示不传 flag；非 0 各自下发对应 flag。
+// 上下文窗口 / 最大输出 token：0 表示不传；非 0 时窗口走 --context-window，
+// 输出上限走 --settings 的 model.preferences.*.maxTokens（--max-output-tokens 是 no-op）。
 func TestLimitArgs(t *testing.T) {
 	if got := limitArgs(Config{}); got != nil {
 		t.Fatalf("默认应不传任何 flag，实际 %v", got)
 	}
-	got := limitArgs(Config{ContextWindow: 1_000_000, MaxOutputTokens: 32_000})
-	want := []string{"--context-window", "1000000", "--max-output-tokens", "32000"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("= %#v，期望 %#v", got, want)
+	if got := limitArgs(Config{ContextWindow: -1, MaxOutputTokens: -5}); got != nil {
+		t.Fatalf("负数不应下发，实际 %v", got)
 	}
 	if only := limitArgs(Config{ContextWindow: 400_000}); !reflect.DeepEqual(only, []string{"--context-window", "400000"}) {
 		t.Fatalf("仅窗口 = %#v", only)
 	}
-	if only := limitArgs(Config{MaxOutputTokens: 32_000}); !reflect.DeepEqual(only, []string{"--max-output-tokens", "32000"}) {
-		t.Fatalf("仅输出 = %#v", only)
+
+	got := limitArgs(Config{ContextWindow: 1_000_000, MaxOutputTokens: 32_000})
+	if len(got) != 4 || got[0] != "--context-window" || got[1] != "1000000" || got[2] != "--settings" {
+		t.Fatalf("= %#v", got)
 	}
-	// 负数视为未设置（不下发非法值）
-	if got := limitArgs(Config{ContextWindow: -1, MaxOutputTokens: -5}); got != nil {
-		t.Fatalf("负数不应下发，实际 %v", got)
+	var settings struct {
+		Model struct {
+			Preferences map[string]struct {
+				MaxTokens int `json:"maxTokens"`
+			} `json:"preferences"`
+		} `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(got[3]), &settings); err != nil {
+		t.Fatalf("--settings 不是合法 JSON: %v (%s)", err, got[3])
+	}
+	// 必须逐一枚举具体模型别名（实测抽象 auto 不认偏好）
+	for _, alias := range []string{"mmodel", "mmodel_latest", "gmodel", "gmodel_latest", "dfmodel", "qmodel_latest"} {
+		if settings.Model.Preferences[alias].MaxTokens != 32_000 {
+			t.Fatalf("偏好缺少/错误: %s = %+v", alias, settings.Model.Preferences[alias])
+		}
+	}
+	if len(settings.Model.Preferences) != len(outputLimitAliases) {
+		t.Fatalf("偏好条目 %d，期望 %d", len(settings.Model.Preferences), len(outputLimitAliases))
+	}
+	// 明确不再下发死参数
+	for _, a := range got {
+		if a == "--max-output-tokens" {
+			t.Fatalf("不应再下发 --max-output-tokens: %v", got)
+		}
+	}
+
+	// 仅输出上限：不传窗口 flag
+	only := limitArgs(Config{MaxOutputTokens: 1_000})
+	if len(only) != 2 || only[0] != "--settings" {
+		t.Fatalf("仅输出 = %#v", only)
 	}
 }

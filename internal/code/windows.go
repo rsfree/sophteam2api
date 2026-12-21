@@ -18,7 +18,9 @@ import "strings"
 const (
 	// DefaultContextWindow 是生产默认的 --context-window 取值（全部拉满到 1M）。
 	DefaultContextWindow = 1_000_000
-	// DefaultMaxOutputTokens 是生产默认的 --max-output-tokens 取值（引擎目录 maxOutputTokens）。
+	// DefaultMaxOutputTokens 是生产默认的单轮输出上限（引擎目录 maxOutputTokens）。
+	// 经 --settings 的 model.preferences.<alias>.maxTokens 下发（引擎 1.1.71 的
+	// --max-output-tokens flag 实测是 no-op，不用）。
 	DefaultMaxOutputTokens = 32_000
 )
 

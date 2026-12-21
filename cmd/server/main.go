@@ -94,8 +94,8 @@ type config struct {
 	CodeClearSystemPrompt bool
 	CodeSystemPrompt      string
 	CodeDisableTools      bool
-	// CodeContextWindow / CodeMaxOutputTokens：传给引擎的 --context-window 与
-	// --max-output-tokens，默认全部拉满（1M / 32000）。
+	// CodeContextWindow / CodeMaxOutputTokens：--context-window 与
+	// --settings(model.preferences.*.maxTokens)，默认 1M / 32000。
 	CodeContextWindow   int
 	CodeMaxOutputTokens int
 	CodeTimeout         time.Duration

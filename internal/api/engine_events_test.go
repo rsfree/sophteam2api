@@ -55,3 +55,29 @@ func TestParseEngineThinking(t *testing.T) {
 		t.Fatalf("次事件应是正文: %+v", evs[1])
 	}
 }
+
+// result 事件：开启 QODER_EXPOSE_TOKEN_USAGE 后 modelUsage 带真实 token（含缓存命中），
+// 三个计数都要抽出来；缺 modelUsage 时回退顶层 usage 的同名字段。
+func TestParseEngineResultTokens(t *testing.T) {
+	line := []byte(`{"type":"result","subtype":"success","is_error":false,"total_credits":2.92702,"duration_ms":102,` +
+		`"num_turns":2,"usage":{"input_tokens":34713,"output_tokens":42919,"cache_read_input_tokens":1664,"context_usage_ratio":0.033379},` +
+		`"modelUsage":{"mmodel":{"inputTokens":34713,"outputTokens":42919,"cacheReadInputTokens":1664,"cacheCreationInputTokens":0,"costUSD":0}}}`)
+	evs := parseEngine(line)
+	if len(evs) != 1 || evs[0].Kind != "result" {
+		t.Fatalf("events = %+v", evs)
+	}
+	ev := evs[0]
+	if ev.InputTokens != 34713 || ev.OutputTokens != 42919 || ev.CacheReadTokens != 1664 {
+		t.Fatalf("tokens = in %d out %d cache %d", ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens)
+	}
+	if ev.NumTurns != 2 || ev.Ratio != 0.033379 {
+		t.Fatalf("meta = %+v", ev)
+	}
+
+	// 无 modelUsage 时回退顶层 usage
+	fallback := []byte(`{"type":"result","is_error":false,"usage":{"input_tokens":1285,"output_tokens":175,"cache_read_input_tokens":384}}`)
+	evs2 := parseEngine(fallback)
+	if len(evs2) != 1 || evs2[0].InputTokens != 1285 || evs2[0].OutputTokens != 175 || evs2[0].CacheReadTokens != 384 {
+		t.Fatalf("回退 usage = %+v", evs2)
+	}
+}

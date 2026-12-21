@@ -38,8 +38,10 @@ type Config struct {
 	// ContextWindow 非 0 时给引擎传 --context-window <n>；默认 0 = 不传（引擎默认窗口
 	// 因模型而异），生产默认拉满到 1M（见 DefaultContextWindow / windows.go）。
 	ContextWindow int
-	// MaxOutputTokens 非 0 时传 --max-output-tokens <n>；默认 0 = 不传，
-	// 生产默认拉满到 32000（见 DefaultMaxOutputTokens）。
+	// MaxOutputTokens 非 0 时通过 --settings 的 model.preferences.<alias>.maxTokens
+	// 下发每轮输出上限；默认 0 = 不传（引擎按模型目录 maxOutputTokens=32000）。
+	// 注意：引擎 1.1.71 的 --max-output-tokens CLI flag 是死参数（不进主请求），
+	// 唯一生效路径是 settings 偏好（见 limitArgs / outputLimitSettings）。
 	MaxOutputTokens int
 	Timeout         time.Duration
 	SAT             SATProvider
@@ -381,6 +383,11 @@ func (r *Runner) ContextWindow() int {
 }
 
 // engineEnv 组装引擎环境变量：注入载荷文件，清掉可能泄漏的凭证变量。
+//
+// 强制注入 QODER_EXPOSE_TOKEN_USAGE=1：引擎默认把 usage 里的 token 计数清零
+// （只留 context_usage_ratio 与 credits）；打开后 result.usage / modelUsage 才有
+// 真实的 input_tokens / cache_read_input_tokens / output_tokens（实测 qodercli 1.1.71）。
+// 多轮自动续写时引擎会把这些计数按轮累加（input/output 是各轮之和，context_usage_ratio 只反映末轮）。
 func engineEnv(payloadPath string, base []string) []string {
 	drop := map[string]bool{
 		"QODER_SERVICE_ACCOUNT_KEY":     true,
@@ -388,8 +395,9 @@ func engineEnv(payloadPath string, base []string) []string {
 		"QODER_PERSONAL_ACCESS_TOKEN":   true,
 		"QODERCN_PERSONAL_ACCESS_TOKEN": true,
 		"QODER_SDK_AUTH_PAYLOAD_FILE":   true,
+		"QODER_EXPOSE_TOKEN_USAGE":      true,
 	}
-	out := make([]string, 0, len(base)+3)
+	out := make([]string, 0, len(base)+4)
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
 		if drop[k] {
@@ -401,6 +409,7 @@ func engineEnv(payloadPath string, base []string) []string {
 		"QODER_SDK_AUTH_PAYLOAD_FILE="+payloadPath,
 		"QODER_AGENT_SDK_ENTRYPOINT=sdk-ts",
 		"QODER_AGENT_SDK_VERSION=1.1.5",
+		"QODER_EXPOSE_TOKEN_USAGE=1",
 	)
 	return out
 }
@@ -668,17 +677,53 @@ func contentBlocks(prompt string, images []ImageBlock) []any {
 	return blocks
 }
 
+// outputLimitAliases 是 --settings 里 model.preferences 的模型键名单：必须逐一写出
+// 具体引擎别名（gmodel / mmodel_latest / …），引擎按解析后的模型键查偏好。
+// 实测（qodercli 1.1.71）抽象路由别名 auto 不认该偏好，所以这里不依赖 auto。
+var outputLimitAliases = []string{
+	"auto",
+	"ultimate", "fast", "efficient",
+	"qmodel_latest", "qmodel_38max", "qmodel_38o", "qfmodel",
+	"mmodel_latest", "jmodel",
+	"kmodel_latest", "kmodel",
+	"gmodel_latest", "gmodel", "gfmodel",
+	"dmodel", "dfmodel",
+	"mmodel", "xmodel",
+	"smodel", "cmodel",
+}
+
+// outputLimitSettings 构造 --settings 的内联 JSON：
+//
+//	{"model":{"preferences":{"<alias>":{"maxTokens":N}, ...}}}
+//
+// 这是引擎 1.1.71 唯一生效的单轮输出上限入口（CLI --max-output-tokens 是死参数，
+// 只注册了一个主循环不读的 generateContentConfig.maxOutputTokens）。
+// 实测：设置 N 后上游请求 max_tokens=N；撞顶（stop_reason=max_tokens）时引擎自动
+// 续写最多 2 次（num_turns≤3），3 轮仍未写完返回 is_error=true + 错误文案。
+func outputLimitSettings(maxTokens int) string {
+	prefs := make(map[string]map[string]int, len(outputLimitAliases))
+	for _, a := range outputLimitAliases {
+		prefs[a] = map[string]int{"maxTokens": maxTokens}
+	}
+	b, _ := json.Marshal(map[string]any{
+		"model": map[string]any{"preferences": prefs},
+	})
+	return string(b)
+}
+
 // limitArgs 构造上下文窗口与最大输出 token 的引擎参数。
-// 两者都为 0 时返回 nil（不传 flag，保持引擎默认）；任一非 0 时分别下发对应 flag。
-// 注意：--context-window 只接受模型目录 availableContextWindows 列出的档位，
-// 不匹配时引擎静默回退默认窗口（见 windows.go），不会报错。
+// 两者都为 0 时返回 nil（不传 flag，保持引擎默认）；任一非 0 时分别下发：
+//   - --context-window <n>：引擎只接受模型目录 availableContextWindows 列出的档位，
+//     不匹配时静默回退默认窗口（见 windows.go），不会报错；
+//   - --settings <json>：经 model.preferences.<alias>.maxTokens 生效的输出上限
+//     （实测 --max-output-tokens 在引擎 1.1.71 为 no-op，已不再下发）。
 func limitArgs(cfg Config) []string {
 	var out []string
 	if cfg.ContextWindow > 0 {
 		out = append(out, "--context-window", strconv.Itoa(cfg.ContextWindow))
 	}
 	if cfg.MaxOutputTokens > 0 {
-		out = append(out, "--max-output-tokens", strconv.Itoa(cfg.MaxOutputTokens))
+		out = append(out, "--settings", outputLimitSettings(cfg.MaxOutputTokens))
 	}
 	return out
 }
