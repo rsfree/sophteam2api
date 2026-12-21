@@ -187,6 +187,10 @@ type toolSession struct {
 	// 引擎 result.usage 是整个会话的累计值，续跑时减去它才得到本次 HTTP 请求的增量，
 	// 否则同一批 token 会在多轮响应里重复计数。
 	prior engineMeta
+	// pending 是同一条 assistant 消息里已声明、但引擎尚未交付的并行工具调用数。
+	// 引擎把多个 tool_use 依次交付（上一个回填后才发下一个 control_request），
+	// 后续交付没有新的模型推理、没有新的 usage 事件，不能按"新的一轮"去等用量。
+	pending int
 }
 
 type toolPool struct {
@@ -276,14 +280,18 @@ type turnOutcome struct {
 	// 取自 assistant 事件的 message.usage（单轮真值）；最终答复轮取自 result
 	//（会话累计值，调用方需减去 prior 才是本次请求的增量）。
 	Engine engineMeta
+	// ToolUses 是本轮 assistant 事件里出现过的客户端工具调用（mcp__*）去重计数。
+	// 与已交付的 Calls 数相减，就是同一条消息里尚未交付的并行调用数。
+	ToolUses int
 }
 
 // driveTurn 读到「引擎给出最终结果」或「引擎发起工具调用」为止。
 // onText 非空时逐段下发正文（流式用）。
-func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *turnOutcome {
+func driveTurn(ctx context.Context, sess *code.Session, onText func(string), pendingParallel int) *turnOutcome {
 	var b strings.Builder
 	var rsn strings.Builder
 	var meta engineMeta
+	seenTools := map[string]struct{}{}
 	emit := func(t string) {
 		b.WriteString(t)
 		if onText != nil {
@@ -301,7 +309,7 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 				out.Reasoning = rsn.String()
 				return out
 			}
-			if kind, err := applyEvents(line, emit, think, &meta); kind != turnNone {
+			if kind, err := applyEvents(line, emit, think, seenTools, &meta); kind != turnNone {
 				out := &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Err: err, Engine: meta}
 				out.Refused = kind == turnRefused
 				return out
@@ -338,7 +346,9 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 			}
 			// 引擎先发 tools/call，再输出本轮 assistant 的收尾事件（前导文本、
 			// 思考、message.usage）。挂起前等 usage 到达，避免首轮 usage/credits 为 0。
-			if !meta.sawUsage {
+			// 例外：pendingParallel>0 说明这是同一条 assistant 消息里排队中的并行调用，
+			// 引擎不会再有新的 usage 事件（该消息的用量已随首个调用报过），直接交付。
+			if !meta.sawUsage && pendingParallel <= 0 {
 				wait := time.NewTimer(toolUsageWait)
 			waitLoop:
 				for {
@@ -352,7 +362,7 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 						if !ok {
 							break waitLoop
 						}
-						if kind, err := applyEvents(line, emit, think, &meta); kind != turnNone {
+						if kind, err := applyEvents(line, emit, think, seenTools, &meta); kind != turnNone {
 							wait.Stop()
 							out := &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Calls: calls, Engine: meta, Err: err}
 							out.Refused = kind == turnRefused
@@ -365,7 +375,7 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 				}
 				wait.Stop()
 			}
-			return &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Calls: calls, Engine: meta}
+			return &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Calls: calls, Engine: meta, ToolUses: len(seenTools)}
 
 		case line, ok := <-sess.Events:
 			if !ok {
@@ -373,7 +383,7 @@ func driveTurn(ctx context.Context, sess *code.Session, onText func(string)) *tu
 				out.Reasoning = rsn.String()
 				return out
 			}
-			if kind, err := applyEvents(line, emit, think, &meta); kind != turnNone {
+			if kind, err := applyEvents(line, emit, think, seenTools, &meta); kind != turnNone {
 				out := &turnOutcome{Text: b.String(), Reasoning: rsn.String(), Err: err, Engine: meta}
 				out.Refused = kind == turnRefused
 				return out
@@ -403,7 +413,7 @@ const (
 // applyEvents 应用一条引擎事件，返回终结类型。
 // 不在这里构造 turnOutcome：正文要由调用方用当前累积值补上，
 // 否则「终结前最后一段正文」会丢。
-func applyEvents(line []byte, emit func(string), think func(string), meta *engineMeta) (turnEnd, error) {
+func applyEvents(line []byte, emit func(string), think func(string), seenTools map[string]struct{}, meta *engineMeta) (turnEnd, error) {
 	for _, ev := range parseEngine(line) {
 		switch ev.Kind {
 		case "text":
@@ -411,6 +421,16 @@ func applyEvents(line []byte, emit func(string), think func(string), meta *engin
 		case "thinking":
 			if think != nil {
 				think(ev.Text)
+			}
+		case "tool_use":
+			// 只统计客户端工具（mcp__<server>__<tool>）：引擎内置工具不会被交付给
+			// 客户端，计进来会让「待交付并行调用数」漂移。
+			if seenTools != nil && strings.HasPrefix(ev.Tool, "mcp__") {
+				key := ev.ToolID
+				if key == "" {
+					key = ev.Tool + "\x00" + ev.Args
+				}
+				seenTools[key] = struct{}{}
 			}
 		case "usage":
 			// assistant 的 message.usage：单条模型回复的真实用量与扣费。
@@ -484,7 +504,7 @@ func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatR
 		return
 	}
 
-	out := driveTurn(ctx, sess, nil)
+	out := driveTurn(ctx, sess, nil, 0)
 	if out.Err != nil {
 		sess.Close()
 		s.chatMapEngineError(w, out.Err)
@@ -521,7 +541,12 @@ func (s *Server) chatWithTools(w http.ResponseWriter, r *http.Request, req chatR
 		calls = append(calls, tc)
 	}
 	// 挂起前的用量记入 prior，续跑时从 result 的会话累计值里减掉。
-	toolsPool.put(ids, &toolSession{sess: sess, prior: out.Engine}, idMap)
+	// pending 记录同一条 assistant 消息里还没交付的并行调用数（引擎逐个交付）。
+	pending := out.ToolUses - len(calls)
+	if pending < 0 {
+		pending = 0
+	}
+	toolsPool.put(ids, &toolSession{sess: sess, prior: out.Engine, pending: pending}, idMap)
 
 	text, truncated := limits.truncate(out.Text)
 	usage := toolReplyUsage(out.Engine, text, toolCallsEmitted(calls), s.usageWindow(model), truncated)
@@ -563,7 +588,7 @@ func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 
-	out := driveTurn(ctx, first.sess, nil)
+	out := driveTurn(ctx, first.sess, nil, first.pending)
 	if out.Err != nil {
 		first.sess.Close()
 		s.chatMapEngineError(w, out.Err)
@@ -604,7 +629,11 @@ func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, r
 		tc.Function.Arguments = string(c.Arguments)
 		calls = append(calls, tc)
 	}
-	toolsPool.put(ids, &toolSession{sess: first.sess, prior: addUsage(prior, turnMeta)}, idMap)
+	nextPending := first.pending - len(calls) + out.ToolUses
+	if nextPending < 0 {
+		nextPending = 0
+	}
+	toolsPool.put(ids, &toolSession{sess: first.sess, prior: addUsage(prior, turnMeta), pending: nextPending}, idMap)
 	text, truncated := limits.truncate(out.Text)
 	usage := toolReplyUsage(turnMeta, text, toolCallsEmitted(calls), s.usageWindow(model), truncated)
 	recordToolUsage(rec, turnMeta, usage)

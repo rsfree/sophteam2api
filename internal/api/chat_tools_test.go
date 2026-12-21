@@ -98,7 +98,7 @@ func TestDriveTurnCollectsTextUntilResult(t *testing.T) {
 	events <- []byte(`{"type":"result","is_error":false}`)
 
 	var streamed []string
-	out := driveTurn(context.Background(), sess, func(s string) { streamed = append(streamed, s) })
+	out := driveTurn(context.Background(), sess, func(s string) { streamed = append(streamed, s) }, 0)
 	if out.Err != nil {
 		t.Fatalf("driveTurn: %v", out.Err)
 	}
@@ -120,7 +120,7 @@ func TestDriveTurnSuspendsOnToolCall(t *testing.T) {
 	calls <- mcp.Call{ID: json.RawMessage(`"c1"`), Name: "get_weather", Arguments: json.RawMessage(`{"city":"北京"}`)}
 
 	start := time.Now()
-	out := driveTurn(context.Background(), sess, nil)
+	out := driveTurn(context.Background(), sess, nil, 0)
 	if out.Err != nil {
 		t.Fatalf("driveTurn: %v", out.Err)
 	}
@@ -141,7 +141,7 @@ func TestDriveTurnCollectsParallelCalls(t *testing.T) {
 	calls <- mcp.Call{ID: json.RawMessage(`1`), Name: "a"}
 	calls <- mcp.Call{ID: json.RawMessage(`2`), Name: "b"}
 
-	out := driveTurn(context.Background(), sess, nil)
+	out := driveTurn(context.Background(), sess, nil, 0)
 	if len(out.Calls) != 2 {
 		t.Fatalf("并行调用应全部收集，实际 %d", len(out.Calls))
 	}
@@ -151,7 +151,7 @@ func TestDriveTurnRefusedIsNotAnError(t *testing.T) {
 	sess, events, _, _ := newDriveSession()
 	events <- []byte(`{"type":"result","is_error":true,"error_code":406}`)
 
-	out := driveTurn(context.Background(), sess, nil)
+	out := driveTurn(context.Background(), sess, nil, 0)
 	if !out.Refused {
 		t.Fatalf("406 应标记为拒答: %+v", out)
 	}
@@ -166,7 +166,7 @@ func TestDriveTurnClosedEventsWithoutTerminal(t *testing.T) {
 	close(events)
 	errs <- nil
 
-	out := driveTurn(context.Background(), sess, nil)
+	out := driveTurn(context.Background(), sess, nil, 0)
 	if out.Err == nil {
 		t.Fatal("缺终态必须报错，不得伪造 stop")
 	}
@@ -320,7 +320,7 @@ func TestDriveTurnCtxCancel(t *testing.T) {
 	sess, _, _, _ := newDriveSession()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	out := driveTurn(ctx, sess, nil)
+	out := driveTurn(ctx, sess, nil, 0)
 	if out.Err == nil {
 		t.Fatal("取消必须返回错误，不能当成成功")
 	}
@@ -489,7 +489,7 @@ func TestDriveTurnCapturesAssistantUsageOnToolSuspend(t *testing.T) {
 	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"需要查天气"},{"type":"tool_use","id":"2","name":"mcp__client_tools__get_weather","input":{"city":"杭州"}}],"usage":{"input_tokens":1523,"output_tokens":35,"cache_read_input_tokens":128,"context_usage_ratio":0.001523,"credits":0.0221114}}}`)
 	calls <- mcp.Call{ID: json.RawMessage(`"2"`), Name: "get_weather", Arguments: json.RawMessage(`{"city":"杭州"}`)}
 
-	out := driveTurn(context.Background(), sess, nil)
+	out := driveTurn(context.Background(), sess, nil, 0)
 	if len(out.Calls) != 1 {
 		t.Fatalf("应挂起工具调用: %+v", out.Calls)
 	}
@@ -606,5 +606,62 @@ func TestRecordToolUsage(t *testing.T) {
 	recordToolUsage(&e, meta, usage)
 	if e.PromptTokens != 1523 || e.OutputTokens != 35 || e.Credits != 0.0221 {
 		t.Fatalf("reqlog = %+v", e)
+	}
+}
+
+// 并行工具调用：模型在一条 assistant 消息里发出多个 tool_use 时，引擎逐个交付
+// control_request（上一个回填后才发下一个），后续交付没有新的 usage 事件。
+// 首轮 wait 循环会消费整条消息的 assistant 事件（含 usage 与全部 tool_use 块），
+// ToolUses 计数应大于已交付调用数，差值为尚未交付的并行调用数。
+func TestDriveTurnCountsParallelToolUses(t *testing.T) {
+	sess, events, calls, _ := newDriveSession()
+	// 引擎真实事件形状：同一条消息（同 id）分两个 chunk，chunk2 带 usage 与第二个 tool_use。
+	events <- []byte(`{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"call_a","name":"mcp__client_tools__get_weather","input":{"city":"杭州"}}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0}}}`)
+	events <- []byte(`{"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_b","name":"mcp__client_tools__get_air_quality","input":{"city":"杭州"}}],"usage":{"input_tokens":1594,"output_tokens":64,"cache_read_input_tokens":128,"context_usage_ratio":0.001594,"credits":0.0248}}}`)
+	calls <- mcp.Call{ID: json.RawMessage(`"2"`), Name: "get_weather", Arguments: json.RawMessage(`{"city":"杭州"}`)}
+
+	out := driveTurn(context.Background(), sess, nil, 0)
+	if len(out.Calls) != 1 {
+		t.Fatalf("应只交付 1 个控制请求调用: %+v", out.Calls)
+	}
+	if out.ToolUses != 2 {
+		t.Fatalf("ToolUses = %d，期望 2（同一消息的两个 mcp 工具块）", out.ToolUses)
+	}
+	if out.Engine.InputTokens != 1594 || out.Engine.OutputTokens != 64 {
+		t.Fatalf("Engine = %+v", out.Engine)
+	}
+}
+
+// 并行续交付：pendingParallel>0 时不再等待 usage（引擎不会再发），立即返回；
+// 未挂起的新轮次（pendingParallel=0）仍等待 usage 事件。
+func TestDriveTurnParallelContinuationSkipsWait(t *testing.T) {
+	sess, events, calls, _ := newDriveSession()
+	// 续交付轮：只有 tool_result 回显，没有 assistant 事件
+	events <- []byte(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call_a","content":"多云"}]}}`)
+	calls <- mcp.Call{ID: json.RawMessage(`"3"`), Name: "get_air_quality", Arguments: json.RawMessage(`{"city":"杭州"}`)}
+
+	start := time.Now()
+	out := driveTurn(context.Background(), sess, nil, 1)
+	elapsed := time.Since(start)
+	if len(out.Calls) != 1 || out.Calls[0].Name != "get_air_quality" {
+		t.Fatalf("应交付排队中的并行调用: %+v", out.Calls)
+	}
+	if elapsed >= toolCollectWindow+300*time.Millisecond {
+		t.Fatalf("续交付不应等待 usage，实际耗时 %v", elapsed)
+	}
+	if out.Engine.InputTokens != 0 || out.ToolUses != 0 {
+		t.Fatalf("续交付无新推理: %+v", out)
+	}
+}
+
+// 内置工具（非 mcp__ 前缀）的 tool_use 块不计入 ToolUses，避免并行计数漂移。
+func TestDriveTurnIgnoresBuiltinToolUses(t *testing.T) {
+	sess, events, calls, _ := newDriveSession()
+	events <- []byte(`{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0}}}`)
+	calls <- mcp.Call{ID: json.RawMessage(`"2"`), Name: "get_weather", Arguments: json.RawMessage(`{}`)}
+
+	out := driveTurn(context.Background(), sess, nil, 0)
+	if out.ToolUses != 0 {
+		t.Fatalf("内置工具不应计入 ToolUses，实际 %d", out.ToolUses)
 	}
 }

@@ -653,6 +653,10 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
   的估算；`tool_calls` 响应里的前导文本会被截断，但 `finish_reason` 保持 `tool_calls`
   （调用完整可执行，否则挂起会话无法续跑）。
 - `reasoning_content` 与普通路径一致：流式在 `content` 之前下发，非流式放 `message.reasoning_content`。
+- **并行工具调用**（一条 assistant 消息含多个 `tool_use`）：引擎按顺序逐个交付——上一个回填后才发
+  下一个 control_request，且整条消息的 `message.usage` 只报一次。网关按 OpenAI 客户端的循环语义逐轮返回
+  `tool_calls`：承载首个调用的响应 `usage` 含整条消息的用量，之后只交付剩余调用的响应**无新推理**，
+  `usage` 为 0（且不再等待收尾窗口，实测续交付响应约 125ms）。各响应 `usage` 相加 = 引擎总消耗。
 - `RunSession` 与 `Stream` 共用 `--system-prompt`（`SOPHTEAM_CODE_SYSTEM_PROMPT`）与
   `--tools ""`（`SOPHTEAM_CODE_DISABLE_TOOLS`），以及 `--context-window` / 输出上限 `--settings`。
   实测同一工具 prompt 的 `prompt_tokens` 从 ~22K 降到 ~1.5K，MCP 工具调用不受 `--tools ""` 影响。
