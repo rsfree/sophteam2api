@@ -105,6 +105,14 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 	if model != "" {
 		args = append(args, "--model", model)
 	}
+	// 与 Stream 对齐：RunSession 也必须套用系统提示覆盖与内置工具禁用策略。
+	// 否则生产配置的 SOPHTEAM_CODE_SYSTEM_PROMPT / SOPHTEAM_CODE_DISABLE_TOOLS 只作用于
+	// 普通路径，工具协商路径会走引擎默认 agent 人设并暴露全部内置工具（实测同一 prompt
+	// 的 prompt_tokens 从 ~1.3K 涨到 ~22K）。
+	args = append(args, systemPromptArgs(req, r.cfg)...)
+	if req.DisableTools || r.cfg.DisableTools {
+		args = append(args, "--tools", "")
+	}
 	args = append(args, thinkingArgs(req.Thinking, req.ThinkingBudget, req.ReasoningEffort)...)
 	args = append(args, limitArgs(r.cfg)...)
 	// MCP 工具要显式放行：dont_ask 模式下未列入 --allowed-tools 的工具

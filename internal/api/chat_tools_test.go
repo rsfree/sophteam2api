@@ -11,6 +11,7 @@ import (
 
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/mcp"
+	"github.com/rsfree/sophteam2api/internal/reqlog"
 )
 
 func TestParseToolsPassesSchemaThrough(t *testing.T) {
@@ -186,7 +187,7 @@ func TestWriteToolTurnCallsStreamFrameOrder(t *testing.T) {
 	calls[1].Function.Arguments = `{"cmd":"ls"}`
 
 	rec := httptest.NewRecorder()
-	(&Server{}).writeToolTurnCalls(rec, true, "auto", "我先看下", calls, engineMeta{})
+	(&Server{}).writeToolTurnCalls(rec, true, "auto", "我先看下", "", calls, engineMeta{}, false)
 
 	var kinds []string
 	var toolFrames []map[string]any
@@ -252,7 +253,7 @@ func TestWriteToolTurnCallsNonStreamShape(t *testing.T) {
 	c.Function.Arguments = `{"text":"hi"}`
 
 	rec := httptest.NewRecorder()
-	(&Server{}).writeToolTurnCalls(rec, false, "auto", "", []toolCall{c}, engineMeta{})
+	(&Server{}).writeToolTurnCalls(rec, false, "auto", "", "", []toolCall{c}, engineMeta{}, false)
 
 	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -475,5 +476,135 @@ func TestEngineUnavailableMapsTo503(t *testing.T) {
 		if body["error"]["code"] != "service_unavailable" {
 			t.Fatalf("%q 的 code = %v", msg, body["error"]["code"])
 		}
+	}
+}
+
+// ── 工具路径用量 / 截断 / 思考 / 增量口径 ────────────────────
+
+// 工具挂起轮没有 result 事件：assistant.message.usage 是本轮 token 与扣费的唯一来源。
+func TestDriveTurnCapturesAssistantUsageOnToolSuspend(t *testing.T) {
+	sess, events, calls, _ := newDriveSession()
+	// 真实事件形状：同 id 首条流式 assistant usage 全 0，第二条带 tool_use 与真实用量。
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"我查一下"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"context_usage_ratio":null,"credits":null}}}`)
+	events <- []byte(`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"需要查天气"},{"type":"tool_use","id":"2","name":"mcp__client_tools__get_weather","input":{"city":"杭州"}}],"usage":{"input_tokens":1523,"output_tokens":35,"cache_read_input_tokens":128,"context_usage_ratio":0.001523,"credits":0.0221114}}}`)
+	calls <- mcp.Call{ID: json.RawMessage(`"2"`), Name: "get_weather", Arguments: json.RawMessage(`{"city":"杭州"}`)}
+
+	out := driveTurn(context.Background(), sess, nil)
+	if len(out.Calls) != 1 {
+		t.Fatalf("应挂起工具调用: %+v", out.Calls)
+	}
+	e := out.Engine
+	if e.InputTokens != 1523 || e.OutputTokens != 35 || e.CacheReadTokens != 128 {
+		t.Fatalf("挂起轮 token = %+v", e)
+	}
+	if e.Credits != 0.0221114 || e.Ratio != 0.001523 {
+		t.Fatalf("挂起轮 credits/ratio = %+v", e)
+	}
+	if out.Reasoning != "需要查天气" {
+		t.Fatalf("思考文本未收集: %q", out.Reasoning)
+	}
+}
+
+// 工具路径非流式文本回复：带 reasoning_content；max_tokens 截断时 finish=length 且 usage 钳制。
+func TestWriteToolTurnTextTruncated(t *testing.T) {
+	meta := engineMeta{InputTokens: 1000, OutputTokens: 900, CacheReadTokens: 384}
+	rec := httptest.NewRecorder()
+	(&Server{}).writeToolTurnText(rec, false, "model", "你好世界", "想一下", meta, true)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("解析: %v", err)
+	}
+	ch := body["choices"].([]any)[0].(map[string]any)
+	if ch["finish_reason"] != "length" {
+		t.Fatalf("finish_reason = %v，期望 length", ch["finish_reason"])
+	}
+	msg := ch["message"].(map[string]any)
+	if msg["reasoning_content"] != "想一下" {
+		t.Fatalf("reasoning_content = %v", msg["reasoning_content"])
+	}
+	u := body["usage"].(map[string]any)
+	// 4 CJK 字 → 2 token；真实 900 被夹到 2，prompt 保留真值。
+	if u["prompt_tokens"] != float64(1000) || u["completion_tokens"] != float64(2) || u["total_tokens"] != float64(1002) {
+		t.Fatalf("usage = %v", u)
+	}
+	det, _ := u["prompt_tokens_details"].(map[string]any)
+	if det["cached_tokens"] != float64(384) {
+		t.Fatalf("cached_tokens = %v", u["prompt_tokens_details"])
+	}
+}
+
+// 工具路径流式截断：调用方按 limits.truncate 截断正文后传入，writer 负责
+// finish_reason=length 与 usage 钳制（与普通流式路径同语义）。
+func TestWriteToolTurnTextStreamTruncated(t *testing.T) {
+	meta := engineMeta{InputTokens: 1000, OutputTokens: 900}
+	rec := httptest.NewRecorder()
+	limits := outputLimits{MaxRunes: 2}
+	text, truncated := limits.truncate("你好世界")
+	if !truncated || text != "你好" {
+		t.Fatalf("truncate = %q/%v", text, truncated)
+	}
+	(&Server{}).writeToolTurnText(rec, true, "model", text, "", meta, truncated)
+	body := rec.Body.String()
+	if strings.Contains(body, "你好世界") || !strings.Contains(body, `"content":"你好"`) {
+		t.Fatalf("流式正文未截断: %s", body)
+	}
+	if !strings.Contains(body, `"finish_reason":"length"`) {
+		t.Fatalf("流式 finish_reason 应为 length: %s", body)
+	}
+	if !strings.Contains(body, `"completion_tokens":1`) {
+		t.Fatalf("流式 usage 未钳制: %s", body)
+	}
+}
+
+// 工具 calls 帧序契约不变：插入 reasoning 帧只在 thinking 非空时发生。
+func TestWriteToolTurnCallsWithReasoning(t *testing.T) {
+	var c toolCall
+	c.ID = "1"
+	c.Type = "function"
+	c.Function.Name = "echo"
+	c.Function.Arguments = `{"text":"hi"}`
+	rec := httptest.NewRecorder()
+	(&Server{}).writeToolTurnCalls(rec, true, "auto", "查一下", "先想想", []toolCall{c}, engineMeta{InputTokens: 10, OutputTokens: 5}, false)
+	body := rec.Body.String()
+	iRole := strings.Index(body, `"role":"assistant"`)
+	iRsn := strings.Index(body, `"reasoning_content":"先想想"`)
+	iContent := strings.Index(body, `"content":"查一下"`)
+	if !(iRole >= 0 && iRsn > iRole && iContent > iRsn) {
+		t.Fatalf("帧顺序应为 role→reasoning_content→content: %s", body)
+	}
+	if !strings.Contains(body, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("calls 轮 finish_reason 必须是 tool_calls: %s", body)
+	}
+}
+
+// 续跑轮 usage 为 result 累计值减去挂起前累计：避免跨 HTTP 请求重复计数。
+func TestSubtractAndAddUsage(t *testing.T) {
+	t1 := engineMeta{InputTokens: 1523, OutputTokens: 35, CacheReadTokens: 128, Credits: 0.0221114, Ratio: 0.001523}
+	t2cum := engineMeta{InputTokens: 3326, OutputTokens: 76, CacheReadTokens: 1536, Credits: 0.0321085, Ratio: 0.001803}
+	got := subtractUsage(t2cum, t1)
+	if got.InputTokens != 1803 || got.OutputTokens != 41 || got.CacheReadTokens != 1408 {
+		t.Fatalf("增量 = %+v", got)
+	}
+	if d := got.Credits - 0.0099971; d > 1e-6 || d < -1e-6 {
+		t.Fatalf("增量 credits = %v", got.Credits)
+	}
+	sum := addUsage(t1, t1)
+	if sum.InputTokens != 3046 || sum.OutputTokens != 70 || sum.CacheReadTokens != 256 {
+		t.Fatalf("addUsage = %+v", sum)
+	}
+	// 不得为负
+	if z := subtractUsage(engineMeta{InputTokens: 5}, engineMeta{InputTokens: 10}); z.InputTokens != 0 {
+		t.Fatalf("负数应夹到 0: %+v", z)
+	}
+}
+
+// 工具路径回填请求日志字段。
+func TestRecordToolUsage(t *testing.T) {
+	var e reqlog.Entry
+	meta := engineMeta{InputTokens: 1523, OutputTokens: 35, Credits: 0.0221}
+	usage := usageMap(meta, "x", 1_000_000)
+	recordToolUsage(&e, meta, usage)
+	if e.PromptTokens != 1523 || e.OutputTokens != 35 || e.Credits != 0.0221 {
+		t.Fatalf("reqlog = %+v", e)
 	}
 }

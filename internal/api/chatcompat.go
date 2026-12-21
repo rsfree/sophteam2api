@@ -214,6 +214,8 @@ type engineMeta struct {
 	InputTokens     int
 	OutputTokens    int
 	CacheReadTokens int
+	// sawUsage 标记本轮的 assistant usage 事件已到达（工具路径等待收尾用，不对外）。
+	sawUsage bool
 }
 
 func engineMetaMap(m engineMeta) map[string]any {
@@ -503,7 +505,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 带工具声明、或本轮是工具回填时，走 MCP 协商路径。
 	if len(tools) > 0 || len(backfill) > 0 {
-		s.chatWithTools(w, r, req, model, prompt, tools)
+		s.chatWithTools(w, r, req, model, prompt, tools, &rec)
 		return
 	}
 

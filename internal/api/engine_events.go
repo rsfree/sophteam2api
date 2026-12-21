@@ -7,14 +7,16 @@ import (
 
 // engineEventCompact 是从引擎 JSON 行里抽出的事实。
 type engineEventCompact struct {
-	Kind string // text / tool_use / tool_result / result / refused / error
+	Kind string // text / thinking / tool_use / tool_result / usage / result / refused / error
 	// InputTokens/OutputTokens/CacheReadTokens 来自 result 的 modelUsage（或
-	// 顶层 usage 兜底）。引擎默认会把它们清零，只有进程带
+	// 顶层 usage 兜底），或来自 assistant 事件 message.usage（单条模型回复的
+	// 真实用量）。引擎默认会把它们清零，只有进程带
 	// QODER_EXPOSE_TOKEN_USAGE=1（engineEnv 强制注入）时才上报真值，
 	// 调用方必须用 >0 判断，不能被 0 除或把 0 当真值。
 	// 语义（实测 qodercli 1.1.71）：
 	//   - InputTokens 含 CacheReadTokens（OpenAI prompt_tokens 口径），
-	//   - 多轮自动续写时三者为各轮累加之和。
+	//   - result 事件里三者为整个会话各轮累加之和（工具会话跨多轮）；
+	//   - assistant 事件里三者只属于该条模型回复。
 	InputTokens     int
 	OutputTokens    int
 	CacheReadTokens int
@@ -25,35 +27,34 @@ type engineEventCompact struct {
 	Result          string
 	IsError         bool
 	Ratio           float64
-	// Credits / DurationMS / NumTurns 只在 result 事件上有效。
-	// credits 是真实扣费（唯一可对账的成本口径）；Ratio 是末轮的
-	// context_usage_ratio（多轮续写时不是累加值）。
+	// Credits / DurationMS / NumTurns：credits 在 result 上是会话总扣费，
+	// 在 assistant 的 usage 事件上是该条模型回复的扣费；DurationMS / NumTurns
+	// 只在 result 事件上有效。Ratio 是末轮的 context_usage_ratio
+	//（多轮续写时不是累加值）。
 	Credits    float64
 	DurationMS int64
 	NumTurns   int
 }
 
-// parseEngine 把一行引擎 JSON 拆成零到多个可下发事件。
-//
-// 返回切片而非单值，是因为一条 message 天然可能承载多个事实：
-// assistant 可以同时有「铺垫文本 + 一个或多个 tool_use」，user 可以同时有多个
-// tool_result。压成单事件会让其中一部分被静默丢弃（早期版本就丢了同条消息的
-// 文本和第二个及以后的工具调用），因此这里按 content 数组顺序逐个产出。
-//
-// 思考块（thinking）不进正文，避免把推理过程当答案返回给客户端。
+// usageProbe 是 usage / message.usage 的共同形状。
+// 注意 assistant 事件的 message.usage 额外带 credits（该条模型回复的扣费），
+// result 的顶层 usage 没有（总扣费在 total_credits）。
+type usageProbe struct {
+	InputTokens              int     `json:"input_tokens"`
+	OutputTokens             int     `json:"output_tokens"`
+	CacheReadInputTokens     int     `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int     `json:"cache_creation_input_tokens"`
+	ContextRatio             float64 `json:"context_usage_ratio"`
+	Credits                  float64 `json:"credits"`
+}
+
 // resultProbe 是引擎 result / assistant / user 等事件的解析目标。
 // 抽成命名类型是为了让 sumModelUsage 等处能复用同一个形状。
 type resultProbe struct {
-	Type      string `json:"type"`
-	IsError   bool   `json:"is_error"`
-	ErrorCode int    `json:"error_code"`
-	Usage     struct {
-		InputTokens              int     `json:"input_tokens"`
-		OutputTokens             int     `json:"output_tokens"`
-		CacheReadInputTokens     int     `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int     `json:"cache_creation_input_tokens"`
-		ContextRatio             float64 `json:"context_usage_ratio"`
-	} `json:"usage"`
+	Type      string     `json:"type"`
+	IsError   bool       `json:"is_error"`
+	ErrorCode int        `json:"error_code"`
+	Usage     usageProbe `json:"usage"`
 	// modelUsage 是按模型聚合的用量（SDK 的 ModelUsage）。开启
 	// QODER_EXPOSE_TOKEN_USAGE=1 后它与顶层 usage 同源同值；优先取它，
 	// 缺失时回退顶层 usage。
@@ -68,6 +69,9 @@ type resultProbe struct {
 	DurationMS   int64   `json:"duration_ms"`
 	NumTurns     int     `json:"num_turns"`
 	Message      struct {
+		// assistant 事件带 message.usage（真实 token + ratio + 该条回复 credits）。
+		// 首条同 id 的流式 assistant 事件（只有 text）usage 全 0，跳过。
+		Usage   usageProbe `json:"usage"`
 		Content []struct {
 			Type      string          `json:"type"`
 			Text      string          `json:"text"`
@@ -82,6 +86,16 @@ type resultProbe struct {
 	} `json:"message"`
 }
 
+// parseEngine 把一行引擎 JSON 拆成零到多个可下发事件。
+//
+// 返回切片而非单值，是因为一条 message 天然可能承载多个事实：
+// assistant 可以同时有「铺垫文本 + 一个或多个 tool_use」，user 可以同时有多个
+// tool_result。压成单事件会让其中一部分被静默丢弃（早期版本就丢了同条消息的
+// 文本和第二个及以后的工具调用），因此这里按 content 数组顺序逐个产出。
+//
+// 思考块（thinking）不进正文，避免把推理过程当答案返回给客户端。
+// assistant 的 message.usage 产出 Kind=usage 的事件（真实 token / credits），
+// 工具挂起轮靠它拿到本轮用量。
 func parseEngine(line []byte) []engineEventCompact {
 	var probe resultProbe
 	if json.Unmarshal(line, &probe) != nil {
@@ -126,6 +140,19 @@ func parseEngine(line []byte) []engineEventCompact {
 			}
 		}
 		flushText()
+		// assistant 的 message.usage 是该条模型回复的真实用量：引擎在发起工具调用
+		// 挂起（没有 result 事件）时，这是唯一能拿到的本轮 token 与扣费来源；
+		// 最终答复时随后到达的 result 事件会用会话累计值覆盖它。
+		if u := probe.Message.Usage; u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 {
+			out = append(out, engineEventCompact{
+				Kind:            "usage",
+				InputTokens:     u.InputTokens,
+				OutputTokens:    u.OutputTokens,
+				CacheReadTokens: u.CacheReadInputTokens,
+				Ratio:           u.ContextRatio,
+				Credits:         u.Credits,
+			})
+		}
 		return out
 	case "user":
 		var out []engineEventCompact

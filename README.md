@@ -574,6 +574,7 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 | `prompt_tokens_details.cached_tokens` | `cache_read_input_tokens`（仅 >0 时带此键；它是 `prompt_tokens` 的子集，计费打折） |
 | `completion_tokens` | `output_tokens`（含思考 token） |
 | 多轮自动续写 | 三个计数是**各轮累加之和**（如首轮 32K 撞顶 + 续写轮）；`context_usage_ratio` 只反映**末轮**上下文占比 |
+| 客户端工具调用（5.10） | `result.usage` 同样是会话累计值；续跑轮由网关减去前序轮次，**按 HTTP 请求下发增量** |
 
 流式在 `finish_reason` 之后补一个只带 `usage` 的 chunk；非流式、工具路径的 `usage` 同口径。
 引擎未上报时（旧引擎 / 开关失效）回退估算：`prompt_tokens = context_usage_ratio × 生效窗口`，
@@ -637,6 +638,24 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 ```
 
 第 2 轮可以不重复传 `tools`：只要 messages 末尾是 `role:"tool"`，就会走回填路径。
+
+**用量、截断与思考口径**（与普通路径对齐）
+
+- `tool_calls` 轮没有 `result` 事件：`usage` 取自引擎 assistant 事件的 `message.usage`
+  （单轮真实 `input_tokens` / `output_tokens` / `cache_read_input_tokens` / `credits`）。
+  引擎先发 tools/call、约 200–300ms 后才输出该 assistant 收尾事件，网关在挂起前会等它
+  （上限 1.5s），因此首轮响应同样带 `usage` 与 `prompt_tokens_details.cached_tokens`。
+- 续跑轮的 `result.usage` 是**会话累计值**：网关减去挂起前已上报的部分，只报本次 HTTP 请求的
+  增量（各轮相加等于引擎总消耗）。请求日志 `/panel/api/requests` 的 `pt / ct / credits`
+  在工具路径同样回填（此前恒 0）。
+- `max_tokens` / `max_completion_tokens` / `stop` 在工具路径同样生效：截断时
+  `finish_reason:"length"`，`completion_tokens` 钳制到截断后实际下发内容（正文 + 工具调用参数）
+  的估算；`tool_calls` 响应里的前导文本会被截断，但 `finish_reason` 保持 `tool_calls`
+  （调用完整可执行，否则挂起会话无法续跑）。
+- `reasoning_content` 与普通路径一致：流式在 `content` 之前下发，非流式放 `message.reasoning_content`。
+- `RunSession` 与 `Stream` 共用 `--system-prompt`（`SOPHTEAM_CODE_SYSTEM_PROMPT`）与
+  `--tools ""`（`SOPHTEAM_CODE_DISABLE_TOOLS`），以及 `--context-window` / 输出上限 `--settings`。
+  实测同一工具 prompt 的 `prompt_tokens` 从 ~22K 降到 ~1.5K，MCP 工具调用不受 `--tools ""` 影响。
 
 **实现要点**（都是实测踩出来的）
 

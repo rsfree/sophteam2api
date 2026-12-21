@@ -81,3 +81,25 @@ func TestParseEngineResultTokens(t *testing.T) {
 		t.Fatalf("回退 usage = %+v", evs2)
 	}
 }
+
+// assistant 事件的 message.usage 抽成 usage 事件；全 0 的流式首帧不产生事件。
+func TestParseEngineAssistantUsage(t *testing.T) {
+	zero := []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0}}}`)
+	if evs := parseEngine(zero); len(evs) != 1 || evs[0].Kind != "text" {
+		t.Fatalf("全 0 usage 不应产生 usage 事件: %+v", evs)
+	}
+	line := []byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"2","name":"mcp__client_tools__get_weather","input":{"city":"杭州"}}],"usage":{"input_tokens":1523,"output_tokens":35,"cache_read_input_tokens":128,"context_usage_ratio":0.001523,"credits":0.0221114}}}`)
+	evs := parseEngine(line)
+	var u *engineEventCompact
+	for i := range evs {
+		if evs[i].Kind == "usage" {
+			u = &evs[i]
+		}
+	}
+	if u == nil {
+		t.Fatalf("缺少 usage 事件: %+v", evs)
+	}
+	if u.InputTokens != 1523 || u.OutputTokens != 35 || u.CacheReadTokens != 128 || u.Ratio != 0.001523 || u.Credits != 0.0221114 {
+		t.Fatalf("usage 事件 = %+v", u)
+	}
+}
