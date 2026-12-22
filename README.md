@@ -598,10 +598,12 @@ result `is_error=true`、`error_code=500`、`The model service rejected this req
 正常讨论 `<tool_call>` 字样、数学比较或普通 JSON 的文本原样返回。
 
 **无工具声明**：禁用内置工具（`SOPHTEAM_CODE_DISABLE_TOOLS=1` 或请求级 `DisableTools`）时，
-系统提示末尾追加「当前会话没有任何可用工具，不要调用工具、不要写计划文件、不要输出工具调用或特殊标记」。
+系统提示末尾追加工具边界声明：无客户端工具时是「当前会话没有任何可用工具，不要调用工具、不要写计划文件……」
+（A/B 实测 8 个计划类诱导 prompt，MiniMax-M3.1-Flash：不声明时 4/8 出现模板/工具调用泄漏，声明后 0/8）；
+请求带客户端 `tools`（MCP）时改为「当前会话没有内置工具……只可使用本次会话已声明的客户端工具，
+需要时直接调用……」。`--tools ""` 只禁内置工具、不禁 MCP 工具，若对带 `tools` 的请求仍说「没有任何可用工具」，
+模型会在系统提示与工具列表之间矛盾并随机放弃 `tool_calls`（实测 MiniMax-M4 2/8 退化为纯文本拒答）。
 有自定义 `--system-prompt` 时拼接进同一参数，否则用 `--append-system-prompt` 追加到引擎默认人设后。
-A/B 实测（8 个计划类诱导 prompt，MiniMax-M3.1-Flash）：不声明时 4/8 出现模板/工具调用泄漏，
-声明后 0/8。
 
 **usage**：本服务给引擎注入 `QODER_EXPOSE_TOKEN_USAGE=1`（`engineEnv` 强制，引擎默认会把 token
 计数清零），`result.usage` / `modelUsage` 上报真实计数，`usage` 直接用真值：

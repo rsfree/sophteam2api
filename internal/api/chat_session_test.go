@@ -143,14 +143,22 @@ func TestChatWorkdirPolicyAtEntry(t *testing.T) {
 	}
 }
 
-// 禁用内置工具时系统提示末尾会追加无工具声明（避免 MiniMax 等模型幻觉调用工具）。
+// 禁用内置工具时系统提示末尾会追加工具边界声明：无客户端工具时说「没有任何可用工具」，
+// 有客户端 MCP 工具时改成「只可使用客户端工具」（不能否定 MCP 工具，否则模型会放弃 tool_calls）。
 const engineSystemPrompt = "test_prompt\n\n" + code.NoToolsSystemPrompt
+const engineClientToolsPrompt = "test_prompt\n\n" + code.ClientToolsSystemPrompt
 
 const checkEngineArgs = `
 [ "$QODER_EXPOSE_TOKEN_USAGE" = 1 ]
 case " $* " in
- *" --model gmodel --system-prompt ` + engineSystemPrompt + ` --tools  --thinking disabled --context-window 400000 --settings "*'"maxTokens":321'*) ;;
+ *" --model gmodel "*" --tools  --thinking disabled --context-window 400000 --settings "*'"maxTokens":321'*) ;;
  *) exit 7 ;;
+esac
+case " $* " in
+ *"--allowed-tools"*)
+   case " $* " in *" --system-prompt ` + engineClientToolsPrompt + ` --tools "* ) ;; *) exit 14 ;; esac ;;
+ *)
+   case " $* " in *" --system-prompt ` + engineSystemPrompt + ` --tools "* ) ;; *) exit 15 ;; esac ;;
 esac
 `
 

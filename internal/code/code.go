@@ -642,23 +642,38 @@ func systemPromptArgs(req Request, cfg Config) []string {
 		out = []string{"--system-prompt", cfg.SystemPrompt}
 	}
 	if req.DisableTools || cfg.DisableTools {
-		// 禁用内置工具时显式告知模型「当前没有任何工具」。
+		// 禁用内置工具时显式告知模型工具边界。
 		// 实测 MiniMax 在 plan 权限 + --tools "" 下仍会尝试调用 Write / ExitPlanMode，
 		// 把 chat template 特殊 token 和工具调用载荷当正文吐出；声明后 A/B 泄漏率
-		// 从 4/8 降到 0/8。有自定义 system prompt 时拼接进 --system-prompt（不依赖
+		// 从 4/8 降到 0/8。
+		//
+		// 注意 --tools "" 只禁用引擎「内置」工具，调用方通过 MCP 声明的客户端工具
+		// （req.MCPTools）仍然可用。此时绝不能说「没有任何可用工具 / 不要尝试调用
+		// 任何工具」，否则模型会在「系统提示说无工具」与「工具列表里有声明」之间
+		// 犹豫，随机放弃 tool_calls（实测 MiniMax-M4 用 get_weather 时 2/8 轮退化为
+		// 纯文本拒答）。有客户端工具时改用「只有客户端声明的工具可用」的声明。
+		notice := NoToolsSystemPrompt
+		if len(req.MCPTools) > 0 {
+			notice = ClientToolsSystemPrompt
+		}
+		// 有自定义 system prompt 时拼接进 --system-prompt（不依赖
 		// --append-system-prompt 与 --system-prompt 的叠加语义）；没有时追加到引擎
 		// 默认人设之后。
 		if len(out) == 2 {
-			out[1] = strings.TrimSpace(out[1]) + "\n\n" + NoToolsSystemPrompt
+			out[1] = strings.TrimSpace(out[1]) + "\n\n" + notice
 		} else {
-			out = []string{"--append-system-prompt", NoToolsSystemPrompt}
+			out = []string{"--append-system-prompt", notice}
 		}
 	}
 	return out
 }
 
-// NoToolsSystemPrompt 在禁用内置工具（--tools ""）时追加到系统提示末尾。
+// NoToolsSystemPrompt 在禁用内置工具（--tools ""）且没有客户端工具时追加到系统提示末尾。
 const NoToolsSystemPrompt = "当前会话没有任何可用工具（没有文件读写、命令执行或计划文件等工具），不要尝试调用任何工具，不要写计划文件，也不要输出工具调用或特殊标记，直接用纯文本回答用户。"
+
+// ClientToolsSystemPrompt 在禁用内置工具但存在客户端声明的工具（MCP）时追加到系统提示末尾。
+// 只否定内置工具，同时明确客户端声明的工具可用且应按需调用。
+const ClientToolsSystemPrompt = "当前会话没有内置工具（没有文件读写、命令执行或计划文件等工具），只可使用本次会话已声明的客户端工具；当用户问题需要这些工具时直接调用，不要写计划文件，也不要输出工具调用标签或特殊标记。"
 
 // neutralSystemPrompt 是「清空人设」时实际下发的文本。
 //

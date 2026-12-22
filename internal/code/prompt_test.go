@@ -3,6 +3,7 @@ package code
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -209,6 +210,13 @@ func TestSystemPromptNoToolsDeclaration(t *testing.T) {
 		{"空白 system prompt + 禁用工具仍用 append",
 			Request{DisableTools: true}, Config{SystemPrompt: "   "},
 			[]string{"--append-system-prompt", NoToolsSystemPrompt}},
+		// 有客户端 MCP 工具时不能说「没有任何可用工具」，否则模型会放弃 tool_calls。
+		{"客户端工具存在时改用客户端工具声明",
+			Request{DisableTools: true, MCPTools: weatherTool()}, Config{SystemPrompt: "通用助手"},
+			[]string{"--system-prompt", "通用助手\n\n" + ClientToolsSystemPrompt}},
+		{"客户端工具存在 + 无自定义 prompt 走 append",
+			Request{DisableTools: true, MCPTools: weatherTool()}, Config{},
+			[]string{"--append-system-prompt", ClientToolsSystemPrompt}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -217,5 +225,27 @@ func TestSystemPromptNoToolsDeclaration(t *testing.T) {
 				t.Fatalf("= %#v，期望 %#v", got, c.want)
 			}
 		})
+	}
+}
+
+// 有客户端 MCP 工具时声明必须是「客户端工具可用」，不能出现「没有任何可用工具 /
+// 不要尝试调用任何工具」，否则模型会随机放弃 tool_calls（MiniMax-M4 实测 2/8）。
+func TestSystemPromptClientToolsDeclarationDoesNotForbidTools(t *testing.T) {
+	got := systemPromptArgs(Request{DisableTools: true, MCPTools: weatherTool()}, Config{SystemPrompt: "通用助手"})
+	if len(got) != 2 {
+		t.Fatalf("参数 = %#v", got)
+	}
+	for _, forbid := range []string{"没有任何可用工具", "不要尝试调用任何工具"} {
+		if strings.Contains(got[1], forbid) {
+			t.Fatalf("客户端工具存在时声明不得包含 %q: %s", forbid, got[1])
+		}
+	}
+	if !strings.Contains(got[1], "客户端工具") || !strings.Contains(got[1], "直接调用") {
+		t.Fatalf("客户端工具声明缺少可用/调用语义: %s", got[1])
+	}
+	// 无客户端工具时仍保留严格的无工具声明
+	noTools := systemPromptArgs(Request{DisableTools: true}, Config{SystemPrompt: "通用助手"})
+	if len(noTools) != 2 || !strings.Contains(noTools[1], "没有任何可用工具") {
+		t.Fatalf("无客户端工具时应保留无工具声明: %#v", noTools)
 	}
 }
