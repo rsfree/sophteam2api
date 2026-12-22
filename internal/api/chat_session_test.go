@@ -143,10 +143,13 @@ func TestChatWorkdirPolicyAtEntry(t *testing.T) {
 	}
 }
 
+// 禁用内置工具时系统提示末尾会追加无工具声明（避免 MiniMax 等模型幻觉调用工具）。
+const engineSystemPrompt = "test_prompt\n\n" + code.NoToolsSystemPrompt
+
 const checkEngineArgs = `
 [ "$QODER_EXPOSE_TOKEN_USAGE" = 1 ]
 case " $* " in
- *" --model gmodel --system-prompt test_prompt --tools  --thinking disabled --context-window 400000 --settings "*'"maxTokens":321'*) ;;
+ *" --model gmodel --system-prompt ` + engineSystemPrompt + ` --tools  --thinking disabled --context-window 400000 --settings "*'"maxTokens":321'*) ;;
  *) exit 7 ;;
 esac
 `

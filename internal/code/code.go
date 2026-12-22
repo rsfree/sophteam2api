@@ -630,20 +630,35 @@ func (r *Runner) Catalog(ctx context.Context) ([]Model, error) {
 // ClearSystemPrompt 用空串覆盖它；SystemPrompt 非空则替换成自定义内容。
 // 两者都未设置时不传参，保持引擎默认——默认行为不因这个开关改变。
 func systemPromptArgs(req Request, cfg Config) []string {
-	if req.ClearSystemPrompt {
-		return []string{"--system-prompt", neutralSystemPrompt}
+	var out []string
+	switch {
+	case req.ClearSystemPrompt:
+		out = []string{"--system-prompt", neutralSystemPrompt}
+	case strings.TrimSpace(req.SystemPrompt) != "":
+		out = []string{"--system-prompt", req.SystemPrompt}
+	case cfg.ClearSystemPrompt:
+		out = []string{"--system-prompt", neutralSystemPrompt}
+	case strings.TrimSpace(cfg.SystemPrompt) != "":
+		out = []string{"--system-prompt", cfg.SystemPrompt}
 	}
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		return []string{"--system-prompt", req.SystemPrompt}
+	if req.DisableTools || cfg.DisableTools {
+		// 禁用内置工具时显式告知模型「当前没有任何工具」。
+		// 实测 MiniMax 在 plan 权限 + --tools "" 下仍会尝试调用 Write / ExitPlanMode，
+		// 把 chat template 特殊 token 和工具调用载荷当正文吐出；声明后 A/B 泄漏率
+		// 从 4/8 降到 0/8。有自定义 system prompt 时拼接进 --system-prompt（不依赖
+		// --append-system-prompt 与 --system-prompt 的叠加语义）；没有时追加到引擎
+		// 默认人设之后。
+		if len(out) == 2 {
+			out[1] = strings.TrimSpace(out[1]) + "\n\n" + NoToolsSystemPrompt
+		} else {
+			out = []string{"--append-system-prompt", NoToolsSystemPrompt}
+		}
 	}
-	if cfg.ClearSystemPrompt {
-		return []string{"--system-prompt", neutralSystemPrompt}
-	}
-	if strings.TrimSpace(cfg.SystemPrompt) != "" {
-		return []string{"--system-prompt", cfg.SystemPrompt}
-	}
-	return nil
+	return out
 }
+
+// NoToolsSystemPrompt 在禁用内置工具（--tools ""）时追加到系统提示末尾。
+const NoToolsSystemPrompt = "当前会话没有任何可用工具（没有文件读写、命令执行或计划文件等工具），不要尝试调用任何工具，不要写计划文件，也不要输出工具调用或特殊标记，直接用纯文本回答用户。"
 
 // neutralSystemPrompt 是「清空人设」时实际下发的文本。
 //

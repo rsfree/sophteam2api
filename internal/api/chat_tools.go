@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -340,6 +341,8 @@ type turnOutcome struct {
 	// ToolUses 是本轮 assistant 事件里出现过的客户端工具调用（mcp__*）去重计数。
 	// 与已交付的 Calls 数相减，就是同一条消息里尚未交付的并行调用数。
 	ToolUses int
+	// NoiseUnusable 表示本轮正文整段都是 MiniMax 工具调用泄漏、清洗后无可用内容。
+	NoiseUnusable bool
 }
 
 // driveTurn 读到引擎终态或一批待回填调用。会话锁覆盖整个读取过程。
@@ -353,7 +356,9 @@ func (ts *toolSession) driveTurn(ctx context.Context, onText func(string)) *turn
 		ts.seenMessages = make(map[string]bool)
 	}
 	defer func() {
-		out.Text, out.Reasoning, out.ToolUses = b.String(), rsn.String(), len(seenTools)
+		nr := sanitizeMiniMaxText(b.String())
+		out.Text, out.Reasoning, out.ToolUses = nr.Text, rsn.String(), len(seenTools)
+		out.NoiseUnusable = nr.Unusable
 		for id := range current {
 			ts.seenMessages[id] = true
 		}
@@ -400,10 +405,11 @@ func (ts *toolSession) driveTurn(ctx context.Context, onText func(string)) *turn
 				}
 				switch ev.Kind {
 				case "text":
-					text := stripMiniMaxNoise(ev.Text)
-					b.WriteString(text)
+					b.WriteString(ev.Text)
 					if onText != nil {
-						onText(text)
+						if text := stripMiniMaxNoise(ev.Text); text != "" {
+							onText(text)
+						}
 					}
 				case "thinking":
 					rsn.WriteString(ev.Text)
@@ -490,6 +496,11 @@ func (s *Server) driveToolSession(w http.ResponseWriter, r *http.Request, req ch
 		}
 		if out.Refused {
 			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "content_filter", msgFilter)
+			return
+		}
+		if out.NoiseUnusable {
+			log.Printf("[chat] model=%s minimax_noise_dropped tools", ts.display)
+			s.chatMapEngineError(w, errNoise)
 			return
 		}
 		s.writeToolTurnText(w, req.Stream, ts.display, text, out.Reasoning, meta, truncated)

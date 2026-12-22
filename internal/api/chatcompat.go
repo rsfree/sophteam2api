@@ -594,6 +594,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.chatMapEngineError(w, err)
 		return
 	}
+	if out.NoiseUnusable && len(out.ToolCalls) == 0 {
+		log.Printf("[chat] model=%s minimax_noise_dropped", displayModel)
+		s.chatMapEngineError(w, errNoise)
+		return
+	}
 	limits := parseOutputLimits(&req)
 	content, truncated := limits.truncate(out.Content)
 	message := map[string]any{"role": "assistant", "content": content}
@@ -654,6 +659,8 @@ type completionResult struct {
 	ToolCalls   []toolCall
 	ToolResults []toolResult
 	Engine      engineMeta
+	// NoiseUnusable 表示整段正文是 MiniMax 工具调用泄漏、清洗后无可用内容。
+	NoiseUnusable bool
 }
 
 // chatStream 逐块发送 SSE。引擎按整段 assistant 文本给内容，因此每个文本块一条 delta；
@@ -686,7 +693,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 
 	var content strings.Builder
 	var sent, sentRunes, hold int
-	var limited, complete bool
+	var limited, complete, hadNoise bool
 	window := s.usageWindow(alias)
 	for _, stop := range limits.Stops {
 		hold = max(hold, utf8.RuneCountInString(stop)-1)
@@ -822,7 +829,14 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 						return
 					}
 				case "text":
-					if !pushText(stripMiniMaxNoise(ev.Text), false) {
+					nr := sanitizeMiniMaxText(ev.Text)
+					if nr.Noisy {
+						hadNoise = true
+					}
+					if nr.Noisy && nr.Text == "" {
+						continue
+					}
+					if !pushText(nr.Text, false) {
 						return
 					}
 				case "tool_use":
@@ -881,6 +895,13 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 					if !pushText("", true) {
 						return
 					}
+					if hadNoise && sent == 0 && toolIdx == 0 {
+						log.Printf("[chat] model=%s minimax_noise_dropped stream", displayModel)
+						if !sendUpstreamError() {
+							return
+						}
+						continue
+					}
 					if !send(chunk(map[string]any{}, finishReason(limited))) {
 						return
 					}
@@ -894,7 +915,10 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 func collectCompletion(events <-chan []byte, errs <-chan error) (out completionResult, err error) {
 	var b strings.Builder
 	var reasoning strings.Builder
-	defer func() { out.Content = b.String() }()
+	defer func() {
+		nr := sanitizeMiniMaxText(b.String())
+		out.Content, out.NoiseUnusable = nr.Text, nr.Unusable
+	}()
 	finished := false
 	seen := map[string]bool{}
 	for line := range events {
@@ -903,7 +927,7 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (out completionR
 			case "thinking":
 				reasoning.WriteString(ev.Text)
 			case "text":
-				b.WriteString(stripMiniMaxNoise(ev.Text))
+				b.WriteString(ev.Text)
 			case "tool_use":
 				if seen[ev.ToolID] {
 					continue
@@ -953,6 +977,7 @@ var (
 	errRefused     = fmt.Errorf("content filter")
 	errEngine      = fmt.Errorf("engine error")
 	errInterrupted = fmt.Errorf("stream interrupted")
+	errNoise       = fmt.Errorf("upstream tool-call noise")
 )
 
 func (s *Server) chatMapEngineError(w http.ResponseWriter, err error) {
@@ -963,6 +988,9 @@ func (s *Server) chatMapEngineError(w http.ResponseWriter, err error) {
 		writePublicError(w, http.StatusBadRequest, "invalid_request_error", "content_filter", msgFilter)
 	case err == errInterrupted:
 		writePublicError(w, http.StatusBadGateway, "api_error", "stream_interrupted", msgUpstream)
+	case err == errNoise:
+		// 整段正文是模型泄漏的禁用工具调用（MiniMax plan 模式），没有可下发内容。
+		writePublicError(w, http.StatusBadGateway, "api_error", "invalid_upstream_response", msgUpstream)
 	case strings.Contains(err.Error(), "未登录"):
 		writePublicError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
 	case strings.Contains(err.Error(), "引擎不可用"), strings.Contains(err.Error(), "未配置引擎"):

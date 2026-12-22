@@ -181,3 +181,41 @@ func TestLimitArgs(t *testing.T) {
 		t.Fatalf("仅输出 = %#v", only)
 	}
 }
+
+// 禁用内置工具时必须显式告知模型「当前没有任何工具」：
+// 有自定义 system prompt 拼接进 --system-prompt，没有时追加到引擎默认人设之后。
+func TestSystemPromptNoToolsDeclaration(t *testing.T) {
+	cases := []struct {
+		name string
+		req  Request
+		cfg  Config
+		want []string
+	}{
+		{"无 system prompt 时用 append",
+			Request{DisableTools: true}, Config{},
+			[]string{"--append-system-prompt", NoToolsSystemPrompt}},
+		{"请求级禁用 + 配置级 system prompt",
+			Request{DisableTools: true}, Config{SystemPrompt: "通用助手"},
+			[]string{"--system-prompt", "通用助手\n\n" + NoToolsSystemPrompt}},
+		{"配置级禁用 + 请求级 system prompt",
+			Request{SystemPrompt: "单次"}, Config{DisableTools: true},
+			[]string{"--system-prompt", "单次\n\n" + NoToolsSystemPrompt}},
+		{"清空人设 + 禁用工具",
+			Request{ClearSystemPrompt: true, DisableTools: true}, Config{},
+			[]string{"--system-prompt", neutralSystemPrompt + "\n\n" + NoToolsSystemPrompt}},
+		{"未禁用工具时不追加",
+			Request{}, Config{SystemPrompt: "通用助手"},
+			[]string{"--system-prompt", "通用助手"}},
+		{"空白 system prompt + 禁用工具仍用 append",
+			Request{DisableTools: true}, Config{SystemPrompt: "   "},
+			[]string{"--append-system-prompt", NoToolsSystemPrompt}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := systemPromptArgs(c.req, c.cfg)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("= %#v，期望 %#v", got, c.want)
+			}
+		})
+	}
+}

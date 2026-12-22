@@ -569,13 +569,28 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 缺少终态时发送公开错误和 `[DONE]`，不伪造 `stop`。工具协商路径按轮缓冲，见 5.10。
 
 **模型特殊 token 清洗**：MiniMax 模型在只读 `plan` 模式下偶尔把 chat template 的特殊 token
-当正文吐出（观测到 `]<]minimax[>[<tool_call>\n</mm:think>正文…`、以及整段 Write plan 调用泄漏）。
-网关在流式 / 非流式 / 工具协商路径输出前剥离命名空间标记 `]<]minimax[>[`、
-`<tool_call>` / `<invoke>` / `<content>` / `<file_path>` / `<plan>` / `<question>` 等 XML 标签、
-`<mm:think>` / `</mm:think>` 及 `plan>`、`invoke name="...">`、` name:ExitPlanMode`、尾部 `]<]`
-等残片，保留标记之间的正文（有时答案就写在泄漏的 `<content>` 参数里）。只有含触发标记
-（ns_token 或 mm:think 标签）的文本才清洗，正常讨论 `<tool_call>` 字样的文本原样返回。
-整段都是泄漏工具调用载荷时，清洗后可能只剩参数 JSON 或空正文。
+与工具调用载荷当正文吐出（观测到 `]<]minimax[>[<tool_call>\n</mm:think>正文…`、
+`<invoke name="functions.Bash">{"command":"pwd…"}`、`to=functions.Write code: {"path":…,"content":…}`）。
+网关在流式 / 非流式 / 工具协商路径输出前统一清洗：
+
+- 剥离命名空间标记 `]<]minimax[>[`、`<tool_call>` / `<invoke>` / `<content>` / `<file_path>` /
+  `<plan>` / `<question>` / `<step>` / `<mm:think>` 等 XML 标签及 `plan>`、`invoke name="…">`、
+  ` name:ExitPlanMode`、`to=functions.X code`、尾部 `]<]` 等畸形残片，保留标记之间的正文；
+- Write 类调用的 JSON（`content` + `path`/`file_path`/`filePath`，或 `name: Write` + `arguments.content`）
+  **抽取 `content` 作为正文**；`<step>…<tool_name>Write</tool_name><parameters><path>…</path>正文` 剔除元数据后保留正文；
+- Bash / Read / RunCode / AskUserQuestion / ExitPlanMode 等工具载荷整段丢弃，不泄漏命令、容器路径或内部理由；
+- **整段都是不可恢复的泄漏**（清洗后为空、只剩符号，或残留模板/英文思维链碎片）时，非流式返回
+  `502 invalid_upstream_response`，流式发送流内错误帧 `stream_interrupted` + `[DONE]`（不伪造 `stop`），
+  工具协商路径同样返回 502；请求日志仍照常记录引擎真实 tokens 与 credits。
+
+只有整段文本出现过触发标记（ns_token、`mm:think` 标签、明确的工具调用语法）才进入清洗；
+正常讨论 `<tool_call>` 字样、数学比较或普通 JSON 的文本原样返回。
+
+**无工具声明**：禁用内置工具（`SOPHTEAM_CODE_DISABLE_TOOLS=1` 或请求级 `DisableTools`）时，
+系统提示末尾追加「当前会话没有任何可用工具，不要调用工具、不要写计划文件、不要输出工具调用或特殊标记」。
+有自定义 `--system-prompt` 时拼接进同一参数，否则用 `--append-system-prompt` 追加到引擎默认人设后。
+A/B 实测（8 个计划类诱导 prompt，MiniMax-M3.1-Flash）：不声明时 4/8 出现模板/工具调用泄漏，
+声明后 0/8。
 
 **usage**：本服务给引擎注入 `QODER_EXPOSE_TOKEN_USAGE=1`（`engineEnv` 强制，引擎默认会把 token
 计数清零），`result.usage` / `modelUsage` 上报真实计数，`usage` 直接用真值：
@@ -680,7 +695,8 @@ SSE 已写出 HTTP 200 后发生中断，日志会记为 502 和 `stream_interru
 - 一批并行调用可一次回填或分批回填。网关串行处理同一会话，先验证整批 ID，拒绝时不消费任何调用。
   部分回填会返回尚未完成的原调用及其 ID（`usage` 为 0），客户端应按 ID 去重，收齐后再继续推理。
 - `RunSession` 与 `Stream` 共用 `--system-prompt`（`SOPHTEAM_CODE_SYSTEM_PROMPT`）与
-  `--tools ""`（`SOPHTEAM_CODE_DISABLE_TOOLS`），以及 `--context-window` / 输出上限 `--settings`。
+  `--tools ""`（`SOPHTEAM_CODE_DISABLE_TOOLS`；禁用工具时系统提示会追加无工具声明，见 5.9），
+  以及 `--context-window` / 输出上限 `--settings`。
   实测同一工具 prompt 的 `prompt_tokens` 从 ~22K 降到 ~1.5K，MCP 工具调用不受 `--tools ""` 影响。
 
 **实现要点**
@@ -743,6 +759,11 @@ commit message 含 `[skip release]` 时分支推送跳过发版；tag 推送不�
   完整示例见 `deploy/ai-prod/Dockerfile` 与 `docker-compose.yml`。
 - 上游 `stkp-` 密钥的可用模型由 **Token Plan（Coding Plan）套餐**决定。未纳入套餐的模型返回
   `403 MODEL_NOT_IN_TOKEN_PLAN`，属于账号授权范围，与本服务无关。
+- **MiniMax 无法关闭思考**：引擎 `--thinking disabled` 对 MiniMax 模型（`mmodel` / `mmodel_latest`）
+  会被上游拒绝（result `is_error=true`、`error_code=500`、`The model service rejected this request`）；
+  `--thinking auto` 与 `--reasoning-effort low/medium/high/max` 仍会产生思考并偶发模板泄漏
+  （对 MiniMax 不可用，其他模型如 `gmodel` 正常）。因此只能通过禁用工具时追加无工具声明
+  （A/B 4/8 → 0/8）与网关侧清洗兜底，无法从请求参数层面关掉 MiniMax 的思考。
   实测本项目当前密钥在 `/v1` 下**只有 `GLM-5.2` 可用**（78 个目录项中 77 个 403）；
   `/code` 走 SAT 通道，有 22 个模型可选。
 - `/v1/models` 返回的是平台全量目录，与「该密钥实际可调用」的集合不一致。
