@@ -400,9 +400,10 @@ func (ts *toolSession) driveTurn(ctx context.Context, onText func(string)) *turn
 				}
 				switch ev.Kind {
 				case "text":
-					b.WriteString(ev.Text)
+					text := stripMiniMaxNoise(ev.Text)
+					b.WriteString(text)
 					if onText != nil {
-						onText(ev.Text)
+						onText(text)
 					}
 				case "thinking":
 					rsn.WriteString(ev.Text)

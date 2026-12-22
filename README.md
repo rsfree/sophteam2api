@@ -568,6 +568,15 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 成功收尾顺序统一为 `finish_reason` → 独立 `usage` 块（`choices: []`）→ `[DONE]`。
 缺少终态时发送公开错误和 `[DONE]`，不伪造 `stop`。工具协商路径按轮缓冲，见 5.10。
 
+**模型特殊 token 清洗**：MiniMax 模型在只读 `plan` 模式下偶尔把 chat template 的特殊 token
+当正文吐出（观测到 `]<]minimax[>[<tool_call>\n</mm:think>正文…`、以及整段 Write plan 调用泄漏）。
+网关在流式 / 非流式 / 工具协商路径输出前剥离命名空间标记 `]<]minimax[>[`、
+`<tool_call>` / `<invoke>` / `<content>` / `<file_path>` / `<plan>` / `<question>` 等 XML 标签、
+`<mm:think>` / `</mm:think>` 及 `plan>`、`invoke name="...">`、` name:ExitPlanMode`、尾部 `]<]`
+等残片，保留标记之间的正文（有时答案就写在泄漏的 `<content>` 参数里）。只有含触发标记
+（ns_token 或 mm:think 标签）的文本才清洗，正常讨论 `<tool_call>` 字样的文本原样返回。
+整段都是泄漏工具调用载荷时，清洗后可能只剩参数 JSON 或空正文。
+
 **usage**：本服务给引擎注入 `QODER_EXPOSE_TOKEN_USAGE=1`（`engineEnv` 强制，引擎默认会把 token
 计数清零），`result.usage` / `modelUsage` 上报真实计数，`usage` 直接用真值：
 

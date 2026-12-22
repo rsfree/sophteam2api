@@ -822,7 +822,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 						return
 					}
 				case "text":
-					if !pushText(ev.Text, false) {
+					if !pushText(stripMiniMaxNoise(ev.Text), false) {
 						return
 					}
 				case "tool_use":
@@ -903,7 +903,7 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (out completionR
 			case "thinking":
 				reasoning.WriteString(ev.Text)
 			case "text":
-				b.WriteString(ev.Text)
+				b.WriteString(stripMiniMaxNoise(ev.Text))
 			case "tool_use":
 				if seen[ev.ToolID] {
 					continue
