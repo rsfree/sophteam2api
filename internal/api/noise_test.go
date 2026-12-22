@@ -261,3 +261,29 @@ func TestChatNoiseWriteContentReturns200(t *testing.T) {
 		t.Fatalf("响应异常 %d %s", w.Code, w.Body.String())
 	}
 }
+
+// 流式：引擎上游拒绝（assistant 通知文本 + is_error result）不应把错误文案当正文下发，
+// 也不应凭空生成估算 usage；非流式仍返回 502。
+func TestChatEngineRejectionNoticeNotContent(t *testing.T) {
+	body := noiseChatScript(
+		`{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"The model service rejected this request. Please check the request and try again."}]}}`,
+		`{"type":"result","is_error":true,"error_code":500,"errors":["The model service rejected this request. Please check the request and try again."],"usage":{"input_tokens":0,"output_tokens":0}}`,
+	)
+	s := offlineChat(t, body)
+	w := postChat(s, `{"stream":true,"thinking":"disabled","messages":[{"role":"user","content":"hi"}]}`, s.AdminKey, "")
+	out := w.Body.String()
+	if strings.Contains(out, "The model service rejected") {
+		t.Fatalf("错误通知泄漏进正文: %s", out)
+	}
+	if !strings.Contains(out, `"stream_interrupted"`) || !strings.Contains(out, "data: [DONE]") {
+		t.Fatalf("缺少流内错误帧或 [DONE]: %s", out)
+	}
+	if strings.Contains(out, `"content"`) {
+		t.Fatalf("不应有正文帧: %s", out)
+	}
+	if strings.Contains(out, `"usage"`) {
+		t.Fatalf("引擎真实用量为 0 时不应下发估算 usage 帧: %s", out)
+	}
+	w2 := postChat(s, `{"thinking":"disabled","messages":[{"role":"user","content":"hi"}]}`, s.AdminKey, "")
+	checkChatError(t, w2, http.StatusBadGateway, "invalid_upstream_response")
+}

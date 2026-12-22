@@ -103,3 +103,26 @@ func TestParseEngineAssistantUsage(t *testing.T) {
 		t.Fatalf("usage 事件 = %+v", u)
 	}
 }
+
+// 引擎在上游拒绝（如 MiniMax --thinking disabled）时会先发 synthetic 错误通知文本，
+// 随后紧跟 is_error 的 result。通知不能当正文下发，否则流式会先吐错误文案再报错。
+func TestParseEngineSuppressesErrorNotice(t *testing.T) {
+	notice := `{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"The model service rejected this request. Please check the request and try again."}]}}`
+	if evs := parseEngine([]byte(notice)); len(evs) != 0 {
+		t.Fatalf("错误通知不应产生正文事件: %+v", evs)
+	}
+	limit := `{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"The model reached its output token limit and the response is incomplete. Please try again or break the task into smaller parts."}]}}`
+	if evs := parseEngine([]byte(limit)); len(evs) != 0 {
+		t.Fatalf("超限通知不应产生正文事件: %+v", evs)
+	}
+	// 正常文本（即使开头相似）不受影响
+	normal := `{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"The model service rejected this request when the key expired. 处理建议：重新签发。"}]}}`
+	if evs := parseEngine([]byte(normal)); len(evs) != 1 || evs[0].Kind != "text" {
+		t.Fatalf("正常正文被误伤: %+v", evs)
+	}
+	// 通知后紧跟的 is_error result 仍产出 error 事件
+	res := parseEngine([]byte(`{"type":"result","is_error":true,"error_code":500,"errors":["The model service rejected this request. Please check the request and try again."],"usage":{"input_tokens":0,"output_tokens":0}}`))
+	if len(res) != 1 || res[0].Kind != "error" {
+		t.Fatalf("error result 事件 = %+v", res)
+	}
+}

@@ -118,7 +118,12 @@ func parseEngine(line []byte) []engineEventCompact {
 			if text.Len() == 0 {
 				return
 			}
-			out = append(out, engineEventCompact{Kind: "text", Text: text.String()})
+			// 引擎在上游拒绝/空响应等错误时会先发一条 synthetic assistant 文本通知，
+			// 随后紧跟 is_error 的 result。通知不是模型正文：当成正文下发会让流式
+			// 先吐出错误文案再报 stream_interrupted（非流式则被 502 吞掉）。
+			if !isEngineErrorNotice(text.String()) {
+				out = append(out, engineEventCompact{Kind: "text", Text: text.String()})
+			}
 			text.Reset()
 		}
 		for _, c := range message.Content {
@@ -199,6 +204,27 @@ func parseEngine(line []byte) []engineEventCompact {
 		}}
 	}
 	return nil
+}
+
+// engineErrorNotices 是引擎（qodercli 1.1.71）在 is_error 终态前作为 assistant
+// 文本下发的固定通知文案前缀。命中时 parseEngine 不把它当正文事件。
+var engineErrorNotices = []string{
+	"The model service rejected this request.",
+	"The model reached its output token limit",
+	"The model returned an empty response",
+	"The model service returned an invalid response",
+	"The model finished its reasoning but returned no answer or tool call",
+}
+
+// isEngineErrorNotice 判断文本是否为引擎的错误通知（而非模型正文）。
+func isEngineErrorNotice(s string) bool {
+	t := strings.TrimSpace(s)
+	for _, notice := range engineErrorNotices {
+		if strings.HasPrefix(t, notice) {
+			return true
+		}
+	}
+	return false
 }
 
 func rawText(raw json.RawMessage) string {
