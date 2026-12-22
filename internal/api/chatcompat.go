@@ -59,7 +59,7 @@ type chatRequest struct {
 	Stop                json.RawMessage `json:"stop,omitempty"`
 	N                   *int            `json:"n,omitempty"`
 	// ReasoningEffort 是 OpenAI 标准的思考强度档位：
-	// minimal / low / medium / high（另接受引擎原生的 max）。
+	// minimal / low / medium / high（另接受引擎原生的 max；none 等价于 disabled）。
 	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 	// Thinking 兼容两种写法：
 	//   "enabled" / "disabled" / "auto" / "adaptive"
@@ -554,24 +554,29 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	runReq.Model = model
 	runReq.Images = resolveImageURLs(extractImages(req.Messages))
-	if runReq.Thinking != "" || runReq.ThinkingBudget > 0 || runReq.ReasoningEffort != "" {
+	// 模型不支持关闭思考时静默忽略 disabled，按模型默认行为执行（不报错）。
+	if s.dropUnsupportedThinking(model, &runReq) {
+		log.Printf("[chat] model=%s thinking=disabled unsupported; ignored", model)
+	}
+	if hasThinkingParams(runReq) {
 		log.Printf("[chat] model=%s thinking=%s budget=%d effort=%s",
 			model, runReq.Thinking, runReq.ThinkingBudget, runReq.ReasoningEffort)
 	}
 	if len(runReq.MCPTools) > 0 {
 		// 挂起会话跨 HTTP 请求存活，由 Session 负责超时和关闭。
+		base := runReq
 		sess, err := s.Code.RunSession(context.Background(), runReq)
 		if err != nil {
 			s.chatMapEngineError(w, err)
 			return
 		}
-		ts = &toolSession{sess: sess, owner: owner, alias: model, display: displayModel, workdir: workdir}
+		ts = &toolSession{sess: sess, owner: owner, alias: model, display: displayModel, workdir: workdir, base: base}
 		ts.mu.Lock()
 		defer ts.mu.Unlock()
 		s.driveToolSession(w, r, req, ts, &rec)
 		return
 	}
-	events, errs, err := s.Code.Stream(r.Context(), runReq)
+	events, errs, err := s.openChatStream(r.Context(), runReq, model)
 	if err != nil {
 		s.chatMapEngineError(w, err)
 		return
@@ -1587,13 +1592,19 @@ func parseThink(req *chatRequest) (thinkSpec, error) {
 	if req.ReasoningEffort != nil {
 		v := strings.ToLower(strings.TrimSpace(*req.ReasoningEffort))
 		if v != "" {
-			if alias, ok := effortAlias[v]; ok {
-				v = alias
+			if v == "none" {
+				// OpenAI 语义：none = 不思考。等价于 thinking=disabled；
+				// 不支持关闭思考的模型会被静默忽略（见 thinking.go）。
+				sp.Mode = "disabled"
+			} else {
+				if alias, ok := effortAlias[v]; ok {
+					v = alias
+				}
+				if !validEffort[v] {
+					return sp, fmt.Errorf("invalid reasoning_effort %q", v)
+				}
+				sp.Effort = v
 			}
-			if !validEffort[v] {
-				return sp, fmt.Errorf("invalid reasoning_effort %q", v)
-			}
-			sp.Effort = v
 		}
 	}
 

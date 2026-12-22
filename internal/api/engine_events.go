@@ -35,6 +35,10 @@ type engineEventCompact struct {
 	Credits    float64
 	DurationMS int64
 	NumTurns   int
+	// Rejected 表示 error 终态是「上游拒绝该请求」（error_code=500 +
+	// "The model service rejected this request."，实测出现在模型不支持
+	// --thinking disabled 时）。调用方据此去掉思考参数静默重试。
+	Rejected bool
 }
 
 // usageProbe 是 usage / message.usage 的共同形状。
@@ -52,10 +56,12 @@ type usageProbe struct {
 // resultProbe 是引擎 result / assistant / user 等事件的解析目标。
 // 抽成命名类型是为了让 sumModelUsage 等处能复用同一个形状。
 type resultProbe struct {
-	Type      string     `json:"type"`
-	IsError   bool       `json:"is_error"`
-	ErrorCode int        `json:"error_code"`
-	Usage     usageProbe `json:"usage"`
+	Type      string `json:"type"`
+	IsError   bool   `json:"is_error"`
+	ErrorCode int    `json:"error_code"`
+	// Errors 是错误终态的错误文案数组；上游拒绝请求时可据此识别（见 Rejected）。
+	Errors []string   `json:"errors"`
+	Usage  usageProbe `json:"usage"`
 	// modelUsage 是按模型聚合的用量（SDK 的 ModelUsage）。开启
 	// QODER_EXPOSE_TOKEN_USAGE=1 后它与顶层 usage 同源同值；优先取它，
 	// 缺失时回退顶层 usage。
@@ -186,14 +192,17 @@ func parseEngine(line []byte) []engineEventCompact {
 		return out
 	case "result":
 		kind := "result"
+		rejected := false
 		if probe.IsError {
 			kind = "error"
 			if probe.ErrorCode == 406 {
 				kind = "refused"
 			}
+			rejected = isUpstreamRejection(probe)
 		}
 		return []engineEventCompact{{
 			Kind:            kind,
+			Rejected:        rejected,
 			Ratio:           probe.Usage.ContextRatio,
 			Credits:         probe.TotalCredits,
 			DurationMS:      probe.DurationMS,
@@ -206,14 +215,31 @@ func parseEngine(line []byte) []engineEventCompact {
 	return nil
 }
 
+// engineRejectedNotice 是上游拒绝请求时的固定错误文案（实测 MiniMax-M4 /
+// MiniMax-M3.1-Flash / GLM-5.4 / Sonus / Cantus 在 --thinking disabled 时返回）。
+const engineRejectedNotice = "The model service rejected this request."
+
 // engineErrorNotices 是引擎（qodercli 1.1.71）在 is_error 终态前作为 assistant
 // 文本下发的固定通知文案前缀。命中时 parseEngine 不把它当正文事件。
 var engineErrorNotices = []string{
-	"The model service rejected this request.",
+	engineRejectedNotice,
 	"The model reached its output token limit",
 	"The model returned an empty response",
 	"The model service returned an invalid response",
 	"The model finished its reasoning but returned no answer or tool call",
+}
+
+// isUpstreamRejection 判断 result 是否为上游拒绝请求的终态。
+func isUpstreamRejection(probe resultProbe) bool {
+	if !probe.IsError || probe.ErrorCode != 500 {
+		return false
+	}
+	for _, msg := range probe.Errors {
+		if strings.HasPrefix(strings.TrimSpace(msg), engineRejectedNotice) {
+			return true
+		}
+	}
+	return false
 }
 
 // isEngineErrorNotice 判断文本是否为引擎的错误通知（而非模型正文）。

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
@@ -63,6 +64,10 @@ type Server struct {
 	CodeAllowLocalKey bool
 	// ReqLog 请求级明细（排障用）；nil = 未启用
 	ReqLog *reqlog.Log
+	// thinkingRejectMu / thinkingRejects：动态学习到的「不支持关闭思考」模型别名
+	// （首字母小写，仅限包内；静态表见 thinking.go）。
+	thinkingRejectMu sync.Mutex
+	thinkingRejects  map[string]bool
 }
 
 // 面板路径。与 workbuddy2api 对齐：页面在 /panel/，接口在 /panel/api/*。

@@ -535,7 +535,7 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 | system/developer | 前置「系统指令：…」 |
 | `model` | 新会话省略时取 `SOPHTEAM_CODE_MODEL`，仍为空才使用 `auto`。解析别名后检查倍率，响应和日志保留入口名称 |
 | user / assistant | 依次拼成「用户：…」「助手：…」。普通和工具新会话均支持最后一条 user 消息中的 `image_url` |
-| `thinking` / `reasoning_effort` | `disabled` 清除思考预算和强度，其他模式的正预算上限为 128000 |
+| `thinking` / `reasoning_effort` | `disabled`（含 `reasoning_effort:"none"`）清除思考预算和强度，其他模式的正预算上限为 128000；模型不支持关闭思考时静默忽略（见 5.9 思考参数兜底） |
 | tool / function | 折叠成「（工具返回：…）」；`tool_call_id` 命中挂起会话时改走 MCP 回填（见 5.10） |
 | `tools` / `functions` | 注册成内嵌 MCP server，由客户端执行，见 5.10 |
 | `tool_choice: "none"` | 仅字符串 `"none"` 关闭新会话的客户端工具，函数名为 `none` 的对象不受影响 |
@@ -570,6 +570,14 @@ client.chat.completions.create(model="auto", messages=[{"role":"user","content":
 引擎在上游拒绝、空响应等错误时会先发一条 synthetic assistant 通知（如
 `The model service rejected this request. …`）再跟 `is_error` 的 `result`；该通知不是模型正文，
 网关不把它当 `content` 下发（否则流式会先吐错误文案再报 `stream_interrupted`）。
+
+**思考参数兜底**：线上逐别名探测显示 `--thinking disabled` 会被部分模型的上游拒绝
+（`mmodel` MiniMax-M3.1-Flash、`mmodel_latest` MiniMax-M4、`gmodel_latest` GLM-5.4、`smodel` Sonus、`cmodel` Cantus：
+result `is_error=true`、`error_code=500`、`The model service rejected this request.`，0 次推理、0 credits）。
+网关对 `thinking=disabled`（或 `reasoning_effort:"none"`）的处理是**静默成功**：已知不支持的别名直接不下发
+`--thinking disabled`，按模型默认思考执行并返回正常 200；未列出的别名首次被上游拒绝时自动去掉思考参数
+重试一次（拒绝那次 0 credits）并记住该模型，对客户端透明（无错误帧、无错误文案）。
+`thinking=auto/adaptive/enabled` 与 `--thinking-budget` / `--reasoning-effort` 原样下发。
 
 **模型特殊 token 清洗**：MiniMax 模型在只读 `plan` 模式下偶尔把 chat template 的特殊 token
 与工具调用载荷当正文吐出（观测到 `]<]minimax[>[<tool_call>\n</mm:think>正文…`、
@@ -762,15 +770,14 @@ commit message 含 `[skip release]` 时分支推送跳过发版；tag 推送不�
   完整示例见 `deploy/ai-prod/Dockerfile` 与 `docker-compose.yml`。
 - 上游 `stkp-` 密钥的可用模型由 **Token Plan（Coding Plan）套餐**决定。未纳入套餐的模型返回
   `403 MODEL_NOT_IN_TOKEN_PLAN`，属于账号授权范围，与本服务无关。
-- **MiniMax 无法关闭思考**：引擎 `--thinking disabled` 对 MiniMax 模型（`mmodel` / `mmodel_latest`，
-  实测 MiniMax-M3.1-Flash 与 MiniMax-M4）会被上游拒绝（result `is_error=true`、`error_code=500`、
-  `The model service rejected this request`，0 credits）；非流式返回 502 `invalid_upstream_response`，
-  流式只返回流内错误帧 `stream_interrupted` + `[DONE]`。`--thinking auto` / `adaptive` / `enabled`
-  仍会思考（与默认基本等价），`--reasoning-effort low/medium/high/max` 可调思考长度
-  （M4 中位：low≈330 / 默认≈1100 / max≈1430 字符），`--thinking-budget` 只能粗调、不严格封顶思考长度，
-  `reasoning_effort=none` 网关不接受（400）。其他模型如 `gmodel`（GLM-5.3）`disabled` 正常（0 思考）。
-  因此 MiniMax 只能通过禁用工具时追加无工具声明（A/B 4/8 → 0/8）、`reasoning_effort=low` 减量
-  与网关侧清洗兜底，无法从请求参数层面关掉思考。
+- **部分模型无法关闭思考**：`--thinking disabled` 会被 `mmodel`（MiniMax-M3.1-Flash）、`mmodel_latest`（MiniMax-M4）、
+  `gmodel_latest`（GLM-5.4）、`smodel`（Sonus）、`cmodel`（Cantus）的上游拒绝
+  （`The model service rejected this request.`，0 credits）。网关已做静默兜底：对这些模型忽略 `disabled`/`none`
+  并按默认思考正常返回（不报错，见 5.9「思考参数兜底」）。`--thinking auto/adaptive/enabled` 对 MiniMax 与默认
+  基本等价；`--reasoning-effort low/medium/high/max` 可调思考长度（M4 中位：low≈330 / 默认≈1100 / max≈1430 字符）；
+  `--thinking-budget` 只能粗调、不严格封顶思考长度；`reasoning_effort=none` 等价于 `disabled`。
+  在真正支持 `disabled` 的模型（如 `gmodel` GLM-5.3）上仍为 0 思考。因此 MiniMax 的减思考手段是
+  禁用工具时追加无工具声明（A/B 4/8 → 0/8）、`reasoning_effort=low` 与网关侧清洗兜底。
   实测本项目当前密钥在 `/v1` 下**只有 `GLM-5.2` 可用**（78 个目录项中 77 个 403）；
   `/code` 走 SAT 通道，有 22 个模型可选。
 - `/v1/models` 返回的是平台全量目录，与「该密钥实际可调用」的集合不一致。

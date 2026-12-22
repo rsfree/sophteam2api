@@ -214,6 +214,10 @@ type toolSession struct {
 	prior                   engineMeta
 	pending                 int
 	seenMessages            map[string]bool
+	// base 是创建会话时的引擎请求；首轮被上游以「不支持思考参数」拒绝时用它去掉
+	// 思考参数重建一次会话（静默成功，见 thinking.go）。
+	base            code.Request
+	thinkingRetried bool
 }
 
 type toolPool struct {
@@ -343,6 +347,8 @@ type turnOutcome struct {
 	ToolUses int
 	// NoiseUnusable 表示本轮正文整段都是 MiniMax 工具调用泄漏、清洗后无可用内容。
 	NoiseUnusable bool
+	// Rejected 表示终态是上游拒绝请求（如模型不支持 --thinking disabled）。
+	Rejected bool
 }
 
 // driveTurn 读到引擎终态或一批待回填调用。会话锁覆盖整个读取过程。
@@ -432,6 +438,7 @@ func (ts *toolSession) driveTurn(ctx context.Context, onText func(string)) *turn
 					out.Calls = nil
 					out.Engine = ev.meta()
 					out.Refused = ev.Kind == "refused"
+					out.Rejected = ev.Kind == "error" && ev.Rejected
 					if ev.Kind == "error" {
 						out.Err = errEngine
 					}
@@ -471,6 +478,19 @@ func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, r
 
 func (s *Server) driveToolSession(w http.ResponseWriter, r *http.Request, req chatRequest, ts *toolSession, rec *reqlog.Entry) {
 	out := ts.driveTurn(r.Context(), nil)
+	// 上游拒绝思考参数（如 --thinking disabled 不被该模型支持）：去掉思考参数重建
+	// 一次会话静默重试，对客户端与普通成功响应一致（不报错、不泄漏错误文案）。
+	if out.Err == errEngine && out.Rejected && !ts.thinkingRetried && hasThinkingParams(ts.base) {
+		ts.thinkingRetried = true
+		s.markThinkingRejected(ts.alias)
+		log.Printf("[chat] model=%s thinking params rejected by upstream; retrying tools turn without thinking", ts.alias)
+		ts.sess.Close()
+		ts.base.Thinking, ts.base.ThinkingBudget, ts.base.ReasoningEffort = "", 0, ""
+		if sess, err := s.Code.RunSession(r.Context(), ts.base); err == nil {
+			ts.sess = sess
+			out = ts.driveTurn(r.Context(), nil)
+		}
+	}
 	window := s.usageWindow(ts.alias)
 	text, truncated := parseOutputLimits(&req).truncate(out.Text)
 	if out.Err != nil || out.Refused || len(out.Calls) == 0 {
