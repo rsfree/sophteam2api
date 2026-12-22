@@ -204,7 +204,6 @@ const VIEWS = {
   welfare:  { ttl: '福利中心', meta: '签到 · 每日任务 · 交互会话 · 邀请', action: '一键日常' },
   sessions: { ttl: '会话池', meta: 'Web 会话 · 探活 / 刷新 / 增长档案', action: '导入会话' },
   keys:     { ttl: '调用密钥', meta: '下游全局 key · 一把 key 用整池，池内轮换透明', action: '新建密钥' },
-  redirects: { ttl: '模型重定向', meta: '客户端模型名 → 上游 id · 保存即生效', action: '添加一行' },
   logs:     { ttl: '请求日志', meta: '三种调用方式 · /v1 号池 · /code 池 · /sat 直连', action: '刷新' },
   billing:  { ttl: '账单与用量', meta: '平台侧只读 · 余额与五维用量', action: '查询用量' },
   plan:     { ttl: '套餐', meta: 'Coding Plan · credits 与每日消耗', action: '刷新' },
@@ -241,7 +240,6 @@ async function loadView(v, force) {
     else if (v === 'welfare') await loadWelfare();
     else if (v === 'sessions') await loadSessions();
     else if (v === 'keys') await loadKeys();
-    else if (v === 'redirects') await loadRedirects();
     else if (v === 'logs') await loadLogs();
     else if (v === 'billing') await loadBilling(true);
     else if (v === 'plan') await loadPlan();
@@ -295,13 +293,21 @@ function accMatch(a) {
 }
 
 async function loadAccounts() {
-  const [o, list] = await Promise.all([api('/overview', { quiet: true }), api('/accounts', { quiet: true })]);
+  const [o, list, rd] = await Promise.all([
+    api('/overview', { quiet: true }), api('/accounts', { quiet: true }),
+    api('/redirects', { quiet: true }).catch(() => null),
+  ]);
   overview = o;
   accounts = list.accounts || [];
   renderAccStats();
   renderAccChips();
   renderAccTable();
   renderMatrix();
+  // 模型重定向与模型授权矩阵同页（账号池）；/redirects 失败不拖垮账号池渲染。
+  redirectsData = rd || null;
+  redirectRows = ((rd && rd.redirects) || []).map(r => ({ from: (r && r.from) || '', to: (r && r.to) || '' }));
+  rdDirty = false;
+  renderRedirects();
   $('accHint').textContent = '策略 ' + (o.stats ? o.stats.strategy : '-') + ' · 改动即时落盘';
   const sel = $('strategySel');
   if (sel && o.stats) sel.value = o.stats.strategy;
@@ -1924,7 +1930,6 @@ function renderLogTable() {
 function topAction() {
   if (view === 'accounts') openAddAccount();
   else if (view === 'keys') openCreateKey();
-  else if (view === 'redirects') addRedirectRow();
   else if (view === 'logs') loadLogs();
   else if (view === 'welfare') wfDaily();
   else if (view === 'sessions') { $('ssText').focus(); $('ssText').scrollIntoView({ block: 'center' }); }
