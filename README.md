@@ -107,6 +107,7 @@ print(client.chat.completions.create(
 | POST | `/panel/api/onboard` | 一键接入：手机号/登录态 → 组织 → 项目 → 明文密钥 → 入池（见 §4.1） |
 | GET/POST | `/panel/api/keys` | 调用密钥列表 / 新建（明文只返回一次） |
 | PATCH/DELETE | `/panel/api/keys/{id}` | 启停 / 吊销（立即生效） |
+| GET/PUT | `/panel/api/redirects` | `/v1` 模型重定向列表 / 整体保存（GET 附带旧别名与上游模型 id 下拉；保存即生效） |
 | GET/POST | `/panel/api/sms/summary`、`/sms/rent`、`/sms/code`、`/sms/release`、`/sms/blacklist` | 接码平台（豪猪）代理：余额 / 取号 / 收码（202=pending）/ 释放 / 拉黑 |
 
 鉴权头两种都接受：`Authorization: Bearer <LOCAL_KEY>` 或 `x-api-key: <LOCAL_KEY>`。
@@ -137,7 +138,7 @@ internal/panel/
 ```
 
 **壳层**：左侧 208px 导航（运营 / 观测 / 工具三组）+ 固定顶栏（标题、副标题、主题、刷新、当前视图主操作）+ 内容区。
-九个视图：账号池、**调用密钥**、福利中心、会话池、请求日志、账单与用量、套餐、SAT 通道、SophCode。
+十个视图：账号池、**调用密钥**、**模型重定向**、福利中心、会话池、请求日志、账单与用量、套餐、SAT 通道、SophCode。
 
 **调用密钥**（`#keys`）：给不同调用方各发一把全局 key，只存 sha256，可单独启停/吊销，
 调用 `/v1`（以及开启 `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` 后的 `/code/v1`）时使用；
@@ -297,6 +298,7 @@ code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, sa
 | `SOPHTEAM_MODEL_BLOCK_TTL` | `86400` | 模型未开通的跳过时长（秒） |
 | `SOPHTEAM_MODEL_ALLOWLIST` | 空 | 仅放行这些模型，空 = 全部透传 |
 | `SOPHTEAM_MODEL_ALIASES` | 空 | 别名映射，`gmodel=GLM-5.3,fast=GLM-5.2`；非法条目自动丢弃 |
+| `SOPHTEAM_REDIRECTS_FILE` | `data/redirects.json` | 面板「模型重定向」落盘位置（JSON，0600）；保存即生效，同名时覆盖静态别名 |
 | `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | 启用后允许本地和面板调用身份使用 `/code/v1`，不授予 Code 管理权限 |
 | `SOPHTEAM_CODE_MODEL` | `auto` | 新请求省略 `model` 时使用，支持模型显示名和引擎别名 |
 | `SOPHTEAM_CODE_WORKDIR` | 进程工作目录 | 新请求未指定目录头时使用（管理员配置，不受客户端目录头约束） |
@@ -345,6 +347,20 @@ code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, sa
 **别名**：配 `SOPHTEAM_MODEL_ALIASES` 后，别名会作为虚拟模型出现在列表里（带 `_alias_of`），
 请求里的 `model` 会在转发前换成真实模型名——选号、白名单校验、上游请求都用真名。
 写坏的条目（缺 `=`、空键值）自动丢弃，不会让整份配置失效。
+
+**模型重定向（面板，热更新）**：面板「模型重定向」页维护一组 `客户端模型名 → 上游模型 id`
+（`GET/PUT /panel/api/redirects`），保存在 `SOPHTEAM_REDIRECTS_FILE`（默认 `data/redirects.json`，
+0600），**保存后下一个 `/v1` 请求立即生效，不需要重启**：
+
+- 左边是客户端调用时写的名字，右边是上游 `/v1` 接受的真实 id；右侧输入框带上游模型目录下拉
+  （从号池取一个账号实时拉 `/v1/models`，失败不影响保存，可手填）；
+- 重定向名作为虚拟模型出现在 `/v1/models`（带 `_alias_of` 与按目标计算的 `_status`）；
+  若重定向名与上游真实模型同名，虚拟条目接管该 id，上游原条目不再重复输出；
+- 旧 `SOPHTEAM_MODEL_ALIASES` 仍生效；两边同名时**以面板重定向为准**；
+- 校验（不通过整次保存被拒，旧规则保持不变）：左右必填、不含空白字符、左边不重复、
+  左右不同、不允许链式/环状（右边不能再是另一条规则的左边，须直接填最终上游 id）、最多 500 条；
+- 白名单 `SOPHTEAM_MODEL_ALLOWLIST` 非空时，重定向目标必须在白名单内：保存时 400 拒绝，
+  请求时也会按真名再校验一次（白名单外 403）。
 
 ## 5.5 福利中心
 

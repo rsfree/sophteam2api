@@ -204,6 +204,7 @@ const VIEWS = {
   welfare:  { ttl: '福利中心', meta: '签到 · 每日任务 · 交互会话 · 邀请', action: '一键日常' },
   sessions: { ttl: '会话池', meta: 'Web 会话 · 探活 / 刷新 / 增长档案', action: '导入会话' },
   keys:     { ttl: '调用密钥', meta: '下游全局 key · 一把 key 用整池，池内轮换透明', action: '新建密钥' },
+  redirects: { ttl: '模型重定向', meta: '客户端模型名 → 上游 id · 保存即生效', action: '添加一行' },
   logs:     { ttl: '请求日志', meta: '三种调用方式 · /v1 号池 · /code 池 · /sat 直连', action: '刷新' },
   billing:  { ttl: '账单与用量', meta: '平台侧只读 · 余额与五维用量', action: '查询用量' },
   plan:     { ttl: '套餐', meta: 'Coding Plan · credits 与每日消耗', action: '刷新' },
@@ -240,6 +241,7 @@ async function loadView(v, force) {
     else if (v === 'welfare') await loadWelfare();
     else if (v === 'sessions') await loadSessions();
     else if (v === 'keys') await loadKeys();
+    else if (v === 'redirects') await loadRedirects();
     else if (v === 'logs') await loadLogs();
     else if (v === 'billing') await loadBilling(true);
     else if (v === 'plan') await loadPlan();
@@ -1690,6 +1692,116 @@ function showNewKey(token) {
   const out = $('ckOut'); if (out) setTimeout(() => out.select(), 60);
 }
 
+/* ── 模型重定向（/v1 客户端模型名 → 上游 id） ─────────────────────── */
+let redirectsData = null;
+let redirectRows = [];
+let rdDirty = false;
+
+async function loadRedirects() {
+  redirectsData = await api('/redirects', { quiet: true });
+  redirectRows = ((redirectsData && redirectsData.redirects) || [])
+    .map(r => ({ from: (r && r.from) || '', to: (r && r.to) || '' }));
+  rdDirty = false;
+  renderRedirects();
+}
+
+function updateRdNote() {
+  const saved = ((redirectsData && redirectsData.redirects) || []).length;
+  let txt = saved + ' 条 · 已生效';
+  if (rdDirty) txt += ' · 未保存';
+  $('rdNote').textContent = txt;
+}
+
+function renderRedirects() {
+  const models = (redirectsData && redirectsData.models) || [];
+  $('rdModelList').innerHTML = models.map(id => `<option value="${esc(id)}"></option>`).join('');
+  updateRdNote();
+  renderRedirectRows();
+
+  const aliases = (redirectsData && redirectsData.aliases) || {};
+  const keys = Object.keys(aliases).sort();
+  const abox = $('rdAliases');
+  if (keys.length) {
+    abox.hidden = false;
+    abox.innerHTML = '环境变量旧别名（SOPHTEAM_MODEL_ALIASES，只读，仍生效；同名时以上面重定向为准）：' +
+      keys.map(k => `<span class="chip static"><b>${esc(k)}</b> → ${esc(aliases[k])}</span>`).join(' ');
+  } else {
+    abox.hidden = true;
+    abox.innerHTML = '';
+  }
+  const err = redirectsData && redirectsData.models_error;
+  const ebox = $('rdModelsErr');
+  if (ebox) ebox.textContent = err ? '（上游模型列表获取失败：' + err + '，可手填右侧 id）' : '';
+}
+
+function renderRedirectRows(focusLast) {
+  const box = $('rdRows');
+  if (!box) return;
+  if (!redirectRows.length) {
+    box.innerHTML = '<div class="pad"><div class="sub">还没有重定向规则；点右上「+ 添加一行」开始。</div></div>';
+    return;
+  }
+  box.innerHTML = '<div class="pad">' + redirectRows.map((r, i) => `
+    <div class="rd-row" data-i="${i}">
+      <input class="rd-from" placeholder="客户端调用的名字，如 glm-5-4" value="${esc(r.from)}" spellcheck="false" autocomplete="off" aria-label="客户端模型名">
+      <span class="rd-arrow">→</span>
+      <input class="rd-to" list="rdModelList" placeholder="上游 id，如 GLM-5.4（可从下拉选）" value="${esc(r.to)}" spellcheck="false" autocomplete="off" aria-label="上游模型 id">
+      <button class="xs danger rd-del" type="button" title="删除这一行" aria-label="删除这一行">×</button>
+    </div>`).join('') + '</div>';
+  box.querySelectorAll('.rd-row').forEach(row => {
+    const i = Number(row.dataset.i);
+    const from = row.querySelector('.rd-from'), to = row.querySelector('.rd-to');
+    const onKey = e => { if (e.key === 'Enter') { e.preventDefault(); saveRedirects(); } };
+    from.oninput = () => { redirectRows[i].from = from.value; rdDirty = true; updateRdNote(); };
+    to.oninput = () => { redirectRows[i].to = to.value; rdDirty = true; updateRdNote(); };
+    from.onkeydown = onKey;
+    to.onkeydown = onKey;
+    row.querySelector('.rd-del').onclick = () => {
+      redirectRows.splice(i, 1);
+      rdDirty = true;
+      renderRedirectRows();
+      updateRdNote();
+    };
+  });
+  if (focusLast) {
+    const last = box.querySelector('.rd-row:last-child .rd-from');
+    if (last) last.focus();
+  }
+}
+
+function addRedirectRow() {
+  redirectRows.push({ from: '', to: '' });
+  rdDirty = true;
+  renderRedirectRows(true);
+  updateRdNote();
+  const rows = $('rdRows').querySelectorAll('.rd-row');
+  if (rows.length) rows[rows.length - 1].scrollIntoView({ block: 'nearest' });
+}
+
+async function saveRedirects() {
+  const rows = redirectRows
+    .map(r => ({ from: String(r.from || '').trim(), to: String(r.to || '').trim() }))
+    .filter(r => r.from || r.to);
+  for (let i = 0; i < rows.length; i++) {
+    if (!rows[i].from || !rows[i].to) {
+      toast('第 ' + (i + 1) + ' 行：左边和右边都必须填写', 'err');
+      return;
+    }
+  }
+  const btn = $('rdSave');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/redirects', { method: 'PUT', body: JSON.stringify({ redirects: rows }) });
+    toast('重定向已保存（' + (r.count || 0) + ' 条），立即生效', 'ok');
+    await loadRedirects();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || '保存失败', 'err');
+  } finally {
+    const b = $('rdSave');
+    if (b) b.disabled = false;
+  }
+}
+
 /* ── 请求日志（三种调用方式 = 三个池） ───────────────────────────── */
 let logsData = null;
 let logsChannel = 'all';
@@ -1812,6 +1924,7 @@ function renderLogTable() {
 function topAction() {
   if (view === 'accounts') openAddAccount();
   else if (view === 'keys') openCreateKey();
+  else if (view === 'redirects') addRedirectRow();
   else if (view === 'logs') loadLogs();
   else if (view === 'welfare') wfDaily();
   else if (view === 'sessions') { $('ssText').focus(); $('ssText').scrollIntoView({ block: 'center' }); }
@@ -1857,6 +1970,8 @@ function bind() {
   $('cpModelsReload').onclick = () => loadCodePoolModels(true);
   $('ckNew').onclick = openCreateKey;
   $('ckRefresh').onclick = () => loadKeys().catch(() => {});
+  $('rdAdd').onclick = addRedirectRow;
+  $('rdSave').onclick = saveRedirects;
   $('lgQ').oninput = e => { logsQ = e.target.value.trim(); renderLogTable(); };
   $('lgErrs').onchange = e => { logsErrs = e.target.checked; loadLogs().catch(() => {}); };
 

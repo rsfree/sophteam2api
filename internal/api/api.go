@@ -14,6 +14,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/codepool"
+	"github.com/rsfree/sophteam2api/internal/modelredirect"
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
@@ -50,6 +51,12 @@ type Server struct {
 	Chat ChatPolicy
 	// Keys 面板新建的下游调用密钥；nil = 未启用。
 	Keys *clientkeys.Store
+	// Redirects 面板维护的 /v1 模型重定向规则；nil = 未启用。
+	Redirects *modelredirect.Store
+	// Aliases 环境变量旧别名（只读，面板展示 + 冲突提示用）。
+	Aliases map[string]string
+	// Allowlist 与 /v1 共用的模型白名单（下拉过滤 + 重定向目标校验）。
+	Allowlist map[string]bool
 	// SMS 接码平台客户端（豪猪）；nil 或未配置时 sms 接口返回 503。
 	SMS *sms.Client
 	// CodePool 多账号 Code 池（/code 与 /code/v1 的 SAT 来源）。
@@ -97,6 +104,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerCode(mux, p)
 		s.registerOnboard(mux, p)
 		s.registerKeys(mux, p)
+		s.registerRedirects(mux, p)
 		s.registerSMS(mux, p)
 	}
 }

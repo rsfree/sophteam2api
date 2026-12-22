@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/modelredirect"
 	"github.com/rsfree/sophteam2api/internal/pool"
 )
 
@@ -301,5 +302,117 @@ func TestCacheDisabledByDefault(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("TTL=0 应完全不缓存，上游调用 %d 次", calls)
+	}
+}
+
+// ── 模型重定向（面板热更新） ──────────────
+
+// 重定向立即改写转发给上游的 model；同名时覆盖静态别名，未同名的旧别名仍生效。
+func TestRedirectRewritesAndOverridesAliases(t *testing.T) {
+	var gotModels []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotModels = append(gotModels, parseModel(body))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer up.Close()
+
+	h := newProxyForTest(t, up.URL)
+	h.Aliases = map[string]string{"fast": "GLM-5.2", "gmodel": "GLM-5.3"}
+	rd := modelredirect.New("")
+	if _, err := rd.Replace([]modelredirect.Rule{
+		{From: "fast", To: "Qwen4-Max"},  // 覆盖旧别名
+		{From: "glm-5-4", To: "GLM-5.4"}, // 新增重定向
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.Redirects = rd
+
+	for _, model := range []string{"fast", "glm-5-4", "gmodel", "GLM-5.2"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"`+model+`"}`))
+		h.ServeV1(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, body=%s", model, rec.Code, rec.Body.String())
+		}
+	}
+	want := []string{"Qwen4-Max", "GLM-5.4", "GLM-5.3", "GLM-5.2"}
+	if len(gotModels) != len(want) {
+		t.Fatalf("上游收到 %v，期望 %v", gotModels, want)
+	}
+	for i := range want {
+		if gotModels[i] != want[i] {
+			t.Fatalf("第 %d 个上游 model = %q，期望 %q（全部 %v）", i+1, gotModels[i], want[i], gotModels)
+		}
+	}
+
+	// 热更新：保存后下一个请求立即生效（不需要重建 Handler）。
+	if _, err := rd.Replace([]modelredirect.Rule{{From: "glm-5-4", To: "GLM-5.3"}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeV1(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5-4"}`)))
+	if got := gotModels[len(gotModels)-1]; got != "GLM-5.3" {
+		t.Fatalf("热更新后上游 model = %q，期望 GLM-5.3", got)
+	}
+}
+
+// /v1/models 必须包含面板重定向名，且被接管的上游 id 不能重复出现。
+func TestServeModelsIncludesRedirectsWithoutDuplicates(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"GLM-5.2","object":"model"},{"id":"Kimi-K3","object":"model"},{"id":"Qwen4-Max","object":"model"}]}`)
+	}))
+	defer up.Close()
+
+	h := newProxyForTest(t, up.URL)
+	h.Aliases = map[string]string{"fast": "GLM-5.2"}
+	rd := modelredirect.New("")
+	if _, err := rd.Replace([]modelredirect.Rule{
+		{From: "fast", To: "Qwen4-Max"},  // 覆盖旧别名
+		{From: "Kimi-K3", To: "GLM-5.2"}, // 与真实模型同名：虚拟条目接管，不重复
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.Redirects = rd
+	h.Pool.All()[0].ModelOK["Qwen4-Max"] = time.Now()
+
+	rec := httptest.NewRecorder()
+	h.ServeModels(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var doc struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	count := map[string]int{}
+	byID := map[string]map[string]any{}
+	for _, m := range doc.Data {
+		id, _ := m["id"].(string)
+		count[id]++
+		byID[id] = m
+	}
+	for id, n := range count {
+		if n != 1 {
+			t.Fatalf("/v1/models 中 id %q 出现 %d 次（应唯一）", id, n)
+		}
+	}
+	if byID["GLM-5.2"] == nil || byID["Qwen4-Max"] == nil {
+		t.Fatalf("真实模型缺失: %v", count)
+	}
+	if m := byID["fast"]; m == nil || m["_alias_of"] != "Qwen4-Max" {
+		t.Fatalf("fast 重定向条目异常: %v", m)
+	}
+	if m := byID["Kimi-K3"]; m == nil || m["_alias_of"] != "GLM-5.2" || m["owned_by"] != "sophteam" {
+		t.Fatalf("Kimi-K3 应由重定向虚拟条目接管: %v", m)
+	}
+	// 旧别名 gmodel 不在本测试配置里；这里验证重定向目标状态随目标计算。
+	if m := byID["fast"]; m["_status"] != "available" {
+		t.Fatalf("fast 的 _status = %v，期望 available", m["_status"])
 	}
 }

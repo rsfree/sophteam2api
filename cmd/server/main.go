@@ -22,6 +22,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/codepool"
+	"github.com/rsfree/sophteam2api/internal/modelredirect"
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/platform"
 	"github.com/rsfree/sophteam2api/internal/pool"
@@ -50,10 +51,12 @@ type config struct {
 	Allowlist    map[string]bool
 	// Aliases 别名 → 上游真实模型名，来自 SOPHTEAM_MODEL_ALIASES。
 	Aliases map[string]string
-	Host    string
-	Port    int
-	Timeout time.Duration
-	PoolCfg pool.Config
+	// RedirectsFile 面板维护的模型重定向落盘位置（JSON，0600）。
+	RedirectsFile string
+	Host          string
+	Port          int
+	Timeout       time.Duration
+	PoolCfg       pool.Config
 
 	// 福利中心
 	SessionToken    string
@@ -150,9 +153,17 @@ func main() {
 		log.Printf("[keys] 读取调用密钥失败: %v", err)
 	}
 
+	// 模型重定向（面板维护的 /v1 客户端模型名 → 上游 id）：JSON 落盘，保存即生效。
+	redirects := modelredirect.New(cfg.RedirectsFile)
+	if err := redirects.Load(); err != nil {
+		// 文件损坏不阻断启动：按空表运行，面板重新保存即可覆盖修复。
+		log.Printf("[redirects] 读取模型重定向失败（按空表启动）: %v", err)
+	}
+
 	handler := proxy.New(p, cfg.Upstream, cfg.LocalKey, cfg.Allowlist, cfg.MaxRetry, cfg.Timeout)
 	handler.Keys = keyStore
 	handler.Aliases = cfg.Aliases
+	handler.Redirects = redirects
 	handler.SanitizeErrors = strings.EqualFold(envOr("SOPHTEAM_ERROR_FORMAT", "legacy"), "openai")
 	reqLog := reqlog.New(envInt("SOPHTEAM_REQLOG_SIZE", 2000))
 	handler.ReqLog = reqLog
@@ -265,6 +276,9 @@ func main() {
 		Onboard:    onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
 		ReqLog:     reqLog,
 		Keys:       keyStore,
+		Redirects:  redirects,
+		Aliases:    cfg.Aliases,
+		Allowlist:  cfg.Allowlist,
 		SMS: sms.New(sms.Config{
 			Base: cfg.SMSBase, User: cfg.SMSUser, Pass: cfg.SMSPass, SID: cfg.SMSSID, Logf: log.Printf,
 		}),
@@ -371,20 +385,21 @@ func main() {
 
 func loadConfig() config {
 	c := config{
-		Upstream:     upstream.Normalize(envOr("SOPHTEAM_UPSTREAM", upstream.Default)),
-		PlatformBase: upstream.Normalize(envOr("SOPHTEAM_PLATFORM_BASE", welfare.DefaultBase)),
-		APIKeys:      envOr("SOPHTEAM_API_KEYS", ""),
-		LocalKey:     envOr("SOPHTEAM_LOCAL_KEY", ""),
-		AdminKey:     envOr("SOPHTEAM_ADMIN_KEY", ""),
-		StateFile:    envOr("SOPHTEAM_STATE_FILE", "data/pool.json"),
-		Strategy:     envOr("SOPHTEAM_STRATEGY", pool.WeightedRandom),
-		MaxRetry:     envInt("SOPHTEAM_MAX_RETRY", 3),
-		MaxInFlight:  envInt("SOPHTEAM_MAX_IN_FLIGHT", 8),
-		Host:         envOr("SOPHTEAM_HOST", "127.0.0.1"),
-		Port:         envInt("SOPHTEAM_PORT", 8788),
-		Timeout:      time.Duration(envInt("SOPHTEAM_TIMEOUT", 600)) * time.Second,
-		Allowlist:    envSet("SOPHTEAM_MODEL_ALLOWLIST"),
-		Aliases:      proxy.ParseAliases(os.Getenv("SOPHTEAM_MODEL_ALIASES")),
+		Upstream:      upstream.Normalize(envOr("SOPHTEAM_UPSTREAM", upstream.Default)),
+		PlatformBase:  upstream.Normalize(envOr("SOPHTEAM_PLATFORM_BASE", welfare.DefaultBase)),
+		APIKeys:       envOr("SOPHTEAM_API_KEYS", ""),
+		LocalKey:      envOr("SOPHTEAM_LOCAL_KEY", ""),
+		AdminKey:      envOr("SOPHTEAM_ADMIN_KEY", ""),
+		StateFile:     envOr("SOPHTEAM_STATE_FILE", "data/pool.json"),
+		Strategy:      envOr("SOPHTEAM_STRATEGY", pool.WeightedRandom),
+		MaxRetry:      envInt("SOPHTEAM_MAX_RETRY", 3),
+		MaxInFlight:   envInt("SOPHTEAM_MAX_IN_FLIGHT", 8),
+		Host:          envOr("SOPHTEAM_HOST", "127.0.0.1"),
+		Port:          envInt("SOPHTEAM_PORT", 8788),
+		Timeout:       time.Duration(envInt("SOPHTEAM_TIMEOUT", 600)) * time.Second,
+		Allowlist:     envSet("SOPHTEAM_MODEL_ALLOWLIST"),
+		Aliases:       proxy.ParseAliases(os.Getenv("SOPHTEAM_MODEL_ALIASES")),
+		RedirectsFile: envOr("SOPHTEAM_REDIRECTS_FILE", "data/redirects.json"),
 
 		SessionToken:    envOr("SOPHTEAM_SESSION_TOKEN", ""),
 		RefreshToken:    envOr("SOPHTEAM_REFRESH_TOKEN", ""),

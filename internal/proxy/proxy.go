@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
+	"github.com/rsfree/sophteam2api/internal/modelredirect"
 	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/upstream"
@@ -29,6 +30,9 @@ type Handler struct {
 	// Aliases 别名 → 上游真实模型名。别名让客户端可以用简短稳定的名字，
 	// 也让「换套餐/换模型」不必改客户端代码。
 	Aliases map[string]string
+	// Redirects 面板维护的模型重定向（客户端名 → 上游 id）；nil = 未启用。
+	// 与 Aliases 同名时 Redirects 优先（见 effectiveAliases）。
+	Redirects *modelredirect.Store
 	// SanitizeErrors 为真时把上游错误体收敛成四键信封；默认透传。
 	SanitizeErrors bool
 	// ReqLog 请求级明细；nil = 不记录。
@@ -141,6 +145,7 @@ func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	effAliases := h.effectiveAliases()
 	var doc map[string]any
 	if err := json.Unmarshal(payload, &doc); err == nil {
 		if data, ok := doc["data"].([]any); ok {
@@ -154,6 +159,10 @@ func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 				if h.Allowlist != nil && !h.Allowlist[id] {
 					continue
 				}
+				// 该 id 已被别名/重定向接管：下方统一以虚拟模型条目输出，避免同一 id 出现两条。
+				if _, shadowed := effAliases[id]; shadowed {
+					continue
+				}
 				// 逐条标注实测状态。上游目录是平台全量（实测 78 个），而密钥套餐
 				// 往往只覆盖其中一两个；不标注的话客户端只能拿 403 去逐个试错。
 				m["_status"] = h.Pool.ModelStatus(id)
@@ -161,11 +170,11 @@ func (h *Handler) ServeModels(w http.ResponseWriter, r *http.Request) {
 			}
 			doc["data"] = filtered
 		}
-		// 别名以虚拟模型的形式追加，让客户端能像发现普通模型一样发现它们。
-		if len(h.Aliases) > 0 {
+		// 别名与面板重定向以虚拟模型的形式追加，让客户端能像发现普通模型一样发现它们。
+		if len(effAliases) > 0 {
 			data, _ := doc["data"].([]any)
-			for _, alias := range sortedKeys(h.Aliases) {
-				target := h.Aliases[alias]
+			for _, alias := range sortedKeys(effAliases) {
+				target := effAliases[alias]
 				data = append(data, map[string]any{
 					"id":        alias,
 					"object":    "model",
@@ -209,8 +218,8 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "读取请求体失败", "bad_request")
 		return
 	}
-	// 别名先解析成上游真实模型名：选号、白名单校验、上游请求都要用真名。
-	body, model := rewriteModel(body, h.Aliases)
+	// 别名/面板重定向先解析成上游真实模型名：选号、白名单校验、上游请求都要用真名。
+	body, model := rewriteModel(body, h.effectiveAliases())
 	if model != "" && h.Allowlist != nil && !h.Allowlist[model] {
 		rec.Model, rec.Status = model, http.StatusForbidden
 		rec.Error = "model_not_allowed"
@@ -495,6 +504,22 @@ func writeSanitizedError(w http.ResponseWriter, status int) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{"message": msg, "type": typ, "code": code, "param": nil},
 	})
+}
+
+// effectiveAliases 合并静态别名与面板重定向，重定向同名时覆盖别名。
+// 每次请求取一次快照，面板保存后下一个请求即生效。
+func (h *Handler) effectiveAliases() map[string]string {
+	if h.Redirects == nil || h.Redirects.Len() == 0 {
+		return h.Aliases
+	}
+	out := make(map[string]string, len(h.Aliases)+h.Redirects.Len())
+	for k, v := range h.Aliases {
+		out[k] = v
+	}
+	for _, r := range h.Redirects.List() {
+		out[r.From] = r.To
+	}
+	return out
 }
 
 // ParseAliases 解析 "gmodel=GLM-5.3,fast=GLM-5.2" 形式的别名配置。

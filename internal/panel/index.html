@@ -196,6 +196,20 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
 .matrix .chip { font-size: 12px; }
 .matrix .chip b { color: var(--accent); font-weight: 600; }
 
+/* ── 模型重定向（客户端名 → 上游 id） ─────────────────────────────── */
+.rd-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr) 34px;
+  gap: 8px; align-items: center; margin-bottom: 8px;
+}
+.rd-row:last-child { margin-bottom: 0; }
+.rd-row .rd-arrow { color: var(--ink-3); text-align: center; font-family: var(--mono); }
+.rd-row input { font-family: var(--mono); font-size: 12.5px; padding: 6px 10px; }
+.rd-row .rd-del { padding: 5px 0; width: 34px; text-align: center; line-height: 1.2; }
+@media (max-width: 640px) {
+  .rd-row { grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr) 30px; gap: 5px; }
+  .rd-row input { font-size: 12px; padding: 6px 8px; }
+}
+
 /* ── 任务行（福利中心）────────────────────────────────────────────── */
 .taskrow {
   display: grid; grid-template-columns: minmax(180px, 1fr) minmax(120px, 220px) 64px 96px;
@@ -287,6 +301,9 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
       <li class="nav-i"><a href="#keys" data-view="keys">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="10.5" r="2.4"/><path d="M7.4 8.6l4.4-4.4M10.2 5.8l1.6 1.6M11.6 4.4l1.6 1.6"/></svg>
         调用密钥</a></li>
+      <li class="nav-i"><a href="#redirects" data-view="redirects">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5.5h11M10.5 3l2.5 2.5-2.5 2.5M14 10.5H3M5.5 8L3 10.5 5.5 13"/></svg>
+        模型重定向</a></li>
       <li class="nav-h">观测</li>
       <li class="nav-i"><a href="#logs" data-view="logs">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 3.4h11.2M2.4 6.5h11.2M2.4 9.6h7.2M2.4 12.7h5"/></svg>
@@ -498,6 +515,25 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
       </div>
     </section>
 
+    <!-- ── 模型重定向（客户端模型名 → 上游 id） ─────────────────── -->
+    <section class="view" id="view-redirects" hidden>
+      <div class="box">
+        <header>
+          <h3>模型重定向 <span class="hint">客户端用左边名字调用 → 自动改写成右边上游 id；保存即生效</span></h3>
+          <div class="grow"></div>
+          <span class="note" id="rdNote">-</span>
+          <button class="xs" id="rdAdd">+ 添加一行</button>
+          <button class="xs primary" id="rdSave">保存重定向</button>
+        </header>
+        <div id="rdRows"></div>
+        <div class="pad tight sub" id="rdHint" style="border-top:1px solid var(--line-soft)">
+          右侧填上游模型 id（可从下拉选，也可手填）：左边填客户端习惯调用的名字（如 glm-5-4），右边填上游 id（如 GLM-5.4）。
+          重定向名会出现在 /v1/models 供客户端发现；旧 aliases 仍生效，冲突时以这里为准；不在 SOPHTEAM_MODEL_ALLOWLIST 白名单内的目标会被拒绝。按回车可直接保存。<span id="rdModelsErr"></span>
+        </div>
+        <div class="pad tight sub" id="rdAliases" style="border-top:1px solid var(--line-soft)" hidden></div>
+      </div>
+    </section>
+
     <!-- ── 请求日志（三种调用方式 = 三个池） ─────────────────────── -->
     <section class="view" id="view-logs" hidden>
       <div class="stats s3" id="lgPools"></div>
@@ -679,6 +715,8 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
     </section>
   </div>
 </div>
+
+<datalist id="rdModelList"></datalist>
 
 <div id="toasts"></div>
 
