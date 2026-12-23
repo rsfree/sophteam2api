@@ -18,7 +18,9 @@ package api
 //   - 只有请求是上次消息列表的严格延续（追加 [user] 或 [assistant, user]）才复用；
 //   - 截断（max_tokens/stop 命中）、出错、客户端断开的轮次不保留会话；
 //   - 空闲超过 TTL 或超过容量上限的会话由后台回收并 Close（杀进程）；
-//   - 带思考参数的请求仍走原 one-shot 路径，保留「上游拒绝→静默重试」语义。
+//   - 带思考参数（thinking / reasoning_effort / budget）的请求同样进入会话池，
+//     参数并入会话签名；若上游拒绝该思考参数（仅在首轮可能出现），丢弃拒绝
+//     终态、关闭旧会话、去掉思考参数重建一次并静默重试（见 sessionThinkingFallback）。
 
 import (
 	"context"
@@ -26,6 +28,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -455,4 +458,96 @@ func (s *Server) finishChatSession(cs *chatSession, keep bool, rawCredits float6
 		cs.sess.Close()
 	}
 	cs.mu.Unlock()
+}
+
+// chatSessionTurn 持有一次 HTTP 请求绑定的会话，允许「上游拒绝思考参数」时在
+// 重试后原子换成去掉思考参数的新会话，供 chatCompletions 的 defer 收尾读取。
+type chatSessionTurn struct {
+	mu     sync.Mutex
+	cs     *chatSession
+	hashes []string
+	req    code.Request
+}
+
+func (t *chatSessionTurn) set(cs *chatSession, hashes []string, req code.Request) {
+	t.mu.Lock()
+	t.cs, t.hashes, t.req = cs, hashes, req
+	t.mu.Unlock()
+}
+
+func (t *chatSessionTurn) get() (*chatSession, []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cs, t.hashes
+}
+
+func (t *chatSessionTurn) request() code.Request {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.req
+}
+
+// sessionThinkingFallback 包装会话事件流：若带思考参数的会话被上游整单拒绝
+// （result is_error + 「The model service rejected this request.」，引擎拒绝前只会
+// 发一条 synthetic 错误通知，parseEngine 已抑制），则丢弃该终态、关闭旧会话、
+// 记住该模型不支持该思考参数、去掉思考参数重建会话并透明重试一次。
+//
+// 重试成功后 turn 指向新会话与新哈希，后续续聊照常入池。
+func (s *Server) sessionThinkingFallback(ctx context.Context, pool *chatSessionPool, owner [sha256.Size]byte, alias, workdir string, msgs []chatMessage, turn *chatSessionTurn, firstEvents <-chan []byte, firstErrs <-chan error) (<-chan []byte, <-chan error) {
+	out := make(chan []byte, 64)
+	outErr := make(chan error, 1)
+	go func() {
+		defer close(out)
+		events, errs := firstEvents, firstErrs
+		retried := false
+		for {
+			rejected := false
+			for line := range events {
+				if !retried && isRejectedStreamLine(line) {
+					rejected = true
+					break
+				}
+				select {
+				case out <- line:
+				case <-ctx.Done():
+					// 客户端断开：排空旧流，避免引擎输出协程阻塞。
+					for range events {
+					}
+					<-errs
+					outErr <- ctx.Err()
+					return
+				}
+			}
+			if rejected {
+				for range events {
+				}
+			}
+			err := <-errs
+			if rejected && !retried {
+				retried = true
+				s.markThinkingRejected(alias)
+				log.Printf("[chat] model=%s thinking params rejected by upstream; retrying without thinking", alias)
+				if old, _ := turn.get(); old != nil {
+					pool.remove(old)
+					old.sess.Close()
+					old.mu.Unlock()
+				}
+				cur := turn.request()
+				cur.Thinking, cur.ThinkingBudget, cur.ReasoningEffort = "", 0, ""
+				hashes := chatSessionHashes(owner, alias, workdir, cur, msgs)
+				cs2, ev2, er2, serr := s.openChatSession(ctx, pool, owner, alias, workdir, cur, msgs, hashes)
+				if serr != nil {
+					turn.set(nil, nil, cur)
+					outErr <- serr
+					return
+				}
+				turn.set(cs2, hashes, cur)
+				events, errs = ev2, er2
+				continue
+			}
+			outErr <- err
+			return
+		}
+	}()
+	return out, outErr
 }

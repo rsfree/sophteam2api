@@ -1922,7 +1922,7 @@ function renderLogTable() {
     const cacheRate = cached && e.prompt_tokens ? Math.round(cached / e.prompt_tokens * 100) : 0;
     const cacheCell = cached
       ? `<span title="缓存命中 ${fmt(cached)} / 输入 ${fmt(e.prompt_tokens || 0)} tokens">${fmt(cached)}<span class="sub"> (${cacheRate}%)</span></span>`
-      : '-';
+      : (e.prompt_tokens ? '<span class="sub" title="本轮未命中缓存（新会话首轮或历史前缀不可复用）">0</span>' : '-');
     return `<tr>
       <td class="mono" style="font-size:11.5px;white-space:nowrap">${esc(fmtTime(e.at))}</td>
       <td>${chTag(chOf(e))}<div class="id mono" style="font-size:11px;color:var(--ink-3)">${esc(e.path || '')}${e.stream ? ' · 流式' : ''}</div></td>

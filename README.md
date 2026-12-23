@@ -640,7 +640,7 @@ result `is_error=true`、`error_code=500`、`The model service rejected this req
 | 客户端工具调用（5.10） | `result.usage` 同样是会话累计值；续跑轮由网关减去前序轮次，**按 HTTP 请求下发增量** |
 | 多轮会话复用（见下） | `input_tokens` / `output_tokens` / `cache_read_input_tokens` 是当轮上下文真值；`total_credits` 按会话累计，请求日志只记本轮增量 |
 
-**多轮会话复用（prompt cache 落地）**：普通请求（无客户端 `tools`、无 `thinking`/`reasoning_effort` 参数）
+**多轮会话复用（prompt cache 落地）**：普通请求（无客户端 `tools`，含带 `thinking`/`reasoning_effort` 参数的请求）
 进入长驻引擎会话池。客户端仍按 OpenAI 无状态协议回放完整 `messages`；网关对消息列表做链式前缀哈希，
 只有本次请求是上一轮历史的严格延续（追加 `user`，或 `assistant`+`user`，且回放的 assistant 正文与上一轮
 下发一致）时，才把新增的尾部 user 消息发给同一引擎进程继续生成——引擎上下文前缀不变，上游 prompt cache
@@ -651,8 +651,10 @@ result `is_error=true`、`error_code=500`、`The model service rejected this req
 - 会话按 调用方身份 `owner` + 模型别名 + 工作目录 + 引擎参数 隔离，任一不同不会复用；
 - `max_tokens`/`stop` 截断、异常/断连轮次不保留会话（引擎内部输出与客户端所见不一致）；
 - 空闲 `SOPHTEAM_CHAT_SESSION_TTL` 秒或超过 `SOPHTEAM_CHAT_SESSION_MAX` 个进程时后台关闭旧会话；
-- 带思考参数的请求仍走一次性引擎进程（保留上游「拒绝→静默重试」语义）；带客户端 `tools` 的协商路径
-  仍按 5.10 的挂起会话管理（一次工具循环内的续跑轮本来就在同一会话内命中缓存）；
+- 带 `thinking` / `reasoning_effort` / `thinking_budget` 的请求同样进入会话池，思考参数并入会话签名；
+  若上游拒绝该思考参数（如未学习的模型不支持 `thinking=disabled`），网关丢弃拒绝终态、关闭旧会话、
+  记住该模型并去掉思考参数重建会话静默重试一次（客户端可见结果与一次性路径一致）；
+- 带客户端 `tools` 的协商路径仍按 5.10 的挂起会话管理（一次工具循环内的续跑轮本来就在同一会话内命中缓存）；
 - 生效状态见 `/healthz.chat_sessions`（`sessions` / `indexed` / `max` / `ttl_seconds`）。
 
 网关优先使用 `modelUsage` 的有效计数，缺失或全零时检查顶层 `usage`。

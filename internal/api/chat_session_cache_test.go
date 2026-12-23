@@ -203,17 +203,83 @@ cat >/dev/null
 }
 
 // 请求夹带思考参数时走一次性路径（保留上游拒绝→静默重试语义），不进入会话池。
-func TestChatSessionSkipsThinkingRequests(t *testing.T) {
-	s := offlineChat(t, checkEngineArgs+`printf '%s\n' '{"type":"result","usage":{"input_tokens":11,"output_tokens":7}}'`)
-	w := postChat(s, `{"model":"GLM-5.3","thinking":"disabled","messages":[{"role":"user","content":"hi"}]}`, s.AdminKey, "")
-	if w.Code != 200 {
-		t.Fatalf("thinking 请求 %d %s", w.Code, w.Body.String())
+// 带 thinking / reasoning_effort 参数的请求同样进入会话池：多轮复用时第 2 轮
+// 命中缓存，且引擎参数确实带上了 --thinking disabled（思考参数并入会话签名）。
+func TestChatSessionReusesWithThinkingParams(t *testing.T) {
+	script := `
+case " $* " in *" --thinking disabled "*) ;; *) exit 21 ;; esac
+printf '%s\n' '{"type":"assistant","message":{"id":"a1","content":[{"type":"text","text":"first-answer"}]}}'
+printf '%s\n' '{"type":"result","is_error":false,"usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0},"total_credits":1.0}'
+IFS= read -r second || exit 0
+case "$second" in *second-question*) ;; *) exit 42 ;; esac
+printf '%s\n' '{"type":"assistant","message":{"id":"a2","content":[{"type":"text","text":"second-answer"}]}}'
+printf '%s\n' '{"type":"result","is_error":false,"usage":{"input_tokens":120,"output_tokens":5,"cache_read_input_tokens":100},"total_credits":1.2}'
+cat >/dev/null
+`
+	s := offlineChat(t, script)
+	body1 := `{"model":"Qwen3.8-Flash","thinking":"disabled","temperature":0.2,"top_p":0.9,"messages":[{"role":"user","content":"first-question"}]}`
+	w1 := postChat(s, body1, s.AdminKey, "")
+	r1 := decodeChatResp(t, w1.Body.String())
+	if w1.Code != 200 || r1.Choices[0].Message.Content != "first-answer" || cachedOf(r1.Usage) != 0 {
+		t.Fatalf("turn1 %d %+v", w1.Code, r1)
 	}
-	s.chatSessMu.Lock()
-	pool := s.chatSessPool
-	s.chatSessMu.Unlock()
-	if pool != nil {
-		t.Fatalf("thinking 请求不应初始化会话池")
+	body2 := `{"model":"Qwen3.8-Flash","thinking":"disabled","temperature":0.2,"top_p":0.9,"messages":[
+		{"role":"user","content":"first-question"},
+		{"role":"assistant","content":"first-answer"},
+		{"role":"user","content":"second-question"}]}`
+	w2 := postChat(s, body2, s.AdminKey, "")
+	r2 := decodeChatResp(t, w2.Body.String())
+	if w2.Code != 200 || r2.Choices[0].Message.Content != "second-answer" {
+		t.Fatalf("turn2 未复用会话 %d %s", w2.Code, w2.Body.String())
+	}
+	if r2.Usage["prompt_tokens"] != float64(120) || cachedOf(r2.Usage) != 100 {
+		t.Fatalf("turn2 usage %v", r2.Usage)
+	}
+	e2 := s.ReqLog.Recent(1, reqlog.Filter{})[0]
+	if e2.CachedTokens != 100 || e2.Credits < 0.199 || e2.Credits > 0.201 {
+		t.Fatalf("turn2 日志 %+v", e2)
+	}
+}
+
+// reasoning_effort=none（等价 disabled）同样能复用会话。
+func TestChatSessionReusesWithReasoningEffortNone(t *testing.T) {
+	script := `
+case " $* " in *" --thinking disabled "*) ;; *) exit 21 ;; esac
+printf '%s\n' '{"type":"assistant","message":{"id":"a1","content":[{"type":"text","text":"ok"}]}}'
+printf '%s\n' '{"type":"result","is_error":false,"usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0},"total_credits":1.0}'
+IFS= read -r second || exit 0
+printf '%s\n' '{"type":"assistant","message":{"id":"a2","content":[{"type":"text","text":"second"}]}}'
+printf '%s\n' '{"type":"result","is_error":false,"usage":{"input_tokens":110,"output_tokens":4,"cache_read_input_tokens":100},"total_credits":1.1}'
+cat >/dev/null
+`
+	s := offlineChat(t, script)
+	postChat(s, `{"model":"Qwen3.8-Flash","reasoning_effort":"none","messages":[{"role":"user","content":"q1"}]}`, s.AdminKey, "")
+	w := postChat(s, `{"model":"Qwen3.8-Flash","reasoning_effort":"none","messages":[
+		{"role":"user","content":"q1"},
+		{"role":"assistant","content":"ok"},
+		{"role":"user","content":"q2"}]}`, s.AdminKey, "")
+	r := decodeChatResp(t, w.Body.String())
+	if w.Code != 200 || cachedOf(r.Usage) != 100 || r.Choices[0].Message.Content != "second" {
+		t.Fatalf("reasoning_effort=none 未复用: %d %+v", w.Code, r)
+	}
+}
+
+// 思考参数不同（disabled vs 默认）不能复用同一会话：签名包含思考参数。
+func TestChatSessionThinkingParamsIsolated(t *testing.T) {
+	script := `
+printf '%s\n' '{"type":"assistant","message":{"id":"a","content":[{"type":"text","text":"ok"}]}}'
+printf '%s\n' '{"type":"result","is_error":false,"usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0},"total_credits":1.0}'
+cat >/dev/null
+`
+	s := offlineChat(t, script)
+	postChat(s, `{"model":"Qwen3.8-Flash","thinking":"disabled","messages":[{"role":"user","content":"q1"}]}`, s.AdminKey, "")
+	w := postChat(s, `{"model":"Qwen3.8-Flash","messages":[
+		{"role":"user","content":"q1"},
+		{"role":"assistant","content":"ok"},
+		{"role":"user","content":"q2"}]}`, s.AdminKey, "")
+	r := decodeChatResp(t, w.Body.String())
+	if w.Code != 200 || cachedOf(r.Usage) != 0 {
+		t.Fatalf("思考参数变化仍复用旧会话: %d %+v", w.Code, r)
 	}
 }
 

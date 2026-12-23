@@ -581,57 +581,50 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.driveToolSession(w, r, req, ts, &rec)
 		return
 	}
-	// 普通（无客户端工具、无思考参数）请求复用长驻引擎会话：同一段历史在引擎侧
-	// 保持同一前缀，才能稳定命中上游 prompt cache（见 chat_session_cache.go）。
-	var cs *chatSession
-	var chatPool *chatSessionPool
-	var chatHashes []string
-	var csRawCredits float64
-	var csReply string
-	var csKeep bool
-	defer func() {
-		if cs != nil {
-			s.finishChatSession(cs, csKeep, csRawCredits, csReply, chatPool, chatHashes, len(req.Messages))
-		}
-	}()
-	var events <-chan []byte
-	var errs <-chan error
-	if !hasThinkingParams(runReq) {
-		chatPool = s.chatSessions()
-		chatHashes = chatSessionHashes(owner, model, workdir, runReq, req.Messages)
-		cs, events, errs, err = s.openChatSession(r.Context(), chatPool, owner, model, workdir, runReq, req.Messages, chatHashes)
-	} else {
-		events, errs, err = s.openChatStream(r.Context(), runReq, model)
-	}
+	// 所有非 MCP 请求（含 thinking / reasoning_effort 参数）都复用长驻引擎会话：
+	// 同一段历史在引擎侧保持同一前缀，才能稳定命中上游 prompt cache（见
+	// chat_session_cache.go）。思考参数并入会话签名；被上游拒绝时由
+	// sessionThinkingFallback 透明去掉参数重试一次。
+	chatPool := s.chatSessions()
+	chatHashes := chatSessionHashes(owner, model, workdir, runReq, req.Messages)
+	cs, events, errs, err := s.openChatSession(r.Context(), chatPool, owner, model, workdir, runReq, req.Messages, chatHashes)
 	if err != nil {
 		s.chatMapEngineError(w, err)
 		return
 	}
+	turn := &chatSessionTurn{cs: cs, hashes: chatHashes, req: runReq}
+	if hasThinkingParams(runReq) {
+		events, errs = s.sessionThinkingFallback(r.Context(), chatPool, owner, model, workdir, req.Messages, turn, events, errs)
+	}
+	var csRawCredits float64
+	var csReply string
+	var csKeep bool
+	defer func() {
+		cur, hashes := turn.get()
+		if cur != nil {
+			s.finishChatSession(cur, csKeep, csRawCredits, csReply, chatPool, hashes, len(req.Messages))
+		}
+	}()
 
 	if req.Stream {
-		if cs != nil {
-			meta := s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), events, errs)
-			csRawCredits = meta.Credits
-			csReply = meta.reply
-			meta.Credits = cs.creditDelta(csRawCredits)
-			meta.record(&rec)
-			csKeep = r.Context().Err() == nil && sw.status == http.StatusOK && !sw.streamErr && !meta.truncated && cs.sess.Alive()
-			return
+		meta := s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), events, errs)
+		csRawCredits = meta.Credits
+		csReply = meta.reply
+		cur, _ := turn.get()
+		if cur != nil {
+			meta.Credits = cur.creditDelta(csRawCredits)
 		}
-		tap := &creditTap{}
-		meta := s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), tap.wrap(events), errs)
 		meta.record(&rec)
-		if rec.Credits == 0 {
-			rec.Credits = tap.get()
-		}
+		csKeep = r.Context().Err() == nil && sw.status == http.StatusOK && !sw.streamErr && !meta.truncated && cur != nil && cur.sess.Alive()
 		return
 	}
 
 	out, err := collectCompletion(events, errs)
 	out.Engine = out.Engine.withEstimates(out.Content, s.usageWindow(model))
-	if cs != nil {
+	cur, _ := turn.get()
+	if cur != nil {
 		csRawCredits = out.Engine.Credits
-		out.Engine.Credits = cs.creditDelta(csRawCredits)
+		out.Engine.Credits = cur.creditDelta(csRawCredits)
 	}
 	out.Engine.record(&rec)
 	if err != nil {
@@ -679,7 +672,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			displayModel, out.Engine.Credits, out.Engine.DurationMS, out.Engine.NumTurns)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if encErr := json.NewEncoder(w).Encode(resp); encErr == nil && cs != nil {
+	if encErr := json.NewEncoder(w).Encode(resp); encErr == nil && cur != nil {
 		csReply = content
 		csKeep = !truncated && r.Context().Err() == nil
 	}

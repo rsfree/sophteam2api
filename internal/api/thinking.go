@@ -1,9 +1,6 @@
 package api
 
 import (
-	"context"
-	"log"
-
 	"github.com/rsfree/sophteam2api/internal/code"
 )
 
@@ -74,73 +71,6 @@ func (s *Server) dropUnsupportedThinking(alias string, req *code.Request) bool {
 	}
 	req.Thinking, req.ThinkingBudget, req.ReasoningEffort = "", 0, ""
 	return true
-}
-
-// openChatStream 启动非工具路径的引擎流；请求带思考参数时支持上游拒绝后的
-// 静默重试（去掉思考参数再来一次）。
-func (s *Server) openChatStream(ctx context.Context, req code.Request, model string) (<-chan []byte, <-chan error, error) {
-	events, errs, err := s.Code.Stream(ctx, req)
-	if err != nil || !hasThinkingParams(req) {
-		return events, errs, err
-	}
-	ev, er := s.streamWithThinkingFallback(ctx, events, errs, req, model)
-	return ev, er, nil
-}
-
-// streamWithThinkingFallback 转发引擎事件流；若在尚未向客户端输出任何正文前
-// 观测到「上游拒绝」终态，则丢弃该终态行，去掉思考参数重新启动引擎并继续转发。
-// 引擎在拒绝前只会发一条 synthetic 错误通知 assistant 文本（parseEngine 已抑制），
-// 所以重试对 SSE 帧序列和客户端完全透明。
-func (s *Server) streamWithThinkingFallback(ctx context.Context, firstEvents <-chan []byte, firstErrs <-chan error, req code.Request, model string) (<-chan []byte, <-chan error) {
-	out := make(chan []byte, 64)
-	outErr := make(chan error, 1)
-	go func() {
-		defer close(out)
-		events, errs := firstEvents, firstErrs
-		cur := req
-		retried := false
-		for {
-			rejected := false
-			for line := range events {
-				if !retried && isRejectedStreamLine(line) {
-					rejected = true
-					break
-				}
-				select {
-				case out <- line:
-				case <-ctx.Done():
-					// 客户端断开：排空旧流，避免引擎输出协程阻塞。
-					for range events {
-					}
-					<-errs
-					outErr <- ctx.Err()
-					return
-				}
-			}
-			if rejected {
-				// 丢弃拒绝终态及其后的行，等旧引擎退出。
-				for range events {
-				}
-			}
-			err := <-errs
-			if rejected && !retried {
-				retried = true
-				s.markThinkingRejected(model)
-				log.Printf("[chat] model=%s thinking params rejected by upstream; retrying without thinking", model)
-				cur.Thinking, cur.ThinkingBudget, cur.ReasoningEffort = "", 0, ""
-				ev2, er2, serr := s.Code.Stream(ctx, cur)
-				if serr != nil {
-					outErr <- serr
-					return
-				}
-				events, errs = ev2, er2
-				continue
-			}
-			outErr <- err
-			return
-		}
-	}()
-	return out, outErr
 }
 
 // isRejectedStreamLine 判断一行引擎事件是否为「上游拒绝」的 is_error 终态。
