@@ -416,3 +416,21 @@ func TestServeModelsIncludesRedirectsWithoutDuplicates(t *testing.T) {
 		t.Fatalf("fast 的 _status = %v，期望 available", m["_status"])
 	}
 }
+
+func TestParseUsageCachedTokens(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int64
+	}{
+		{"openai prompt_tokens_details", `{"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80}}}`, 80},
+		{"anthropic cache_read", `{"usage":{"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":60}}`, 60},
+		{"cached clamped to prompt", `{"usage":{"prompt_tokens":30,"prompt_tokens_details":{"cached_tokens":90}}}`, 30},
+		{"none", `{"usage":{"prompt_tokens":100,"completion_tokens":5}}`, 0},
+	}
+	for _, tc := range cases {
+		if got := parseUsage([]byte(tc.body)).CachedTokens; got != tc.want {
+			t.Errorf("%s: cached = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

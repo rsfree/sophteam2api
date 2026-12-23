@@ -453,6 +453,8 @@ type Usage struct {
 	PromptTokens     int64
 	CompletionTokens int64
 	TotalTokens      int64
+	// CachedTokens 是 prompt cache 命中的输入 token（prompt_tokens 的子集）。
+	CachedTokens int64
 }
 
 // NoteSuccess 记录成功：清熔断/降级计数、写模型成功台账、累加用量。

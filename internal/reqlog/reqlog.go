@@ -34,8 +34,12 @@ type Entry struct {
 	LatencyMS    int64     `json:"latency_ms"`
 	PromptTokens int       `json:"prompt_tokens"`
 	OutputTokens int       `json:"output_tokens"`
-	Stream       bool      `json:"stream"`
-	CacheHit     bool      `json:"cache_hit,omitempty"`
+	// CachedTokens 是上游 prompt cache 命中的输入 token（prompt_tokens 的子集，
+	// Code 通道取引擎 cache_read_input_tokens，/v1 通道取 prompt_tokens_details.cached_tokens）。
+	CachedTokens int  `json:"cached_tokens,omitempty"`
+	Stream       bool `json:"stream"`
+	// CacheHit 是网关本地响应缓存命中（非上游 prompt cache）。
+	CacheHit bool `json:"cache_hit,omitempty"`
 	// Credits Code 通道的引擎计费（/v1 号池为 0）。
 	Credits float64 `json:"credits,omitempty"`
 	Error   string  `json:"error,omitempty"`
@@ -66,6 +70,8 @@ type Stats struct {
 	Failed       int64            `json:"failed"`
 	CacheHits    int64            `json:"cache_hits"`
 	Tokens       int64            `json:"tokens"`
+	PromptTokens int64            `json:"prompt_tokens"`
+	CachedTokens int64            `json:"cached_tokens"`
 	Credits      float64          `json:"credits"`
 	AvgLatencyMS int64            `json:"avg_latency_ms"`
 	ByModel      map[string]int64 `json:"by_model"`
@@ -85,18 +91,20 @@ type Log struct {
 	max     int
 
 	// 累计计数不随环形覆盖丢失，聚合查询要能回答「总共多少」而不只是「最近多少」。
-	total    int64
-	ok       int64
-	failed   int64
-	cacheHit int64
-	tokens   int64
-	credits  float64
-	latency  int64
-	byModel  map[string]int64
-	byAcct   map[string]int64
-	byStatus map[int]int64
-	byChan   map[string]int64
-	mdlTok   map[string]int64
+	total        int64
+	ok           int64
+	failed       int64
+	cacheHit     int64
+	tokens       int64
+	promptTokens int64
+	cachedTokens int64
+	credits      float64
+	latency      int64
+	byModel      map[string]int64
+	byAcct       map[string]int64
+	byStatus     map[int]int64
+	byChan       map[string]int64
+	mdlTok       map[string]int64
 }
 
 // New 构造缓冲。max <= 0 时取默认 2000 条。
@@ -134,6 +142,8 @@ func (l *Log) Add(e Entry) {
 	l.latency += e.LatencyMS
 	tok := int64(e.PromptTokens + e.OutputTokens)
 	l.tokens += tok
+	l.promptTokens += int64(e.PromptTokens)
+	l.cachedTokens += int64(e.CachedTokens)
 	l.credits += e.Credits
 	if e.CacheHit {
 		l.cacheHit++
@@ -197,17 +207,19 @@ func (l *Log) Stats() Stats {
 	defer l.mu.Unlock()
 
 	s := Stats{
-		Total:       l.total,
-		OK:          l.ok,
-		Failed:      l.failed,
-		CacheHits:   l.cacheHit,
-		Tokens:      l.tokens,
-		Credits:     l.credits,
-		ByModel:     map[string]int64{},
-		ByAccount:   map[string]int64{},
-		ByStatus:    map[int]int64{},
-		ByChannel:   map[string]int64{},
-		ModelTokens: map[string]int64{},
+		Total:        l.total,
+		OK:           l.ok,
+		Failed:       l.failed,
+		CacheHits:    l.cacheHit,
+		Tokens:       l.tokens,
+		PromptTokens: l.promptTokens,
+		CachedTokens: l.cachedTokens,
+		Credits:      l.credits,
+		ByModel:      map[string]int64{},
+		ByAccount:    map[string]int64{},
+		ByStatus:     map[int]int64{},
+		ByChannel:    map[string]int64{},
+		ModelTokens:  map[string]int64{},
 	}
 	if l.total > 0 {
 		s.AvgLatencyMS = l.latency / l.total

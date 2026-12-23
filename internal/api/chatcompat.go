@@ -1295,6 +1295,7 @@ func (m engineMeta) record(rec *reqlog.Entry) {
 	rec.Credits = m.Credits
 	rec.PromptTokens = m.InputTokens
 	rec.OutputTokens = m.OutputTokens
+	rec.CachedTokens = min(m.InputTokens, m.CacheReadTokens)
 }
 
 // maxInlineImage 单张内联图片的 base64 上限。引擎走 stdin 接收，过大的块会

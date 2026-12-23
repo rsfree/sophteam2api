@@ -97,7 +97,7 @@ func TestChatSessionReusesPrefixAndReportsCreditsDelta(t *testing.T) {
 		t.Fatalf("turn1 响应 %+v", r1)
 	}
 	e1 := s.ReqLog.Recent(1, reqlog.Filter{})[0]
-	if e1.Credits != 1.0 || e1.PromptTokens != 100 || e1.OutputTokens != 10 {
+	if e1.Credits != 1.0 || e1.PromptTokens != 100 || e1.OutputTokens != 10 || e1.CachedTokens != 0 {
 		t.Fatalf("turn1 日志 %+v", e1)
 	}
 	if st := s.ChatSessionStats(); st["sessions"] != 1 || st["indexed"] != 1 {
@@ -121,7 +121,7 @@ func TestChatSessionReusesPrefixAndReportsCreditsDelta(t *testing.T) {
 	}
 	e2 := s.ReqLog.Recent(1, reqlog.Filter{})[0]
 	// total_credits 是会话累计值（1.2），日志只记本轮增量 0.2。
-	if e2.Credits < 0.199 || e2.Credits > 0.201 || e2.PromptTokens != 120 || e2.OutputTokens != 5 {
+	if e2.Credits < 0.199 || e2.Credits > 0.201 || e2.PromptTokens != 120 || e2.OutputTokens != 5 || e2.CachedTokens != 100 {
 		t.Fatalf("turn2 日志 %+v", e2)
 	}
 	if st := s.ChatSessionStats(); st["sessions"] != 1 || st["indexed"] != 1 {
@@ -143,7 +143,7 @@ func TestChatSessionReusesPrefixAndReportsCreditsDelta(t *testing.T) {
 		t.Fatalf("turn3 响应 %+v", r3)
 	}
 	e3 := s.ReqLog.Recent(1, reqlog.Filter{})[0]
-	if e3.Credits < 0.099 || e3.Credits > 0.101 {
+	if e3.Credits < 0.099 || e3.Credits > 0.101 || e3.CachedTokens != 120 {
 		t.Fatalf("turn3 日志 %+v", e3)
 	}
 }
@@ -165,7 +165,7 @@ func TestChatSessionStreamReusesPrefix(t *testing.T) {
 		t.Fatalf("stream turn2 %d %s", w2.Code, data)
 	}
 	e2 := s.ReqLog.Recent(1, reqlog.Filter{})[0]
-	if e2.Credits < 0.199 || e2.Credits > 0.201 || e2.PromptTokens != 120 || e2.OutputTokens != 5 || e2.Status != 200 {
+	if e2.Credits < 0.199 || e2.Credits > 0.201 || e2.PromptTokens != 120 || e2.OutputTokens != 5 || e2.Status != 200 || e2.CachedTokens != 100 {
 		t.Fatalf("stream turn2 日志 %+v", e2)
 	}
 }

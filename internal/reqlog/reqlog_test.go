@@ -116,3 +116,17 @@ func TestCreditsAccumulate(t *testing.T) {
 		t.Fatalf("明细 credits 不对: %+v", got)
 	}
 }
+
+func TestCachedTokensAccumulate(t *testing.T) {
+	l := New(5)
+	l.Add(Entry{Channel: ChannelCode, Model: "Qwen3.8-Flash", Status: 200, PromptTokens: 100, OutputTokens: 10, CachedTokens: 80})
+	l.Add(Entry{Channel: ChannelV1, Model: "GLM-5.2", Status: 200, PromptTokens: 50, OutputTokens: 5, CachedTokens: 20})
+	st := l.Stats()
+	if st.PromptTokens != 150 || st.CachedTokens != 100 {
+		t.Fatalf("缓存累计不对: %+v", st)
+	}
+	got := l.Recent(1, Filter{Channel: ChannelCode})[0]
+	if got.CachedTokens != 80 {
+		t.Fatalf("明细 cached_tokens 不对: %+v", got)
+	}
+}

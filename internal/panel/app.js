@@ -1465,12 +1465,15 @@ function renderCodePoolCalls() {
   box.innerHTML = cpCalls.length
     ? cpCalls.map(e => {
         const tok = (e.prompt_tokens || 0) + (e.output_tokens || 0);
+        const cached = Number(e.cached_tokens || 0);
+        const cacheRate = cached && e.prompt_tokens ? Math.round(cached / e.prompt_tokens * 100) : 0;
+        const cacheNote = cached ? `<div class="sub" style="font-size:11px">缓存 ${fmt(cached)} (${cacheRate}%)</div>` : '';
         return `<tr>
           <td class="mono" style="font-size:11.5px;white-space:nowrap">${esc(fmtTime(e.at))}</td>
           <td>${esc(e.model || '-')}</td>
           <td class="num">${esc(String(e.status || '-'))}</td>
           <td class="num">${fmt(e.latency_ms)}ms</td>
-          <td class="num">${tok ? fmt(tok) : '-'}</td>
+          <td class="num">${tok ? fmt(tok) : '-'}${cacheNote}</td>
           <td class="num">${e.credits ? fmtCredits(e.credits) : '-'}</td>
           <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.error || '')}">${e.error ? esc(e.error) : '-'}</td>
         </tr>`;
@@ -1881,9 +1884,13 @@ function renderLogPools() {
 function renderLogStats() {
   const s = (logsData && logsData.stats) || {};
   const bc = s.by_channel || {};
+  const cached = Number(s.cached_tokens || 0);
+  const promptTok = Number(s.prompt_tokens || 0);
+  const cachedRate = promptTok ? Math.round(cached / promptTok * 100) : 0;
   const items = [
     ['总请求', fmt(s.total)], ['成功', fmt(s.ok), 'good'], ['失败', fmt(s.failed), s.failed ? 'bad' : ''],
     ['平均延迟', fmt(s.avg_latency_ms) + 'ms'], ['Token', fmt(s.tokens)],
+    ['缓存命中 tokens', cached ? fmt(cached) + ' · ' + cachedRate + '%' : '0', cached ? 'good' : ''],
     ['消耗 credits', fmtCredits(s.credits), s.credits ? 'warn' : ''],
     ['/v1 号池', fmt(bc.v1 || 0), 'good'], ['/code 池', fmt(bc.code || 0), 'warn'], ['/sat 直连', fmt(bc.sat || 0)],
   ];
@@ -1911,6 +1918,11 @@ function renderLogTable() {
   }
   $('lgRows').innerHTML = rows.map(e => {
     const tok = (e.prompt_tokens || 0) + (e.output_tokens || 0);
+    const cached = Number(e.cached_tokens || 0);
+    const cacheRate = cached && e.prompt_tokens ? Math.round(cached / e.prompt_tokens * 100) : 0;
+    const cacheCell = cached
+      ? `<span title="缓存命中 ${fmt(cached)} / 输入 ${fmt(e.prompt_tokens || 0)} tokens">${fmt(cached)}<span class="sub"> (${cacheRate}%)</span></span>`
+      : '-';
     return `<tr>
       <td class="mono" style="font-size:11.5px;white-space:nowrap">${esc(fmtTime(e.at))}</td>
       <td>${chTag(chOf(e))}<div class="id mono" style="font-size:11px;color:var(--ink-3)">${esc(e.path || '')}${e.stream ? ' · 流式' : ''}</div></td>
@@ -1919,11 +1931,12 @@ function renderLogTable() {
       <td class="num">${esc(String(e.status || '-'))}</td>
       <td class="num">${fmt(e.latency_ms)}ms</td>
       <td class="num">${tok ? fmt(tok) : '-'}</td>
+      <td class="num">${cacheCell}</td>
       <td class="num">${e.credits ? fmtCredits(e.credits) : '-'}</td>
       <td class="num">${e.attempts > 1 ? fmt(e.attempts) : '-'}</td>
       <td class="mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.error || '')}">${e.error ? esc(e.error) : '-'}</td>
     </tr>`;
-  }).join('') || '<tr><td colspan="10"><div class="empty"><div class="big">暂无请求明细</div>发一条 /v1 或 /code/v1 请求后这里会出现记录（内存保留最近 2000 条）</div></td></tr>';
+  }).join('') || '<tr><td colspan="11"><div class="empty"><div class="big">暂无请求明细</div>发一条 /v1 或 /code/v1 请求后这里会出现记录（内存保留最近 2000 条）</div></td></tr>';
 }
 
 /* ── 顶栏动作与事件绑定 ───────────────────────────────────────────── */

@@ -659,7 +659,10 @@ result `is_error=true`、`error_code=500`、`The model service rejected this req
 输入、输出分别补估。输入取 `context_usage_ratio × 生效窗口`，输出按字符折算
 （CJK 2 字/token，其余 4 字/token），缓存读取是输入的子集，不重复相加。
 
-请求日志 `/panel/api/requests` 记录未经裁剪的引擎用量和 `credits`，缺少真值时按完整正文补估。
+请求日志 `/panel/api/requests` 记录未经裁剪的引擎用量、缓存命中 `cached_tokens`（prompt_tokens 的子集）和
+`credits`，缺少真值时按完整正文补估。面板「请求日志」页展示逐条「缓存命中」列（命中 token + 占输入比例）
+与累计「缓存命中 tokens · 命中率」卡片；`/code` 池页的「最近 Code 调用」也在 Token 列下方显示缓存命中。
+`/v1` 号池非流式调用同样解析上游 `prompt_tokens_details.cached_tokens` / `cache_read_input_tokens` 写入该字段。
 客户端正文截断时，`completion_tokens` 取原计数与实际下发内容估算值的较小者，`total_tokens` 同步重算。
 SSE 已写出 HTTP 200 后发生中断，日志会记为 502 和 `stream_interrupted`，计入失败统计。
 

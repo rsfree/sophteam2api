@@ -356,6 +356,7 @@ func (h *Handler) ServeV1(w http.ResponseWriter, r *http.Request) {
 		h.Pool.NoteSuccess(acct, model, u)
 		rec.Status = resp.StatusCode
 		rec.PromptTokens, rec.OutputTokens = int(u.PromptTokens), int(u.CompletionTokens)
+		rec.CachedTokens = int(min(u.PromptTokens, u.CachedTokens))
 		if cacheable && resp.StatusCode == http.StatusOK {
 			h.Cache.put(ckey, payload)
 			w.Header().Set("x-sophteam-cache", "miss")
@@ -441,6 +442,12 @@ func parseUsage(payload []byte) pool.Usage {
 			TotalTokens      int64 `json:"total_tokens"`
 			InputTokens      int64 `json:"input_tokens"`
 			OutputTokens     int64 `json:"output_tokens"`
+			// OpenAI 口径：prompt_tokens_details.cached_tokens；
+			// Anthropic 口径：cache_read_input_tokens。两者取大值。
+			PromptTokensDetails struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(payload, &doc); err != nil {
@@ -458,7 +465,14 @@ func parseUsage(payload []byte) pool.Usage {
 	if tt == 0 {
 		tt = pt + ct
 	}
-	return pool.Usage{PromptTokens: pt, CompletionTokens: ct, TotalTokens: tt}
+	cached := u.PromptTokensDetails.CachedTokens
+	if u.CacheReadInputTokens > cached {
+		cached = u.CacheReadInputTokens
+	}
+	if cached > pt {
+		cached = pt
+	}
+	return pool.Usage{PromptTokens: pt, CompletionTokens: ct, TotalTokens: tt, CachedTokens: cached}
 }
 
 func copyHeaders(dst, src http.Header) {
