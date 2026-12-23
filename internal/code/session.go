@@ -480,9 +480,6 @@ func (s *Session) Close() {
 // Wait 等引擎退出（Close 或 ctx 取消后）。
 func (s *Session) Wait() { <-s.done }
 
-// Done 在会话后台读取协程退出后关闭；用于判断会话是否还活着。
-func (s *Session) Done() <-chan struct{} { return s.done }
-
 // Alive 报告引擎会话是否仍在运行。
 func (s *Session) Alive() bool {
 	select {

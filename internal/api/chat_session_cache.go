@@ -282,13 +282,14 @@ func (cs *chatSession) turnChannels(ctx context.Context) (<-chan []byte, <-chan 
 					}
 					return
 				}
+				// 注意：不能在这里 select cs.sess.Done()。引擎输出完 result 就退出时，
+				// Done 会与「Events 里仍有未消费的缓冲行」同时就绪，select 随机选中
+				// Done 会丢掉已到达的 result 并误报 stream_interrupted；进程退出后
+				// Events 会被关闭，下一轮循环自然走到 !ok 分支。
 				select {
 				case events <- line:
 				case <-ctx.Done():
 					errs <- ctx.Err()
-					return
-				case <-cs.sess.Done():
-					errs <- errInterrupted
 					return
 				}
 			}
