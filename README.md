@@ -306,6 +306,8 @@ code 凭证拆到独立接口 `POST /panel/api/code/credential {access_token, sa
 | `SOPHTEAM_CHAT_WORKROOT` | 空 | 空时拒绝 `X-Sophteam-Workdir`，非空时显式目录须在根内（未带头沿用默认目录） |
 | `SOPHTEAM_CHAT_MAX_PRICE` | `0` | 正数启用倍率上限，目录不可用时返回 503。0 表示不限价 |
 | `SOPHTEAM_CHAT_RPM` | `0` | `/code/v1` 每分钟请求上限；0 = 不限 |
+| `SOPHTEAM_CHAT_SESSION_TTL` | `600` | `/code/v1` 多轮会话复用池的空闲上限（秒）；超时回收并关闭引擎进程 |
+| `SOPHTEAM_CHAT_SESSION_MAX` | `32` | 多轮会话池同时保留的引擎进程上限；超限按最久空闲淘汰 |
 | `SOPHTEAM_CODE_CONTEXT_WINDOW` | `1000000` | 引擎 `--context-window`（200000 / 400000 / 1000000，0 = 不下发）；不匹配模型档位时回退模型默认窗口（`efficient` 只有 200000） |
 | `SOPHTEAM_CODE_MAX_OUTPUT_TOKENS` | `32000` | 单轮输出偏好（`auto` 例外），经 `--settings` 的 `model.preferences.<别名>.maxTokens` 下发（实测 `--max-output-tokens` 是死参数）；撞顶自动续写 ≤2 次后报错；0 = 不下发 |
 | `SOPHTEAM_ERROR_FORMAT` | `legacy` | `legacy` 透传上游错误体；`openai` 收敛为四键信封 |
@@ -636,6 +638,22 @@ result `is_error=true`、`error_code=500`、`The model service rejected this req
 | `completion_tokens` | `output_tokens`（含思考 token） |
 | 多轮自动续写 | 三个计数是**各轮累加之和**（如首轮 32K 撞顶 + 续写轮）；`context_usage_ratio` 只反映**末轮**上下文占比 |
 | 客户端工具调用（5.10） | `result.usage` 同样是会话累计值；续跑轮由网关减去前序轮次，**按 HTTP 请求下发增量** |
+| 多轮会话复用（见下） | `input_tokens` / `output_tokens` / `cache_read_input_tokens` 是当轮上下文真值；`total_credits` 按会话累计，请求日志只记本轮增量 |
+
+**多轮会话复用（prompt cache 落地）**：普通请求（无客户端 `tools`、无 `thinking`/`reasoning_effort` 参数）
+进入长驻引擎会话池。客户端仍按 OpenAI 无状态协议回放完整 `messages`；网关对消息列表做链式前缀哈希，
+只有本次请求是上一轮历史的严格延续（追加 `user`，或 `assistant`+`user`，且回放的 assistant 正文与上一轮
+下发一致）时，才把新增的尾部 user 消息发给同一引擎进程继续生成——引擎上下文前缀不变，上游 prompt cache
+才能稳定命中。实测 `Qwen3.8-Flash` 新建会话连续两次发同一份 10k token 提示 `cached_tokens=0`；
+同一会话第 2 轮 `cached_tokens=6669/6735`（≈99%，流式 `6670/6739`），第 3 轮继续命中，请求日志 credits
+由 0.1204 降到 0.0122（约 10% 缓存价）。
+
+- 会话按 调用方身份 `owner` + 模型别名 + 工作目录 + 引擎参数 隔离，任一不同不会复用；
+- `max_tokens`/`stop` 截断、异常/断连轮次不保留会话（引擎内部输出与客户端所见不一致）；
+- 空闲 `SOPHTEAM_CHAT_SESSION_TTL` 秒或超过 `SOPHTEAM_CHAT_SESSION_MAX` 个进程时后台关闭旧会话；
+- 带思考参数的请求仍走一次性引擎进程（保留上游「拒绝→静默重试」语义）；带客户端 `tools` 的协商路径
+  仍按 5.10 的挂起会话管理（一次工具循环内的续跑轮本来就在同一会话内命中缓存）；
+- 生效状态见 `/healthz.chat_sessions`（`sessions` / `indexed` / `max` / `ttl_seconds`）。
 
 网关优先使用 `modelUsage` 的有效计数，缺失或全零时检查顶层 `usage`。
 输入、输出分别补估。输入取 `context_usage_ratio × 生效窗口`，输出按字符折算

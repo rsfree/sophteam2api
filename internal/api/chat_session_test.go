@@ -69,6 +69,7 @@ esac
 		for ts := range left {
 			ts.sess.Close()
 		}
+		closeChatSessions(s)
 	})
 	return s
 }

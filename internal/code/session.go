@@ -420,6 +420,36 @@ func (s *Session) Respond(mcpID json.RawMessage, texts []string, isError bool) e
 // PendingTools 返回尚未回填的工具调用数。
 func (s *Session) PendingTools() int { return s.srv.Pending() }
 
+// SendUser 在同一会话里追加一条用户消息，用于多轮对话复用引擎上下文。
+//
+// 只在上一轮已经以 result 收尾、且调用方已读完该轮事件后调用；引擎会在
+// 既有上下文后继续生成，保持历史前缀不变，从而命中上游 prompt cache。
+func (s *Session) SendUser(prompt string, images []ImageBlock) error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return fmt.Errorf("会话已关闭")
+	}
+	msg, err := json.Marshal(map[string]any{
+		"type":               "user",
+		"parent_tool_use_id": nil,
+		"message": map[string]any{
+			"role":    "user",
+			"content": contentBlocks(prompt, images),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	s.stdinMu.Lock()
+	defer s.stdinMu.Unlock()
+	if _, err := s.stdin.Write(append(msg, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
 // Close 结束会话：把所有挂起的工具调用回错误，避免引擎挂死，然后关 stdin。
 func (s *Session) Close() {
 	s.mu.Lock()
@@ -449,6 +479,19 @@ func (s *Session) Close() {
 
 // Wait 等引擎退出（Close 或 ctx 取消后）。
 func (s *Session) Wait() { <-s.done }
+
+// Done 在会话后台读取协程退出后关闭；用于判断会话是否还活着。
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// Alive 报告引擎会话是否仍在运行。
+func (s *Session) Alive() bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
+}
 
 func (s *Session) write(line []byte) {
 	s.stdinMu.Lock()

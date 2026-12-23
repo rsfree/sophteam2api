@@ -109,6 +109,9 @@ type config struct {
 	ChatPermission    string
 	ChatMaxPrice      float64
 	ChatRPM           int
+	// /code/v1 多轮会话复用（prompt cache）池参数：空闲 TTL 秒数 / 会话数上限。
+	ChatSessionTTL time.Duration
+	ChatSessionMax int
 
 	// StateKey 是 pool.json 里 api_key 的加密密钥（32 字节，base64 传入）。
 	// 为空时保持旧的明文落盘行为并告警，避免升级即断号。
@@ -292,6 +295,8 @@ func main() {
 			MaxPrice:   cfg.ChatMaxPrice,
 			RPM:        cfg.ChatRPM,
 		},
+		ChatSessionTTL: cfg.ChatSessionTTL,
+		ChatSessionMax: cfg.ChatSessionMax,
 	}
 
 	mux := http.NewServeMux()
@@ -299,14 +304,15 @@ func main() {
 		_, sessionStats := sessionStore.List()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":       true,
-			"version":  version,
-			"upstream": cfg.Upstream,
-			"pool":     p.Stats(),
-			"sessions": sessionStats,
-			"cache":    handler.Cache.Stats(),
-			"reqlog":   reqLog.Stats(),
-			"keys":     keyStore.Stats(),
+			"ok":            true,
+			"version":       version,
+			"upstream":      cfg.Upstream,
+			"pool":          p.Stats(),
+			"sessions":      sessionStats,
+			"cache":         handler.Cache.Stats(),
+			"chat_sessions": apiSrv.ChatSessionStats(),
+			"reqlog":        reqLog.Stats(),
+			"keys":          keyStore.Stats(),
 			// 状态文件是否加密落盘：未配 SOPHTEAM_STATE_KEY 时为 false，面板可直接看到。
 			"state_encrypted": len(cfg.StateKey) > 0,
 			"uptime":          int(time.Since(apiSrv.StartedAt).Seconds()),
@@ -446,6 +452,8 @@ func loadConfig() config {
 		ChatPermission:    envOr("SOPHTEAM_CHAT_PERMISSION", "plan"),
 		ChatMaxPrice:      envFloat("SOPHTEAM_CHAT_MAX_PRICE", 0),
 		ChatRPM:           envInt("SOPHTEAM_CHAT_RPM", 0),
+		ChatSessionTTL:    time.Duration(envInt("SOPHTEAM_CHAT_SESSION_TTL", 600)) * time.Second,
+		ChatSessionMax:    envInt("SOPHTEAM_CHAT_SESSION_MAX", 32),
 	}
 	// 推理中继默认跟随主上游；两者是同一条链路的两个门牌。
 	c.SATRelay = upstream.Normalize(envOr("SOPHTEAM_SAT_RELAY_BASE", c.Upstream))

@@ -49,6 +49,11 @@ type Server struct {
 	Onboard *onboard.Client
 	// Chat 是 /code/v1 投影策略（工作目录根、只读权限模式、成本上限、限流）。
 	Chat ChatPolicy
+	// ChatSessionTTL / ChatSessionMax：/code/v1 多轮会话池参数（0 时用默认 10m / 32）。
+	ChatSessionTTL time.Duration
+	ChatSessionMax int
+	chatSessMu     sync.Mutex
+	chatSessPool   *chatSessionPool
 	// Keys 面板新建的下游调用密钥；nil = 未启用。
 	Keys *clientkeys.Store
 	// Redirects 面板维护的 /v1 模型重定向规则；nil = 未启用。

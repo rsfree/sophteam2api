@@ -221,6 +221,11 @@ type engineMeta struct {
 	sawUsage bool
 	// 已补估或完成累计差分时，零值就是本轮的实际增量。
 	accounted bool
+	// truncated 标记本轮正文被 max_tokens / stop 截断（流式路径由 chatStream 回填），
+	// 供多轮会话池判断引擎内部输出与客户端收到的内容是否一致。
+	truncated bool
+	// reply 是流式路径下实际下发给客户端的正文（供多轮会话校验历史回放）。
+	reply string
 }
 
 func engineMetaMap(m engineMeta) map[string]any {
@@ -576,13 +581,43 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		s.driveToolSession(w, r, req, ts, &rec)
 		return
 	}
-	events, errs, err := s.openChatStream(r.Context(), runReq, model)
+	// 普通（无客户端工具、无思考参数）请求复用长驻引擎会话：同一段历史在引擎侧
+	// 保持同一前缀，才能稳定命中上游 prompt cache（见 chat_session_cache.go）。
+	var cs *chatSession
+	var chatPool *chatSessionPool
+	var chatHashes []string
+	var csRawCredits float64
+	var csReply string
+	var csKeep bool
+	defer func() {
+		if cs != nil {
+			s.finishChatSession(cs, csKeep, csRawCredits, csReply, chatPool, chatHashes, len(req.Messages))
+		}
+	}()
+	var events <-chan []byte
+	var errs <-chan error
+	if !hasThinkingParams(runReq) {
+		chatPool = s.chatSessions()
+		chatHashes = chatSessionHashes(owner, model, workdir, runReq, req.Messages)
+		cs, events, errs, err = s.openChatSession(r.Context(), chatPool, owner, model, workdir, runReq, req.Messages, chatHashes)
+	} else {
+		events, errs, err = s.openChatStream(r.Context(), runReq, model)
+	}
 	if err != nil {
 		s.chatMapEngineError(w, err)
 		return
 	}
 
 	if req.Stream {
+		if cs != nil {
+			meta := s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), events, errs)
+			csRawCredits = meta.Credits
+			csReply = meta.reply
+			meta.Credits = cs.creditDelta(csRawCredits)
+			meta.record(&rec)
+			csKeep = r.Context().Err() == nil && sw.status == http.StatusOK && !sw.streamErr && !meta.truncated && cs.sess.Alive()
+			return
+		}
 		tap := &creditTap{}
 		meta := s.chatStream(w, r, displayModel, model, parseOutputLimits(&req), tap.wrap(events), errs)
 		meta.record(&rec)
@@ -594,6 +629,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	out, err := collectCompletion(events, errs)
 	out.Engine = out.Engine.withEstimates(out.Content, s.usageWindow(model))
+	if cs != nil {
+		csRawCredits = out.Engine.Credits
+		out.Engine.Credits = cs.creditDelta(csRawCredits)
+	}
 	out.Engine.record(&rec)
 	if err != nil {
 		s.chatMapEngineError(w, err)
@@ -640,7 +679,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			displayModel, out.Engine.Credits, out.Engine.DurationMS, out.Engine.NumTurns)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(resp)
+	if encErr := json.NewEncoder(w).Encode(resp); encErr == nil && cs != nil {
+		csReply = content
+		csKeep = !truncated && r.Context().Err() == nil
+	}
 }
 
 type toolCall struct {
@@ -705,6 +747,8 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 	}
 	defer func() {
 		meta = meta.withEstimates(content.String(), window)
+		meta.truncated = limited
+		meta.reply = content.String()
 		if sw, ok := w.(*statusWriter); ok && !complete {
 			sw.streamErr = true
 		}
