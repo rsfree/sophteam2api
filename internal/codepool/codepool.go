@@ -73,6 +73,15 @@ type Quota struct {
 	OrgID         string   `json:"org_id,omitempty"`
 }
 
+// 选号模式（SOPHTEAM_CODEPOOL_MODE / 面板「调度」）。
+const (
+	// ScheduleFill 紧着刷：总是选调度窗口里最靠前的可用账号，直到它取 SAT 失败
+	// （402 冷却）才换下一个；新会话也落到同一个号上，一个号刷完再开下一个。
+	ScheduleFill = "fill"
+	// ScheduleRoundRobin 在调度窗口内按游标轮询（旧行为）。
+	ScheduleRoundRobin = "rr"
+)
+
 // Pool Code 池。
 type Pool struct {
 	mu       sync.Mutex
@@ -87,6 +96,12 @@ type Pool struct {
 	// 反复重试必然继续 402。若冷却很短，轮询会在每次到期后把全池死号挨个试一遍
 	// （实测 102 个死号 ×0.3s ≈ 30s，首个请求/目录握手被拖到超时）。
 	cooldownExhausted time.Duration
+	// schedMode / schedBatch：选号调度。schedBatch 是调度窗口大小——只有池内顺序
+	// 最靠前的 schedBatch 个可用账号参与调度（「开启」），其余账号休眠不接流量；
+	// 窗口内的号被耗尽（402 冷却）后，后面的号自动补进窗口。
+	// fill 模式下窗口内只打第 1 个（batch 无实际影响）；rr 模式下窗口内轮询。
+	schedMode  string
+	schedBatch int
 }
 
 // defaultCooldownExhausted 是 402 quota_exhausted 的默认冷却时长（可用
@@ -149,6 +164,8 @@ type View struct {
 	Cooling       bool   `json:"cooling"`
 	LastError     string `json:"last_error,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
+	// InWindow 当前是否在调度窗口内（= 参与选号；窗口大小见 Schedule 的 batch）。
+	InWindow bool `json:"in_window,omitempty"`
 	// 额度快照 + 实时用量
 	PlanCode      string   `json:"plan_code,omitempty"`
 	QuotaCredits  float64  `json:"quota_credits,omitempty"`
@@ -183,6 +200,9 @@ type indexEntry struct {
 type indexDoc struct {
 	Version  int          `json:"version"`
 	Accounts []indexEntry `json:"accounts"`
+	// Mode / Batch 面板保存过的调度策略（有则覆盖启动 env）。
+	Mode  string `json:"mode,omitempty"`
+	Batch int    `json:"batch,omitempty"`
 }
 
 // New 构造。primary 为第 0 个账号（可为 nil）；tpl 用于派生新账号的 sat.Service（忽略 StatePath）。
@@ -191,7 +211,7 @@ func New(dir string, tpl sat.Config, primary Provider, primaryLabel string) *Poo
 		primaryLabel = "主账号（SAT 通道）"
 	}
 	tpl.StatePath = ""
-	p := &Pool{dir: dir, tpl: tpl, logf: func(string, ...any) {}}
+	p := &Pool{dir: dir, tpl: tpl, logf: func(string, ...any) {}, schedMode: ScheduleFill, schedBatch: 1}
 	if primary != nil {
 		p.accounts = append(p.accounts, &Account{
 			ID: "primary", Label: primaryLabel, Enabled: true, Primary: true,
@@ -223,6 +243,95 @@ func (p *Pool) exhaustedCooldown() time.Duration {
 		return p.cooldownExhausted
 	}
 	return defaultCooldownExhausted
+}
+
+func normalizeScheduleMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case ScheduleFill:
+		return ScheduleFill
+	case ScheduleRoundRobin:
+		return ScheduleRoundRobin
+	}
+	return ""
+}
+
+// SetScheduleDefaults 设置进程启动时的默认调度策略（来自 env），不落盘；
+// 若索引里已有面板保存过的值，Load 时会以索引为准。
+func (p *Pool) SetScheduleDefaults(mode string, batch int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m := normalizeScheduleMode(mode); m != "" {
+		p.schedMode = m
+	}
+	if batch > 0 {
+		p.schedBatch = batch
+	}
+}
+
+// Schedule 返回当前调度策略（mode=fill|rr，batch=调度窗口大小）。
+func (p *Pool) Schedule() (mode string, batch int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m := p.schedMode
+	if m == "" {
+		m = ScheduleFill
+	}
+	b := p.schedBatch
+	if b < 1 {
+		b = 1
+	}
+	return m, b
+}
+
+// SetSchedule 更新调度策略并落盘（面板 PATCH /code/schedule）。
+// mode 为空 / batch 为 0 表示该项不改；非法参数返回错误且不改动现状。
+func (p *Pool) SetSchedule(mode string, batch int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	nm := p.schedMode
+	if strings.TrimSpace(mode) != "" {
+		nm = normalizeScheduleMode(mode)
+		if nm == "" {
+			return fmt.Errorf("未知调度模式 %q（可选 fill / rr）", mode)
+		}
+	}
+	if batch < 0 || batch > 100000 {
+		return fmt.Errorf("batch 超出范围（1–100000）")
+	}
+	nb := p.schedBatch
+	if batch > 0 {
+		nb = batch
+	}
+	if nb < 1 {
+		nb = 1
+	}
+	p.schedMode, p.schedBatch = nm, nb
+	if err := p.saveLocked(); err != nil {
+		return err
+	}
+	p.record("info", "schedule", nil, fmt.Sprintf("调度策略更新：mode=%s batch=%d", nm, nb))
+	return nil
+}
+
+// schedWindowLocked 返回当前参与调度的账号窗口：按池内顺序取前 schedBatch 个可用账号
+// （跳过 tried）。窗口外的账号处于休眠——不接新流量，也不参与轮询。
+// 调用方需持有 p.mu。
+func (p *Pool) schedWindowLocked(now time.Time, tried map[string]bool) []*Account {
+	batch := p.schedBatch
+	if batch < 1 {
+		batch = 1
+	}
+	out := make([]*Account, 0, batch)
+	for _, a := range p.accounts {
+		if len(out) >= batch {
+			break
+		}
+		if tried[a.ID] || !a.usableLocked(now) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 func (p *Pool) indexPath() string { return filepath.Join(p.dir, "code-accounts.json") }
@@ -289,6 +398,13 @@ func (p *Pool) Load() error {
 		acct.LastError = e.LastError
 		p.accounts = append(p.accounts, acct)
 	}
+	// 面板保存过的调度策略覆盖启动 env 默认值。
+	if m := normalizeScheduleMode(doc.Mode); m != "" {
+		p.schedMode = m
+	}
+	if doc.Batch > 0 {
+		p.schedBatch = doc.Batch
+	}
 	return nil
 }
 
@@ -296,7 +412,7 @@ func (p *Pool) saveLocked() error {
 	if p.dir == "" {
 		return nil
 	}
-	doc := indexDoc{Version: 1}
+	doc := indexDoc{Version: 1, Mode: p.schedMode, Batch: p.schedBatch}
 	for _, a := range p.accounts {
 		if a.Primary {
 			continue
@@ -563,6 +679,15 @@ func (p *Pool) List() []View {
 	for _, a := range accts {
 		out = append(out, p.viewOf(a, now))
 	}
+	// 标记当前调度窗口内（参与选号）的账号，面板显示「调度中」。
+	win := p.schedWindowLocked(now, nil)
+	inWin := make(map[string]bool, len(win))
+	for _, a := range win {
+		inWin[a.ID] = true
+	}
+	for i := range out {
+		out[i].InWindow = inWin[out[i].ID]
+	}
 	p.mu.Unlock()
 
 	type usageProv interface {
@@ -742,14 +867,14 @@ func (p *Pool) SAT(ctx context.Context) (string, error) {
 
 // SATExpiring 从池里取 SAT 与到期时间（unix 毫秒）。逐个尝试，失败账号冷却并继续。
 //
-// 选号顺序（2026-12-24 起）：
-//   - ctx 带选号槽且槽里已 pin 了账号（同一引擎会话的后续续签）→ 优先用该账号；
-//   - 否则按游标轮询（round-robin）从下一个账号开始找可用账号；
+// 选号顺序（2026-12-24 调度策略，mode + batch 见 SetSchedule）：
+//   - 先算「调度窗口」：池内顺序最靠前的 batch 个可用账号（启用 / 已登录 / 未冷却），
+//     窗口外的账号休眠，不接新流量；
+//   - ctx 带选号槽且槽里已 pin 的账号仍在窗口内 → 沿用（同一引擎会话续签不换号）；
+//   - 否则在窗口内按模式选号：
+//     fill（默认）→ 窗口第 1 个，紧着一个号刷，它 402 冷却后自动换下一个；
+//     rr → 从游标起在窗口内轮询（旧行为）；
 //   - 失败（401/402/quota_exhausted 等）冷却该账号并继续找下一个，选中结果写入槽。
-//
-// 旧实现总是从 accounts[0] 开始找第一个可用账号（pickLocked 是死代码），
-// 导致首个账号不冷却就永远独占流量（线上实测 104 个号里 1 个号 61 万次、
-// 其余 103 个 0 次）；面板请求日志也没有账号字段可展示。
 func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 	slot := pickSlotFrom(ctx)
 	var lastErr error
@@ -757,30 +882,36 @@ func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 	for {
 		p.mu.Lock()
 		now := time.Now()
-		n := len(p.accounts)
+		win := p.schedWindowLocked(now, tried)
 		var cand *Account
-		// 1) 会话 pin 住的账号仍可用 → 直接沿用（不移动游标）。
-		if slot != nil {
-			if pin := slot.Get().ID; pin != "" && !tried[pin] {
-				for _, a := range p.accounts {
-					if a.ID == pin && a.usableLocked(now) {
+		// 1) 会话 pin 住的账号仍在调度窗口内 → 沿用（不换号，prompt cache 前缀不变）。
+		if slot != nil && len(win) > 0 {
+			if pin := slot.Get().ID; pin != "" {
+				for _, a := range win {
+					if a.ID == pin {
 						cand = a
 						break
 					}
 				}
 			}
 		}
-		// 2) 未 pin 或 pin 的账号不可用 → 从游标位置轮询下一个可用账号。
-		if cand == nil {
-			for i := 0; i < n; i++ {
-				idx := (p.cursor + i) % n
-				a := p.accounts[idx]
-				if tried[a.ID] || !a.usableLocked(now) {
-					continue
+		// 2) 否则在窗口内选号：fill = 窗口第一个；rr = 从游标起在窗口内轮询。
+		if cand == nil && len(win) > 0 {
+			if p.schedMode == ScheduleRoundRobin {
+				n := len(p.accounts)
+				for i := 0; i < n && cand == nil; i++ {
+					idx := (p.cursor + i) % n
+					a := p.accounts[idx]
+					for _, w := range win {
+						if w == a {
+							cand = a
+							p.cursor = (idx + 1) % n
+							break
+						}
+					}
 				}
-				cand = a
-				p.cursor = (idx + 1) % n
-				break
+			} else {
+				cand = win[0]
 			}
 		}
 		if cand != nil {

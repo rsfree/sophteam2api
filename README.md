@@ -133,6 +133,7 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 | POST | `/panel/api/code/accounts/{id}/reset` \| `/quota` | 清冷却 / 用 Web 会话刷新额度快照 |
 | POST | `/panel/api/code/accounts/reset-all` | 清全部账号冷却（充值 / 赠金到账后批量解除 402 冷却） |
 | POST | `/panel/api/code/accounts/quota-sync` | 批量补额度（按 JWT userId 自动匹配池内账号） |
+| PATCH | `/panel/api/code/schedule` | 更新选号调度策略 `{mode:"fill"\|"rr", batch:N}`（省略的字段不改；立即生效并落盘，重启仍生效） |
 | POST | `/panel/api/code/credential` | 用 Web 会话换一份 code 凭证（`save=true` 写主账号 SAT） |
 | GET | `/panel/api/code/status` \| `/models` | 引擎状态 / 模型目录（含窗口元数据：maxInputTokens / maxOutputTokens / availableContextWindows / defaultContextWindow / originPriceFactor） |
 | POST | `/panel/api/code/run` | 直接驱动引擎（SSE 原始事件，管理面） |
@@ -152,7 +153,7 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 
 | 视图 | 锚点 | 内容 |
 |---|---|---|
-| **账号池** | `#accounts` | Code 池统计 5 卡；账号表（名称/已登录/租约/状态/额度/**预付余额**/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态。**预付余额** = 充值余额 + 赠送余额（快照里由可用余额扣掉信控额度得出），租约准入只看这一项：`0` 显示红色「¥0 无预付」（取 SAT 恒 402），旧快照无该字段显示「未知」，点「补额度」刷新后出现 |
+| **账号池** | `#accounts` | Code 池统计 5 卡；**调度控件**「调度」（`紧着刷 fill` / `轮询 rr`）+「批次」（batch 窗口大小，1–9999）改完即保存（PATCH `/panel/api/code/schedule`）；当前调度窗口内的账号名称旁带绿色「调度中」标签；账号表（名称/已登录/租约/状态/额度/**预付余额**/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态。**预付余额** = 充值余额 + 赠送余额（快照里由可用余额扣掉信控额度得出），租约准入只看这一项：`0` 显示红色「¥0 无预付」（取 SAT 恒 402），旧快照无该字段显示「未知」，点「补额度」刷新后出现 |
 | **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手。同页下方「**模型重定向**」：左边客户端调用名 → 右边引擎模型名（带目录 datalist 下拉），`+ 添加一行` / 删除行 / `保存重定向`（回车即保存），保存后下一个请求即按新映射改写（见 §2.2） |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
@@ -163,7 +164,18 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 它确认设备码并兑换 Code 凭证入池，再用同一条会话查一份额度快照（REWARD credits / 余额）。
 `SOPHTEAM_ADMIN_KEY` 必须是随机值（面板公网可达）。
 
-## 5. Code 池与选号（轮询）
+## 5. Code 池与选号（调度策略：fill / rr + batch）
+
+**调度策略**由 `mode` + `batch`（调度窗口）两个参数决定：面板账号池右上「调度 / 批次」即改即生效
+（`PATCH /panel/api/code/schedule`），改动落盘 `code-accounts.json` 顶层 `mode`/`batch`，重启后仍生效；
+没有落盘值时取环境变量 `SOPHTEAM_CODEPOOL_MODE`（默认 `fill`）/ `SOPHTEAM_CODEPOOL_BATCH`（默认 `1`）。
+
+- **调度窗口（batch）**：只有池内顺序**最靠前**的 `batch` 个可用账号（启用 / 已登录 / 未冷却）参与调度
+  （「开启」），其余账号休眠、不接流量；窗口里的号耗尽（402 冷却）后，后面的号自动补进窗口。
+  面板上窗口内的账号名称旁显示「调度中」。
+- **`fill`（默认，紧着刷）**：总是选窗口第 1 个账号，一个号刷到取 SAT 失败（402 冷却）才换下一个；
+  新会话也落到同一个号上（`batch` 在 fill 下只决定「前 N 个」的候选集合，实际只打第 1 个）。
+- **`rr`（轮询）**：在窗口内按游标轮转（旧行为）；配 `batch=N` 即「每次开 N 个号轮询，耗尽一个补一个」。
 
 凭证来源：每个账号 = 一次设备授权（`sat.Service`，状态文件 `data/sat.json` 为主账号，其余
 `data/code-<id>.json`，索引 `data/code-accounts.json`）。`/code` 与 `/code/v1` 每次请求取 SAT，
@@ -171,12 +183,11 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 
 **选号顺序**（`codepool.Pool.SATExpiring`）：
 
-1. **会话 pin 优先**：每个引擎会话持有自己的选号槽（`codepool.PickSlot`）。新建会话时按游标
-   轮询选中一个可用账号并 pin 住；同一会话后续的续签都沿用该账号（prompt cache 前缀与
-   账号一致，不中途换号）。
-2. **游标轮询（round-robin）**：未 pin 或 pin 的账号已不可用（冷却 / 禁用 / 未登录）时，从
-   上次选中的下一个位置开始找可用账号，选中后游标前移一位。多个并发请求 / 新会话因此
-   均匀落到池内各账号（旧实现永远从第一个可用账号开始，会导致首个账号独占流量）。
+1. **会话 pin 优先**：每个引擎会话持有自己的选号槽（`codepool.PickSlot`）。新建会话时按调度策略
+   选中一个账号并 pin 住；同一会话后续的续签都沿用该账号（只要它仍在调度窗口内，prompt cache
+   前缀与账号一致，不中途换号）。
+2. **窗口内选号**：未 pin 或 pin 的账号已不在窗口（冷却 / 禁用 / 未登录 / 被移出窗口）时，
+   `fill` 取窗口第 1 个、`rr` 从游标起在窗口内轮询下一个可用账号。
 3. **失败冷却换号**：取 SAT 失败按错误分类冷却该账号并继续找下一个：
    `quota_exhausted / 402` → **6 小时**（`SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED`）；`401 / unauthorized` → 60 秒；
    其余 → 30 秒。选中结果写入选号槽（换号后同一会话也改用新账号）。
@@ -251,6 +262,8 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_CODEPOOL_KEEPALIVE` | `30m` | Code 池保活检查间隔（`0` 关闭） |
 | `SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD` | `15m` | 距过期 ≤ lead 才续期 |
 | `SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED` | `6h` | 402 `quota_exhausted`（预付余额为 0）的冷却时长；冷却状态落盘，重启不丢 |
+| `SOPHTEAM_CODEPOOL_MODE` | `fill` | 选号调度模式：`fill` 紧着窗口第一个号刷，402 冷却才换下一个；`rr` 在调度窗口内轮询。面板保存过的值优先 |
+| `SOPHTEAM_CODEPOOL_BATCH` | `1` | 调度窗口大小：只开启池内顺序最靠前的 N 个可用账号参与调度，其余休眠；耗尽一个补一个 |
 | `SOPHTEAM_CODE_ENGINE` | macOS 默认路径 | SophCode 引擎（`qodercli`）路径 |
 | `SOPHTEAM_CODE_WORKDIR` | 进程工作目录 | 未指定目录头时的默认工作目录 |
 | `SOPHTEAM_CODE_MODEL` | `auto` | 省略 `model` 时的默认模型 |

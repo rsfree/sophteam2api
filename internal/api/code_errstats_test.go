@@ -178,6 +178,7 @@ printf '%s\n' '{"type":"result","usage":{"input_tokens":3,"output_tokens":2}}'
 	if _, err := pool.Add("p2", &fakeSAT{tok: "sat-2", logged: true}); err != nil {
 		t.Fatal(err)
 	}
+	pool.SetSchedule(codepool.ScheduleRoundRobin, 2) // 本用例验证游标轮询落到 p1、p2（窗口 = 2 个号）
 	s := &Server{
 		AdminKey: randToken(16), LocalKey: randToken(16), CodeAllowLocalKey: true, ReqLog: reqlog.New(32),
 		CodePool: pool,

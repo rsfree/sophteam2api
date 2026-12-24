@@ -390,10 +390,39 @@ async function loadCodePool() {
     ['累计请求', fmt(st.requests)],
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+  syncScheduleUi(cpData.schedule);
   renderCodePoolRows();
   renderCodePoolEvents();
   // 在「账号池」页签上时每 8 秒自动刷新（冷却到期/换号命中会自己变）
   if (view === 'accounts') cpTimer = setTimeout(() => { if (view === 'accounts') loadCodePool().catch(() => {}); }, 8000);
+}
+
+// syncScheduleUi 把服务端调度策略（cpData.schedule）回填到「调度 / 批次」控件。
+function syncScheduleUi(sch) {
+  const sel = $('cpMode'), inp = $('cpBatch'), hint = $('cpSchedHint');
+  if (!sel || !inp) return;
+  const mode = (sch && sch.mode) || 'fill';
+  const batch = (sch && sch.batch) || 1;
+  if (document.activeElement !== sel) sel.value = mode;
+  if (document.activeElement !== inp) inp.value = batch;
+  if (hint) {
+    hint.textContent = mode === 'rr'
+      ? '轮询：只在前 ' + batch + ' 个可用号里轮转'
+      : (batch > 1 ? '紧着刷：只打第 1 个可用号（批次 ' + batch + ' 下其余号仅保留既有会话）' : '紧着刷：第 1 个号 402 冷却后自动换下一个');
+  }
+}
+
+// saveSchedule 面板改「调度 / 批次」→ PATCH /code/schedule，立即生效并落盘。
+async function saveSchedule() {
+  const mode = $('cpMode').value;
+  let batch = parseInt($('cpBatch').value, 10);
+  if (!(batch >= 1)) batch = 1;
+  try {
+    const r = await api('/code/schedule', { method: 'PATCH', body: JSON.stringify({ mode: mode, batch: batch }) });
+    const sch = (r && r.schedule) || { mode: mode, batch: batch };
+    toast('调度已更新：' + (sch.mode === 'rr' ? '轮询' : '紧着刷') + ' · 批次 ' + sch.batch, 'ok');
+    await loadCodePool();
+  } catch (e) { if (e.status !== 401) toast(e.message || '调度设置失败', 'err'); }
 }
 
 function renderCodePoolRows() {
@@ -402,7 +431,7 @@ function renderCodePoolRows() {
     const cls = !a.enabled ? 'off' : (a.cooling ? 'cool' : '');
     return `<tr class="${cls}">
     <td class="mark"><i></i></td>
-    <td class="who"><div class="nm">${esc(a.label || a.id)}${a.primary ? ' <span class="tag mute">主账号</span>' : ''}</div>
+    <td class="who"><div class="nm">${esc(a.label || a.id)}${a.primary ? ' <span class="tag mute">主账号</span>' : ''}${a.in_window ? ' <span class="tag ok" title="当前调度窗口内：参与选号（窗口大小 = batch）">调度中</span>' : ''}</div>
       <div class="id">${esc(a.id)}</div></td>
     <td>${a.logged_in ? '<span class="tag ok">已登录</span>' : '<span class="tag bad">未登录</span>'}</td>
     <td>${a.has_lease ? '<span class="tag ok">有</span>' : '<span class="tag mute">无</span>'}</td>
@@ -1009,6 +1038,8 @@ function bind() {
   });
   $('cpNew').onclick = openAddCodeAccount;
   $('cpQuotaSync').onclick = openQuotaSync;
+  $('cpMode').onchange = saveSchedule;
+  $('cpBatch').onchange = saveSchedule;
   $('cpResetAll').onclick = async () => {
     if (!confirm('清空全部账号的冷却与最近错误？')) return;
     try {

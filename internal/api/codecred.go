@@ -31,6 +31,7 @@ func (s *Server) registerCodeCredential(mux *http.ServeMux, p string) {
 	mux.HandleFunc("POST "+p+"/code/accounts/reset-all", s.codeAccountResetAll)
 	mux.HandleFunc("POST "+p+"/code/accounts/{id}/quota", s.codeAccountQuota)
 	mux.HandleFunc("POST "+p+"/code/accounts/quota-sync", s.codeAccountQuotaSync)
+	mux.HandleFunc("PATCH "+p+"/code/schedule", s.codeSchedule)
 }
 
 func (s *Server) codePoolGuard(w http.ResponseWriter, r *http.Request) bool {
@@ -50,12 +51,37 @@ func (s *Server) codeAccounts(w http.ResponseWriter, r *http.Request) {
 	if !s.codePoolGuard(w, r) {
 		return
 	}
+	mode, batch := s.CodePool.Schedule()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"accounts": s.CodePool.List(),
 		"stats":    s.CodePool.Stats(),
 		"events":   s.CodePool.Events(100),
+		"schedule": map[string]any{"mode": mode, "batch": batch},
 	})
+}
+
+// codeSchedule 更新选号调度策略：mode=fill（紧着一个号刷）| rr（窗口内轮询），
+// batch=调度窗口大小（池内顺序最靠前的 batch 个可用账号参与调度，其余休眠）。
+// 改完即生效并落盘（code-accounts.json 顶层 mode/batch），重启后仍生效。
+func (s *Server) codeSchedule(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	var req struct {
+		Mode  string `json:"mode"`
+		Batch int    `json:"batch"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	if err := s.CodePool.SetSchedule(req.Mode, req.Batch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	mode, batch := s.CodePool.Schedule()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "schedule": map[string]any{"mode": mode, "batch": batch}})
 }
 
 // codeAccountAdd 用 Web 会话换一份 code 凭证并加入 Code 池（不覆盖主 SAT 登录）。

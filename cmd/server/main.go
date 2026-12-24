@@ -52,6 +52,10 @@ type config struct {
 	CodePoolKeepAliveLead time.Duration
 	// CodePoolCooldownExhausted 402 quota_exhausted 的冷却时长（默认 6h）
 	CodePoolCooldownExhausted time.Duration
+	// CodePoolMode / CodePoolBatch 选号调度策略：fill 紧着一个号刷 / rr 窗口内轮询；
+	// batch 为调度窗口大小（前 N 个可用号参与调度）。面板保存过的值优先。
+	CodePoolMode  string
+	CodePoolBatch int
 
 	// SophCode 编码代理
 	CodeEngine     string
@@ -129,8 +133,14 @@ func main() {
 		Logf:          log.Printf,
 	}, satSvc, "")
 	codePool.SetLogf(log.Printf)
+	// 调度策略 env 默认（fill + batch 1）；索引里若存过面板设置，Load 会覆盖它。
+	codePool.SetScheduleDefaults(cfg.CodePoolMode, cfg.CodePoolBatch)
 	if err := codePool.Load(); err != nil {
 		log.Printf("[codepool] 载入账号索引失败: %v", err)
+	}
+	{
+		mode, batch := codePool.Schedule()
+		log.Printf("[codepool] 调度策略 mode=%s batch=%d", mode, batch)
 	}
 	// 402 quota_exhausted 冷却时长（预付余额为 0 的号不是瞬时限流；默认 6h，避免每 10 分钟全池扫一遍）。
 	codePool.SetCooldownExhausted(cfg.CodePoolCooldownExhausted)
@@ -238,6 +248,8 @@ func loadConfig() config {
 		CodePoolKeepAlive:         envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE", 30*time.Minute),
 		CodePoolKeepAliveLead:     envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD", 15*time.Minute),
 		CodePoolCooldownExhausted: envDuration("SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED", 6*time.Hour),
+		CodePoolMode:              envOr("SOPHTEAM_CODEPOOL_MODE", codepool.ScheduleFill),
+		CodePoolBatch:             envInt("SOPHTEAM_CODEPOOL_BATCH", 1),
 
 		CodeEngine:     envOr("SOPHTEAM_CODE_ENGINE", "/Applications/Sophteam.app/Contents/Resources/engine/sophcode-engine"),
 		CodeWorkDir:    envOr("SOPHTEAM_CODE_WORKDIR", cwdOr("/tmp")),

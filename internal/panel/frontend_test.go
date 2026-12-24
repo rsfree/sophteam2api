@@ -24,6 +24,9 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		`模型重定向`, `保存重定向`,
 		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
 		`>预付余额</th>`, // 预付余额（充值+赠送，可用余额扣掉信控）独立列
+		// 调度控件：mode（fill 紧着刷 / rr 轮询）+ batch（调度窗口大小）
+		`id="cpMode"`, `id="cpBatch"`, `id="cpSchedHint"`, `value="fill"`, `value="rr"`,
+		`紧着刷 fill`, `轮询 rr`, `>调度`, `>批次`,
 		`可用余额 = 充值 + 赠送 + 信控 − 欠费`,
 		// 模型视图（参考 xhx2api #models）：筛选条 + 表格列
 		`id="mdFilter"`, `id="mdQ"`, `id="mdCap"`, `id="mdSort"`, `id="mdCount"`, `id="mdReset"`,
@@ -69,6 +72,9 @@ func TestPanelScriptWiring(t *testing.T) {
 		"api('/code/error_stats?hours='", "async function loadErrorStats(", "function renderErrorStats(",
 		"function errUpstreamHtml(", "function errClientHtml(", "function errSpark(",
 		"function prepaidCell(", "预付余额", "无预付", "含信控 ¥",
+		// 调度策略控件：同步 / 保存（PATCH /code/schedule）+ 窗口内账号「调度中」标签
+		"function syncScheduleUi(", "async function saveSchedule(", "api('/code/schedule'", "--",
+		"method: 'PATCH'", "调度中", "in_window", "cpMode", "cpBatch", "cpSchedHint",
 		"e.account_label", "loadErrorStats();", "loadCodePool()",
 		"accounts: {", "errors:   {", "ttl: '错误分布'",
 		// 模型视图：加载 / 渲染 / 筛选排序 / 实测统计 / 点击复制

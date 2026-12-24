@@ -323,6 +323,16 @@ table.acc.err-pairs td { vertical-align: top; }
         <header>
           <h3>Code 账号池 <span class="hint">多账号 SAT 凭证 · /code/v1 自动轮询，401/402 冷却换号 · 改动即时落盘</span></h3>
           <div class="grow"></div>
+          <label class="sched" title="选号调度策略。fill：紧着第一个可用号刷，取 SAT 失败(402)才换下一个；rr：在调度窗口内轮询">调度
+            <select class="xs" id="cpMode">
+              <option value="fill">紧着刷 fill</option>
+              <option value="rr">轮询 rr</option>
+            </select>
+          </label>
+          <label class="sched" title="调度窗口（batch）：只开启池内顺序最靠前的 N 个可用账号参与调度，其余休眠不接流量；窗口内的号耗尽（402 冷却）后后面的号自动补进来。fill 模式下始终只打窗口第 1 个">批次
+            <input class="xs" id="cpBatch" type="number" min="1" max="9999" step="1" style="width:64px">
+          </label>
+          <span class="note" id="cpSchedHint"></span>
           <button class="xs" id="cpResetAll" title="清空全部账号的冷却与最近错误（充值 / 赠金到账后点这里重试 402 账号）">清全部冷却</button>
           <button class="xs" id="cpQuotaSync">批量补额度</button>
           <button class="xs primary" id="cpNew">添加账号</button>

@@ -27,6 +27,7 @@ func newTestPool(t *testing.T) (*Pool, map[string]*fakeProv) {
 // 轮询选号：连续取 SAT 应按游标依次轮到每个账号，而不是永远用第一个可用账号。
 func TestRoundRobinSelection(t *testing.T) {
 	pool, provs := newTestPool(t)
+	pool.SetSchedule(ScheduleRoundRobin, 3) // 轮询是显式策略（默认 fill）；窗口取满 3 个号即旧的全局轮询
 	var got []string
 	for i := 0; i < 6; i++ {
 		tok, _, err := pool.SATExpiring(context.Background())
@@ -51,6 +52,7 @@ func TestRoundRobinSelection(t *testing.T) {
 // 同一选号槽（= 同一引擎会话）首次选中后 pin 住，后续续签沿用同一账号；新槽按游标轮询。
 func TestPickSlotPinsAccount(t *testing.T) {
 	pool, _ := newTestPool(t)
+	pool.SetSchedule(ScheduleRoundRobin, 3) // 窗口取满 3 个号，新会话才有「下一个」可轮
 	ctx1, slot1 := WithPickSlot(context.Background())
 	tok1, _, err := pool.SATExpiring(ctx1)
 	if err != nil {
