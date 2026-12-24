@@ -558,6 +558,10 @@ func (r *Runner) Catalog(ctx context.Context) ([]Model, error) {
 	// 逐个试到可用账号（每个 ~0.3s，100 个约 30s），25s 会把握手截断在半路。
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	// 选号槽：同一次 Catalog 会话里的两次取 SAT（开头预检 + 引擎 fetch_service_account_token）
+	// 必须 pin 在同一个账号上。否则第二次会按游标轮到下一个账号——在池里有大量 402 死号时
+	// 会再扫半池死号（实测多花 ~16s）。
+	ctx, _ = codepool.EnsurePickSlot(ctx)
 	if _, _, err := r.cfg.SAT.SATExpiring(ctx); err != nil {
 		return nil, err
 	}
