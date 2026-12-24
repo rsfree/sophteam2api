@@ -335,6 +335,10 @@ func (s *Server) quotaFromWebSession(ctx context.Context, rawToken string) (code
 	}
 	if bal, berr := pc.Balance(ctx); berr == nil && bal != nil {
 		q.Balance, q.Gift = bal.CurrentBalance, bal.CurrentGiftBalance
+		// 预付余额 = 充值余额 + 赠送余额（可用余额扣掉信控）。租约准入只看这一项。
+		prepaid := bal.CurrentBalanceWithoutGift + bal.CurrentGiftBalance
+		q.Prepaid = &prepaid
+		q.CreditLimit, q.Debt = bal.CreditLimit, bal.CurrentDebt
 	}
 	if q.PlanCode == "" && q.Balance == 0 {
 		return q, fmt.Errorf("未取到套餐/余额（会话可能已失效）")

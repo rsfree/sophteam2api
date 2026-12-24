@@ -331,7 +331,11 @@ table.acc.err-pairs td { vertical-align: top; }
           <table class="acc">
             <thead><tr>
               <th class="mark" aria-label="状态"></th>
-              <th>名称</th><th>已登录</th><th>租约</th><th>状态</th><th>额度</th><th>用量(今日/本月)</th><th>请求 / 错误</th><th>最近使用</th><th>到期</th><th class="c-acts">操作</th>
+              <th>名称</th><th>已登录</th><th>租约</th><th>状态</th>
+              <th title="快照（点「补额度」刷新）：Token Plan credits 仅 stkp 使用；可用余额 = 充值 + 赠送 + 信控 − 欠费">额度</th>
+              <th title="预付余额 = 充值余额 + 赠送余额（可用余额扣掉信控）。租约准入只看这一项：0 则取 SAT 恒 402">预付余额</th>
+              <th title="code 凭证 /me 的调用次数限额（非 token / 非金额），不决定能否取 SAT">用量(今日/本月)</th>
+              <th title="本进程内选号成功 / 取 SAT 失败的次数（重启清零）">请求 / 错误</th><th>最近使用</th><th>到期</th><th class="c-acts">操作</th>
             </tr></thead>
             <tbody id="cpRows"></tbody>
           </table>

@@ -23,6 +23,8 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		`id="rdBox"`, `id="rdRows"`, `id="rdAdd"`, `id="rdSave"`, `id="rdNote"`, `id="rdModelList"`, `id="rdModelsErr"`,
 		`模型重定向`, `保存重定向`,
 		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
+		`>预付余额</th>`, // 预付余额（充值+赠送，可用余额扣掉信控）独立列
+		`可用余额 = 充值 + 赠送 + 信控 − 欠费`,
 		// 模型视图（参考 xhx2api #models）：筛选条 + 表格列
 		`id="mdFilter"`, `id="mdQ"`, `id="mdCap"`, `id="mdSort"`, `id="mdCount"`, `id="mdReset"`,
 		`id="mdReload"`, `id="mdBody"`, `id="mdNote"`,
@@ -66,6 +68,7 @@ func TestPanelScriptWiring(t *testing.T) {
 		"async function loadCodePool(", "function openAddCodeAccount(", "api('/code/accounts'",
 		"api('/code/error_stats?hours='", "async function loadErrorStats(", "function renderErrorStats(",
 		"function errUpstreamHtml(", "function errClientHtml(", "function errSpark(",
+		"function prepaidCell(", "预付余额", "无预付", "含信控 ¥",
 		"e.account_label", "loadErrorStats();", "loadCodePool()",
 		"accounts: {", "errors:   {", "ttl: '错误分布'",
 		// 模型视图：加载 / 渲染 / 筛选排序 / 实测统计 / 点击复制
@@ -450,5 +453,83 @@ process.stdout.write(JSON.stringify({ body: withRule, list, note, empty, errNote
 	}
 	if got.Added != "1|true" {
 		t.Errorf("addRow 结果不对: %q", got.Added)
+	}
+}
+
+// 账号表「预付余额」独立列：预付余额 = 充值 + 赠送（可用余额扣掉信控）。
+// 有预付 → 显示金额与拆分；预付 0 → 红色「¥0 无预付」；旧快照无字段 → 「未知」；无快照 → 「-」。
+func TestAccountsPrepaidColumnRender(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; skipping prepaid column render check")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function quotaCell(a)');
+const end = src.indexOf('function renderCodePoolEvents');
+if (start < 0 || end < 0) throw new Error('accounts cell block not found');
+const code = 'const esc = s => String(s == null ? "" : s);' +
+  'const money = n => Number(n).toFixed(2);' +
+  'const fmtCredits = v => String(Number(v || 0));' +
+  'const fmt = n => String(n || 0);' +
+  'const fmtTime = t => "T";' +
+  src.slice(start, end) +
+  '; globalThis.__ctx = { quotaCell, prepaidCell, usageCell };';
+const ctx = { Number, String, Math, Date, isNaN, parseInt, parseFloat, JSON };
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+const c = ctx.__ctx;
+const y8zI = { quota_credits: 2800, remain_credits: 2799, plan_code: 'REWARD', balance: 105.49, gift: 5.49, prepaid: 5.49, credit_limit: 100, quota_at: '2026-12-24T20:22:25+08:00' };
+const dead = { quota_credits: 2600, remain_credits: 2600, plan_code: 'REWARD', balance: 99.38, gift: 0, prepaid: 0, credit_limit: 100, quota_at: '2026-12-14T20:22:25+08:00' };
+const legacy = { quota_credits: 2400, remain_credits: 2400, plan_code: 'REWARD', balance: 99.38, quota_at: '2026-12-14T20:22:25+08:00' };
+const none = {};
+process.stdout.write(JSON.stringify({
+  yQuota: c.quotaCell(y8zI), yPre: c.prepaidCell(y8zI),
+  dQuota: c.quotaCell(dead), dPre: c.prepaidCell(dead),
+  lPre: c.prepaidCell(legacy), nPre: c.prepaidCell(none),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "accounts-prepaid-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	cmd := exec.Command(node, f.Name(), "app.js")
+	cmd.Dir = "."
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node render failed: %v\n%s", err, out)
+	}
+	var got struct {
+		YQuota string `json:"yQuota"`
+		YPre   string `json:"yPre"`
+		DQuota string `json:"dQuota"`
+		DPre   string `json:"dPre"`
+		LPre   string `json:"lPre"`
+		NPre   string `json:"nPre"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	if !strings.Contains(got.YQuota, "可用余额 ¥105.49") || !strings.Contains(got.YQuota, "含信控 ¥100.00") {
+		t.Errorf("额度列应展示可用余额与信控：%s", got.YQuota)
+	}
+	if !strings.Contains(got.YPre, "<b>¥5.49</b>") || !strings.Contains(got.YPre, "充值 0.00 + 赠金 5.49") {
+		t.Errorf("预付余额列应展示金额与充值/赠金拆分：%s", got.YPre)
+	}
+	if !strings.Contains(got.DQuota, "可用余额 ¥99.38") {
+		t.Errorf("额度列应展示可用余额：%s", got.DQuota)
+	}
+	if !strings.Contains(got.DPre, "无预付") || !strings.Contains(got.DPre, "tag bad") {
+		t.Errorf("预付余额为 0 应显示无预付警示：%s", got.DPre)
+	}
+	if !strings.Contains(got.LPre, "未知") || strings.Contains(got.LPre, "无预付") {
+		t.Errorf("旧快照应显示未知而非无预付：%s", got.LPre)
+	}
+	if !strings.Contains(got.NPre, ">-<") && !strings.Contains(got.NPre, ">-</span>") {
+		t.Errorf("无快照应显示 -：%s", got.NPre)
 	}
 }

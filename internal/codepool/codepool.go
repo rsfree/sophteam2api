@@ -55,15 +55,22 @@ type Account struct {
 }
 
 // Quota 账号额度快照（来自 Web 会话：REWARD credits / 余额）+ 实时用量（code token 的 /me）。
+//
+// Prepaid 是租约准入实际看的口径：充值余额 + 赠送余额（= 可用余额扣掉信控额度，
+// 不含欠费）。租约 POST /runtime/leases 只认它，Prepaid<=0 恒 402 quota_exhausted；
+// 用指针区分「旧快照没有该字段（未知）」与「已知为 0」。
 type Quota struct {
-	PlanCode      string  `json:"plan_code,omitempty"`
-	QuotaCredits  float64 `json:"quota_credits,omitempty"`
-	RemainCredits float64 `json:"remain_credits,omitempty"`
-	Balance       float64 `json:"balance,omitempty"`
-	Gift          float64 `json:"gift,omitempty"`
-	QuotaAt       string  `json:"quota_at,omitempty"`
-	UserID        string  `json:"user_id,omitempty"`
-	OrgID         string  `json:"org_id,omitempty"`
+	PlanCode      string   `json:"plan_code,omitempty"`
+	QuotaCredits  float64  `json:"quota_credits,omitempty"`
+	RemainCredits float64  `json:"remain_credits,omitempty"`
+	Balance       float64  `json:"balance,omitempty"`
+	Gift          float64  `json:"gift,omitempty"`
+	Prepaid       *float64 `json:"prepaid,omitempty"`
+	CreditLimit   float64  `json:"credit_limit,omitempty"`
+	Debt          float64  `json:"debt,omitempty"`
+	QuotaAt       string   `json:"quota_at,omitempty"`
+	UserID        string   `json:"user_id,omitempty"`
+	OrgID         string   `json:"org_id,omitempty"`
 }
 
 // Pool Code 池。
@@ -143,18 +150,21 @@ type View struct {
 	LastError     string `json:"last_error,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	// 额度快照 + 实时用量
-	PlanCode      string  `json:"plan_code,omitempty"`
-	QuotaCredits  float64 `json:"quota_credits,omitempty"`
-	RemainCredits float64 `json:"remain_credits,omitempty"`
-	Balance       float64 `json:"balance,omitempty"`
-	Gift          float64 `json:"gift,omitempty"`
-	QuotaAt       string  `json:"quota_at,omitempty"`
-	DailyUsed     int     `json:"daily_used"`
-	DailyLimit    int     `json:"daily_limit"`
-	MonthlyUsed   int     `json:"monthly_used"`
-	MonthlyLimit  int     `json:"monthly_limit"`
-	QuotaError    string  `json:"quota_error,omitempty"`
-	UserID        string  `json:"user_id,omitempty"`
+	PlanCode      string   `json:"plan_code,omitempty"`
+	QuotaCredits  float64  `json:"quota_credits,omitempty"`
+	RemainCredits float64  `json:"remain_credits,omitempty"`
+	Balance       float64  `json:"balance,omitempty"`
+	Gift          float64  `json:"gift,omitempty"`
+	Prepaid       *float64 `json:"prepaid,omitempty"`
+	CreditLimit   float64  `json:"credit_limit,omitempty"`
+	Debt          float64  `json:"debt,omitempty"`
+	QuotaAt       string   `json:"quota_at,omitempty"`
+	DailyUsed     int      `json:"daily_used"`
+	DailyLimit    int      `json:"daily_limit"`
+	MonthlyUsed   int      `json:"monthly_used"`
+	MonthlyLimit  int      `json:"monthly_limit"`
+	QuotaError    string   `json:"quota_error,omitempty"`
+	UserID        string   `json:"user_id,omitempty"`
 }
 
 type indexEntry struct {
@@ -521,6 +531,7 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 	q := a.quota
 	a.quotaMu.RUnlock()
 	v.PlanCode, v.QuotaCredits, v.RemainCredits, v.Balance, v.Gift, v.QuotaAt = q.PlanCode, q.QuotaCredits, q.RemainCredits, q.Balance, q.Gift, q.QuotaAt
+	v.Prepaid, v.CreditLimit, v.Debt = q.Prepaid, q.CreditLimit, q.Debt
 	v.UserID = q.UserID
 	if v.UserID == "" && a.svc != nil {
 		if up, ok := a.svc.(interface{ UserID() string }); ok {

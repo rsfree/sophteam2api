@@ -408,6 +408,7 @@ function renderCodePoolRows() {
     <td>${a.has_lease ? '<span class="tag ok">有</span>' : '<span class="tag mute">无</span>'}</td>
     <td>${!a.enabled ? '<span class="tag mute">已禁用</span>' : (a.cooling ? '<span class="tag warn">冷却至 ' + esc(fmtTime(a.cooldown_until)) + '</span>' : '<span class="tag ok">可用</span>')}</td>
     <td style="font-size:12px">${quotaCell(a)}</td>
+    <td style="font-size:12px">${prepaidCell(a)}</td>
     <td style="font-size:12px">${usageCell(a)}</td>
     <td class="num" title="${esc(a.last_error || '')}">${fmt(a.requests)} / <span style="color:${a.errors ? 'var(--bad)' : 'inherit'}">${fmt(a.errors)}</span></td>
     <td class="sub" style="font-size:11.5px">${a.last_used_at ? esc(fmtTime(a.last_used_at)) : '-'}</td>
@@ -419,7 +420,7 @@ function renderCodePoolRows() {
       ${a.primary ? '' : `<button class="danger" data-cpact="del" data-id="${esc(a.id)}">删除</button>`}
     </div></td>
   </tr>`;
-  }).join('') || '<tr><td colspan="11"><div class="empty"><div class="big">Code 池为空</div>点右上「添加账号」用 Web 会话换一份 code 凭证入池</div></td></tr>';
+  }).join('') || '<tr><td colspan="12"><div class="empty"><div class="big">Code 池为空</div>点右上「添加账号」用 Web 会话换一份 code 凭证入池</div></td></tr>';
   $('cpRows').querySelectorAll('[data-cpact]').forEach(b => {
     b.onclick = () => codePoolAction(b.dataset.cpact, b.dataset.id, b.dataset.on === '1');
   });
@@ -430,13 +431,30 @@ function quotaCell(a) {
   if (a.quota_credits || a.remain_credits) {
     parts.push('credits <b>' + fmtCredits(a.remain_credits) + '</b> / ' + fmtCredits(a.quota_credits) + (a.plan_code ? ' <span class="tag mute">' + esc(a.plan_code) + '</span>' : ''));
   }
-  if (a.balance != null && (a.balance || a.gift)) {
-    parts.push('余额 ¥' + money(a.balance) + (a.gift ? '（赠金 ¥' + money(a.gift) + '）' : ''));
+  if (a.balance != null && (a.balance || a.gift || a.credit_limit)) {
+    parts.push('可用余额 ¥' + money(a.balance) + (a.credit_limit ? ' <span class="sub">含信控 ¥' + money(a.credit_limit) + '</span>' : ''));
   }
   if (!parts.length) {
     return a.quota_at ? '<span class="sub">-</span>' : '<span class="tag warn">待补额度</span>';
   }
   return parts.join('<br>') + (a.quota_at ? '<div class="sub" style="font-size:11px">快照 ' + esc(fmtTime(a.quota_at)) + '</div>' : '');
+}
+
+// prepaidCell：预付余额 = 充值余额 + 赠送余额（可用余额扣掉信控）。
+// 租约 POST /runtime/leases 只看这一项：<=0 则取 SAT 恒 402 quota_exhausted。
+function prepaidCell(a) {
+  if (a.prepaid == null) {
+    return a.quota_at
+      ? '<span class="sub" title="旧快照没有预付余额字段：点该行「补额度」刷新">未知</span>'
+      : '<span class="sub" title="尚未抓取额度快照">-</span>';
+  }
+  const v = Number(a.prepaid) || 0;
+  if (v <= 0) {
+    return '<span class="tag bad" title="充值 + 赠送为 0：租约准入不过，取 SAT 会 402 quota_exhausted">¥0 无预付</span>';
+  }
+  const gift = Number(a.gift) || 0;
+  const recharge = Math.max(v - gift, 0);
+  return '<b>¥' + money(v) + '</b><div class="sub" style="font-size:11px">充值 ' + money(recharge) + ' + 赠金 ' + money(gift) + '</div>';
 }
 
 function usageCell(a) {
