@@ -5,12 +5,13 @@
 
 - 推理入口：`http://127.0.0.1:8788/code/v1/*`（OpenAI Chat Completions 协议）
 - 网页客户端：`http://127.0.0.1:8788/code`
-- 管理面板：`http://127.0.0.1:8788/panel/`（`#accounts` 账号池 / `#models` 模型 / `#logs` 请求日志 / `#errors` 错误分布）
+- 管理面板：`http://127.0.0.1:8788/panel/`（`#accounts` 账号池 / `#models` 模型 / `#logs` 请求日志 / `#errors` 错误分布 / `#keys` API 密钥）
 - 形态：单二进制，零第三方依赖（纯标准库）
 
 > **范围**：本服务只承载 **Code 号池**（`/code/v1/*` 与 `/code`）。旧版的号池 `/v1/*`、
-> SAT 直连 `/sat/v1/*`、福利中心、会话池、调用密钥、模型重定向、套餐、账单等接口与面板
-> 视图已全部移除。仅保留一个 **stkp 导出接口**（`POST /panel/api/stkp`，见 §7），不接入号池。
+> SAT 直连 `/sat/v1/*`、福利中心、会话池、模型重定向、套餐、账单等接口与面板
+> 视图已全部移除。保留：**API 密钥**（面板「配置 → API 密钥」，下游调用密钥 `sk-…`，用于调 `/code/v1`，见 §2.1）
+> 与一个 **stkp 导出接口**（`POST /panel/api/stkp`，见 §7，不接入号池）。
 
 ## 0. 文档
 
@@ -34,7 +35,7 @@ go build -o dist/sophteam2api ./cmd/server
 ## 2. 调用示例
 
 ```bash
-# 非流式（Bearer 用 SOPHTEAM_ADMIN_KEY；SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true 时也可用 LOCAL_KEY）
+# 非流式（Bearer 用 SOPHTEAM_ADMIN_KEY，或面板「API 密钥」新建的 sk-…，见 §2.1；SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true 时也可用 LOCAL_KEY）
 curl -s http://127.0.0.1:8788/code/v1/chat/completions \
   -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
   -d '{"model":"auto","messages":[{"role":"user","content":"你好"}]}'
@@ -61,6 +62,28 @@ print(client.chat.completions.create(
 ```
 
 模型名支持显示名与引擎别名（大小写不敏感）；省略 `model` 时用 `SOPHTEAM_CODE_MODEL`（默认 `auto`）。
+
+### 2.1 API 密钥（下游调用密钥，恢复的密钥访问）
+
+调用方用面板里新建的 `sk-…` 密钥访问 `/code/v1`（不再需要拿管理密钥去调推理）：
+
+```bash
+# 面板「配置 → API 密钥」→ 新建密钥（明文只显示一次），或接口：
+curl -s -X POST https://sophteam.1task.cn/panel/api/keys   -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json"   -d '{"name":"cn","note":"客户端"}'
+# → {"ok":true,"token":"sk-<32hex>","key":{...}}
+
+# 用这把 key 调推理（Authorization: Bearer 或 x-api-key 均可）：
+curl -s https://sophteam.1task.cn/code/v1/chat/completions \
+  -H "Authorization: Bearer sk-<32hex>" -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"你好"}]}'
+```
+
+- 存储：`data/keys.json`（`SOPHTEAM_KEYS_FILE`，0600），**只存 sha256**；明文只在新建响应里返回一次；
+  面板只显示尾号（`sk-••••abcd`）与使用计数（30 秒节流落盘）。
+- 鉴权口径：`/code/v1/*` 接受 `ADMIN_KEY`、**面板里启用状态的 API 密钥**，以及（仅当
+  `SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true` 时）环境里的 `LOCAL_KEY`；管理面 `/panel/api/*` 只认 `ADMIN_KEY`。
+- 禁用 / 删除立即生效：下一个请求即 `401 invalid_api_key`。一把 key 用整条 Code 池，池内轮换 / 换号对调用方透明。
+- 旧 `data/keys.json` 里的密钥（名称 / 尾号 / 计数）恢复后直接可用，无需重新下发。
 公开错误体固定四键 `{"error":{"message","type","param","code"}}`，不回显上游原文 / requestId。
 支持 `stream`、`tools`（客户端工具经内嵌 MCP 协商回填）、`max_tokens` / `stop`（网关侧裁剪）、
 `thinking` / `reasoning_effort`、`X-Sophteam-Workdir`（需配置 `SOPHTEAM_CHAT_WORKROOT`）。
@@ -87,6 +110,8 @@ print(client.chat.completions.create(
 | POST | `/panel/api/code/run` | 直接驱动引擎（SSE 原始事件，管理面） |
 | GET | `/panel/api/code/error_stats?hours=1..24` | Code 通道错误分布快照（`errstats` 聚合，进程内 24h） |
 | GET | `/panel/api/requests` | 请求日志明细与累计聚合（含 `account_id/account_label`） |
+| GET \| POST | `/panel/api/keys` | API 密钥列表（尾号 + 计数）/ 新建（明文只返回一次 `token`） |
+| PATCH \| DELETE | `/panel/api/keys/{id}` | 启停（`{"enabled":bool}`）/ 删除（立即失效） |
 | POST | `/panel/api/stkp` | stkp 套餐密钥导出（按 Web 会话 reveal，仅管理面，见 §7） |
 
 管理接口要求 `SOPHTEAM_ADMIN_KEY`（`Authorization: Bearer` 或 `x-api-key`）。`/admin/*` 是旧路径
@@ -94,7 +119,7 @@ print(client.chat.completions.create(
 
 ## 4. 面板
 
-四个视图（侧栏）：
+五个视图（侧栏）：
 
 | 视图 | 锚点 | 内容 |
 |---|---|---|
@@ -102,6 +127,7 @@ print(client.chat.completions.create(
 | **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手 |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
+| **API 密钥**（「配置」分组） | `#keys` | 下游调用密钥表（名称 / 掩码 `sk-••••尾号` / 状态 / 请求次数 / 最近使用 / 创建 / 备注 / 操作：禁用·启用·删除）；右上「新建密钥」弹出明文一次（带复制）；统计 4 卡；底部提示环境 `LOCAL_KEY` 的可用状态 |
 
 **添加账号**：打开 `https://sophteam.1task.cn/panel/#accounts`，点右上「添加账号」，粘贴该账号
 官网登录后的 Web 会话（`access_token` 或整段 `authorized-token=...` cookie / JSON）。服务端用
@@ -184,6 +210,7 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 |---|---|---|
 | `SOPHTEAM_ADMIN_KEY` | 空 | 管理面与 `/code/v1` 推理鉴权（必须随机值；面板公网可达） |
 | `SOPHTEAM_LOCAL_KEY` | 空 | 本地调用密钥；仅当 `SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true` 时可用于 `/code/v1`，不能用于管理面 |
+| `SOPHTEAM_KEYS_FILE` | `data/keys.json` | 面板「API 密钥」存储文件（只存 sha256，0600）；已启用密钥可调 `/code/v1` |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_PLATFORM_BASE` | `https://www.sophnet.com` | 平台业务域（设备授权 / 额度快照） |
 | `SOPHTEAM_SAT_STATE` | `data/sat.json` | 主账号 state（其余账号 `data/code-*.json`） |
@@ -210,7 +237,7 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_CHAT_RPM` | `0` | `/code/v1` 每分钟请求上限（0 = 不限） |
 | `SOPHTEAM_CHAT_SESSION_TTL` | `600` | 多轮会话复用池空闲 TTL（秒） |
 | `SOPHTEAM_CHAT_SESSION_MAX` | `32` | 多轮会话池引擎进程上限 |
-| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | 允许 `LOCAL_KEY` 调 `/code/v1`（不授予管理面） |
+| `SOPHTEAM_CODE_ALLOW_LOCAL_KEY` | `false` | 允许 `LOCAL_KEY` 调 `/code/v1`（不授予管理面）；不影响面板新建的 API 密钥 |
 | `SOPHTEAM_REQLOG_SIZE` | `2000` | 请求明细环形缓冲条数（内存，不落盘） |
 
 ## 9. 部署
@@ -223,5 +250,8 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 ## 10. 已移除的能力（历史）
 
 号池 `/v1/*`（OpenAI / Anthropic / Responses 转发与多密钥状态机）、SAT 直连 `/sat/v1/*`、
-福利中心（签到 / 任务 / 交互 / 邀请）、Web 会话池与增长域、调用密钥、模型重定向、套餐、账单与用量、
+福利中心（签到 / 任务 / 交互 / 邀请）、Web 会话池与增长域、模型重定向、套餐、账单与用量、
 一键接入 `/panel/api/onboard`、接码、SMTP。相关逆向与设计笔记仍留在 `recon/`、`docs/` 作为历史参考。
+
+> 注：旧版「调用密钥」曾随号池一起移除，现已作为面板「配置 → API 密钥」恢复（`#keys`，
+> `clientkeys` 存储 + `/panel/api/keys`），改为对 `/code/v1` 生效，见 §2.1。

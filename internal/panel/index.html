@@ -275,6 +275,10 @@ table.acc.err-pairs td { vertical-align: top; }
       <li class="nav-i"><a href="#errors" data-view="errors">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l6.1 10.6H1.9z"/><path d="M8 6.4v3.1M8 11.4v.2"/></svg>
         错误分布</a></li>
+      <li class="nav-h">配置</li>
+      <li class="nav-i"><a href="#keys" data-view="keys">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="10.5" r="2.4"/><path d="M7.4 8.6l4.4-4.4M10.2 5.8l1.6 1.6M11.6 4.4l1.6 1.6"/></svg>
+        API 密钥</a></li>
     </ul>
     <div class="sig">
       <div class="row"><span class="pulse" id="navPulse"></span><span id="navState">连接中</span></div>
@@ -361,6 +365,29 @@ table.acc.err-pairs td { vertical-align: top; }
               <th scope="col">可用窗口</th><th scope="col">最大输入</th><th scope="col">最大输出</th><th scope="col">实测</th>
             </tr></thead>
             <tbody id="mdBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── API 密钥（下游调用密钥 sk-…，用于调 /code/v1） ────────────── -->
+    <section class="view" id="view-keys" hidden>
+      <div class="stats" id="ckStats"></div>
+      <div class="box">
+        <header>
+          <h3>API 密钥 <span class="hint">下游调用密钥（sk-…）· 调 /code/v1 用 · 只存 sha256 · 明文只显示一次 · 禁用/删除立即生效</span></h3>
+          <div class="grow"></div>
+          <button class="xs" id="ckRefresh">刷新</button>
+          <button class="xs primary" id="ckNew">新建密钥</button>
+        </header>
+        <div class="pad tight"><div class="sub" id="ckLegacy"></div></div>
+        <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th class="mark" aria-hidden="true"></th>
+              <th>名称</th><th>密钥</th><th>状态</th><th>请求</th><th>最近使用</th><th>创建</th><th>备注</th><th class="c-acts">操作</th>
+            </tr></thead>
+            <tbody id="ckRows"></tbody>
           </table>
         </div>
       </div>

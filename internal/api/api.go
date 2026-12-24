@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/codepool"
 	"github.com/rsfree/sophteam2api/internal/errstats"
@@ -43,7 +44,11 @@ type Server struct {
 	CodePool *codepool.Pool
 	// ErrStats Code 通道错误分布聚合器（面板「错误分布」的数据源）；nil = 不记录。
 	ErrStats *errstats.Recorder
-	// CodeAllowLocalKey 允许 /code* 同时接受 LOCAL_KEY（默认 false：只认 ADMIN_KEY）。
+	// Keys 面板「API 密钥」里新建的下游调用密钥（data/keys.json，只存 sha256）；
+	// 可调 /code/v1/*，不能调管理面。nil = 未启用（管理接口返回 503）。
+	Keys *clientkeys.Store
+	// CodeAllowLocalKey 允许 /code/v1 同时接受环境里的 LOCAL_KEY（默认 false）。
+	// 面板新建的 API 密钥不受此开关影响，始终可用于 /code/v1。
 	CodeAllowLocalKey bool
 	// ReqLog 请求级明细（排障用）；nil = 未启用
 	ReqLog *reqlog.Log
@@ -77,6 +82,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerCode(mux, p)
 		s.registerCodeCredential(mux, p)
 		s.registerStkp(mux, p)
+		s.registerKeys(mux, p)
 	}
 }
 
@@ -113,19 +119,37 @@ func (s *Server) authorized(r *http.Request) bool {
 	return callerToken(r) == expect
 }
 
-// authorizedLocal 校验下游调用密钥：只认环境里的 LOCAL_KEY。
+// authorizedLocal 校验下游调用密钥：环境里的 LOCAL_KEY 或面板「API 密钥」新建的
+// 调用密钥（sk-…，启用状态才通过；命中即累加该密钥的使用计数）。
 func (s *Server) authorizedLocal(r *http.Request) bool {
-	return s.LocalKey != "" && callerToken(r) == s.LocalKey
+	token := callerToken(r)
+	if token == "" {
+		return false
+	}
+	if s.LocalKey != "" && token == s.LocalKey {
+		return true
+	}
+	return s.Keys != nil && s.Keys.Verify(token)
 }
 
 // authorizedCode 是 /code 通道（/code/v1/*）的鉴权口径：
-// 默认只认 ADMIN_KEY；SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true 时才接受 LOCAL_KEY。
+//   - ADMIN_KEY（管理密钥）：始终通过；
+//   - 面板「API 密钥」新建并启用的下游密钥（sk-…）：始终通过（禁用/删除立即失效）；
+//   - 环境里的 LOCAL_KEY：仅当 SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true 时通过（兼容旧口径）。
+//
 // 面板管理面与 /panel/api/code/run（dont_ask）始终只认 ADMIN_KEY。
 func (s *Server) authorizedCode(r *http.Request) bool {
 	if s.codeAdmin(r) {
 		return true
 	}
-	return s.CodeAllowLocalKey && s.authorizedLocal(r)
+	token := callerToken(r)
+	if token == "" {
+		return false
+	}
+	if s.Keys != nil && s.Keys.Verify(token) {
+		return true
+	}
+	return s.CodeAllowLocalKey && s.LocalKey != "" && token == s.LocalKey
 }
 
 // Code 管理接口禁止沿用通用管理面的本地身份回落。

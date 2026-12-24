@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/api"
+	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/codepool"
 	"github.com/rsfree/sophteam2api/internal/errstats"
@@ -76,6 +77,8 @@ type config struct {
 	ChatSessionTTL time.Duration
 	ChatSessionMax int
 
+	// KeysFile 下游 API 密钥（面板「API 密钥」）存储文件；默认 data/keys.json。
+	KeysFile   string
 	ReqLogSize int
 }
 
@@ -85,6 +88,13 @@ func main() {
 
 	reqLog := reqlog.New(cfg.ReqLogSize)
 	errStats := errstats.New()
+
+	// 下游 API 密钥（面板「API 密钥」页）：只存 sha256，明文仅创建时返回一次。
+	keyStore := clientkeys.New(cfg.KeysFile)
+	if err := keyStore.Load(); err != nil {
+		log.Printf("[keys] 读取 %s 失败: %v", cfg.KeysFile, err)
+	}
+	log.Printf("[keys] 下游 API 密钥 %d 把（%s）", keyStore.Stats()["total"], cfg.KeysFile)
 
 	// SAT 通道：设备授权一次，之后按请求签发短期凭证调用推理。
 	satSvc := sat.New(sat.Config{
@@ -147,6 +157,7 @@ func main() {
 		Onboard:           onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
 		ReqLog:            reqLog,
 		ErrStats:          errStats,
+		Keys:              keyStore,
 		CodeAllowLocalKey: cfg.CodeAllowLocalKey,
 		Chat: api.ChatPolicy{
 			WorkRoot:   cfg.ChatWorkRoot,
@@ -167,6 +178,7 @@ func main() {
 			"codepool":      codePool.Stats(),
 			"chat_sessions": apiSrv.ChatSessionStats(),
 			"reqlog":        reqLog.Stats(),
+			"keys":          keyStore.Stats(),
 			"uptime":        int(time.Since(apiSrv.StartedAt).Seconds()),
 		})
 	})
@@ -237,6 +249,7 @@ func loadConfig() config {
 		ChatSessionTTL:    time.Duration(envInt("SOPHTEAM_CHAT_SESSION_TTL", 600)) * time.Second,
 		ChatSessionMax:    envInt("SOPHTEAM_CHAT_SESSION_MAX", 32),
 
+		KeysFile:   envOr("SOPHTEAM_KEYS_FILE", "data/keys.json"),
 		ReqLogSize: envInt("SOPHTEAM_REQLOG_SIZE", 2000),
 	}
 	// 推理中继默认跟随主上游（SAT 中继地址）；可用 SOPHTEAM_SAT_RELAY_BASE 覆盖。

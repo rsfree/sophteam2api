@@ -1,7 +1,7 @@
 'use strict';
 /* ══════════════════════════════════════════════════════════════════════════
    SOPHTEAM2API · Code 池控制台前端
-   视图：账号池（Code 池账号） · 请求日志 · 错误分布。
+   视图：账号池（Code 池账号） · 模型 · 请求日志 · 错误分布 · API 密钥（下游调用密钥）。
    - 密钥只存本机（localStorage），请求时以 Bearer 发出；
    - GET 带超时与同路径防重入，POST 给长任务留足时间；
    - 401 一律弹密钥框，不静默重试；
@@ -192,6 +192,7 @@ const VIEWS = {
   models:   { ttl: '模型', meta: '引擎目录 · 倍率 · 窗口 · 实测', action: '刷新' },
   logs:     { ttl: '请求日志', meta: 'Code 通道请求明细 · 每次请求用了哪个账号', action: '刷新' },
   errors:   { ttl: '错误分布', meta: '上游原始错误 → 客户端看到的错误', action: '刷新' },
+  keys:     { ttl: 'API 密钥', meta: '下游调用密钥（sk-…）· 调 /code/v1 · 一把 key 用整条 Code 池', action: '新建密钥' },
 };
 
 function showView(v) {
@@ -219,6 +220,7 @@ async function loadView(v, force) {
     else if (v === 'models') await loadModelsView(false);
     else if (v === 'logs') await loadLogs();
     else if (v === 'errors') await loadErrorStats();
+    else if (v === 'keys') await loadKeys();
     setConn(true);
   } catch (e) {
     if (e && e.skipped) return;
@@ -549,6 +551,101 @@ function openAddCodeAccount() {
   };
 }
 
+/* ── API 密钥（下游调用密钥 sk-…，用于调 /code/v1）──────────────────
+   数据源 /panel/api/keys：服务端只存 sha256，明文仅在新建响应里返回一次；
+   面板新建并启用的 key 可直接调 /code/v1（Authorization: Bearer / x-api-key），
+   禁用或删除后下一个请求即 401。环境里的 LOCAL_KEY 是否可用由
+   SOPHTEAM_CODE_ALLOW_LOCAL_KEY 决定（页面只展示，不参与校验）。 */
+let keysData = null;
+
+async function loadKeys() {
+  keysData = await api('/keys', { quiet: true });
+  const st = keysData.stats || {};
+  const legacy = keysData.legacy_local_key || {};
+  $('ckStats').innerHTML = [
+    ['密钥', fmt(st.total)], ['启用', fmt(st.enabled), st.enabled ? 'good' : ''],
+    ['累计请求', fmt(st.requests)],
+    ['环境 key', legacy.configured ? '已配置' : '未配置', legacy.configured ? (legacy.allow_code ? 'good' : 'warn') : ''],
+  ].map(([k, v, cls]) =>
+    `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+  $('ckLegacy').textContent = legacy.configured
+    ? ('环境里的 LOCAL_KEY（尾号 ' + (legacy.tail || '????') + '）：' +
+      (legacy.allow_code
+        ? '已开启 SOPHTEAM_CODE_ALLOW_LOCAL_KEY，可用于 /code/v1。'
+        : '默认不能调 /code/v1（SOPHTEAM_CODE_ALLOW_LOCAL_KEY=false）；面板新建的 API 密钥不受影响。'))
+    : '/code/v1 认 ADMIN_KEY 与下面启用的 API 密钥；环境未配置 SOPHTEAM_LOCAL_KEY。';
+  renderKeyRows();
+}
+
+function renderKeyRows() {
+  const rows = (keysData && keysData.keys) || [];
+  $('ckRows').innerHTML = rows.map(k => `<tr class="${k.enabled ? '' : 'off'}">
+    <td class="mark"><i></i></td>
+    <td class="who"><div class="nm">${esc(k.name || k.id)}</div><div class="id">${esc(k.id)}</div></td>
+    <td class="mono">sk-••••${esc(k.tail)}</td>
+    <td>${k.enabled ? '<span class="tag ok">启用</span>' : '<span class="tag mute">已禁用</span>'}</td>
+    <td class="num">${fmt(k.requests)}</td>
+    <td class="sub" style="font-size:11.5px">${k.last_used_at ? esc(fmtTime(k.last_used_at)) : '-'}</td>
+    <td class="sub" style="font-size:11.5px">${esc(fmtTime(k.created_at))}</td>
+    <td class="sub" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(k.note || '')}">${esc(k.note || '-')}</td>
+    <td class="c-acts"><div class="acts">
+      <button data-kact="toggle" data-id="${esc(k.id)}" data-on="${k.enabled ? '0' : '1'}">${k.enabled ? '禁用' : '启用'}</button>
+      <button class="danger" data-kact="del" data-id="${esc(k.id)}">删除</button>
+    </div></td>
+  </tr>`).join('') || '<tr><td colspan="9"><div class="empty"><div class="big">还没有 API 密钥</div>点右上「新建密钥」生成一把 sk-…，调用 /code/v1 时放进 Authorization: Bearer</div></td></tr>';
+  $('ckRows').querySelectorAll('[data-kact]').forEach(b => {
+    b.onclick = () => keyAction(b.dataset.kact, b.dataset.id, b.dataset.on === '1');
+  });
+}
+
+async function keyAction(act, id, on) {
+  try {
+    if (act === 'toggle') {
+      await api('/keys/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled: on }) });
+      toast(on ? '已启用' : '已禁用（下一个请求立即失效）', 'ok');
+    } else if (act === 'del') {
+      if (!confirm('删除后这把 API 密钥立即失效，且不可恢复。继续？')) return;
+      await api('/keys/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('已删除', 'ok');
+    }
+    await loadKeys();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || '操作失败', 'err');
+  }
+}
+
+function openCreateKey() {
+  openDlg('新建 API 密钥', '明文只显示一次。这把 key 用来调 /code/v1/chat/completions，一个 key 用整条 Code 池，池内轮换与换号对调用方透明。',
+    '<label class="fld"><span class="lb">名称</span><input id="ckName" placeholder="给谁用 / 用途"></label>' +
+    '<label class="fld" style="margin-bottom:0"><span class="lb">备注</span><input id="ckNote" placeholder="可选"></label>' +
+    '<div class="state" id="ckState"></div>',
+    '<div class="grow"></div><button data-close>取消</button><button class="primary" id="ckGo">生成</button>');
+  $('ckGo').onclick = async () => {
+    const btn = $('ckGo');
+    btn.disabled = true;
+    try {
+      const r = await api('/keys', { method: 'POST', body: JSON.stringify({ name: ($('ckName').value || '').trim(), note: ($('ckNote').value || '').trim() }) });
+      showNewKey(r.token);
+      await loadKeys();
+    } catch (e) {
+      if (e.status !== 401) { $('ckState').className = 'state err'; $('ckState').textContent = e.message || '生成失败'; }
+    } finally { if ($('ckGo')) $('ckGo').disabled = false; }
+  };
+}
+
+function showNewKey(token) {
+  $('dlgBody').innerHTML = '<div class="state ok" style="margin-bottom:12px">已创建，请立即拷贝（只显示这一次）</div>' +
+    '<label class="fld"><span class="lb">API 密钥</span><input id="ckOut" class="mono" readonly value="' + esc(token) + '"></label>' +
+    '<div class="sub">用法：<code>Authorization: Bearer &lt;这把 key&gt;</code> 调 <code>/code/v1/chat/completions</code>（OpenAI SDK 的 base_url 填 <code>/code/v1</code>）。关闭后服务端只留 sha256，无法再查回明文。</div>';
+  $('dlgFoot').innerHTML = '<div class="grow"></div><button data-close>关闭</button><button class="primary" id="ckCopy">复制</button>';
+  document.querySelectorAll('#dlgFoot [data-close]').forEach(b => { b.onclick = closeDlg; });
+  $('ckCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(token); toast('已复制', 'ok'); }
+    catch (e) { const el = $('ckOut'); if (el) { el.select(); document.execCommand && document.execCommand('copy'); } }
+  };
+  const out = $('ckOut'); if (out) setTimeout(() => out.select(), 60);
+}
+
 /* ── 请求日志（Code 通道） ───────────────────────────────────────── */
 let logsData = null;
 let logsQ = '';
@@ -766,6 +863,7 @@ function topAction() {
   else if (view === 'models') loadModelsView(true);
   else if (view === 'logs') loadLogs();
   else if (view === 'errors') loadErrorStats();
+  else if (view === 'keys') openCreateKey();
 }
 
 function bind() {
@@ -797,6 +895,8 @@ function bind() {
       await loadCodePool();
     } catch (e) { if (e.status !== 401) toast(e.message || '操作失败', 'err'); }
   };
+  $('ckNew').onclick = openCreateKey;
+  $('ckRefresh').onclick = () => loadKeys().catch(() => {});
   $('mdReload').onclick = () => loadModelsView(true);
   let mdQTimer = null;
   $('mdQ').oninput = () => {

@@ -8,13 +8,17 @@ import (
 	"testing"
 )
 
-// 面板只保留 Code 池四个视图：账号池（#accounts，含添加账号）/ 模型（#models）/
-// 请求日志 / 错误分布；旧的号池/福利/会话池/密钥/账单/套餐/SAT/SophCode 视图已移除。
+// 面板视图：账号池（#accounts，含添加账号）/ 模型（#models）/ 请求日志 / 错误分布，
+// 以及「配置」分组下恢复的 API 密钥（#keys，下游调用密钥）；旧的号池/福利/会话池/
+// 账单/套餐/SAT/SophCode 视图已移除。
 func TestPanelViewsOnlyCodePool(t *testing.T) {
 	html := string(indexHTML)
 	for _, want := range []string{
 		`data-view="accounts"`, `data-view="models"`, `data-view="logs"`, `data-view="errors"`,
 		`id="view-accounts"`, `id="view-models"`, `id="view-logs"`, `id="view-errors"`,
+		// 「配置」分组 + API 密钥视图（恢复的密钥访问：下游调用密钥 sk-…）
+		`<li class="nav-h">配置</li>`, `data-view="keys"`, `href="#keys"`, `API 密钥</a></li>`,
+		`id="view-keys"`, `id="ckStats"`, `id="ckRows"`, `id="ckNew"`, `id="ckRefresh"`, `id="ckLegacy"`,
 		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
 		// 模型视图（参考 xhx2api #models）：筛选条 + 表格列
 		`id="mdFilter"`, `id="mdQ"`, `id="mdCap"`, `id="mdSort"`, `id="mdCount"`, `id="mdReset"`,
@@ -40,9 +44,9 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		}
 	}
 	for _, gone := range []string{
-		`id="view-welfare"`, `id="view-sessions"`, `id="view-keys"`, `id="view-billing"`,
+		`id="view-welfare"`, `id="view-sessions"`, `id="view-billing"`,
 		`id="view-plan"`, `id="view-codes"`, `id="view-sat"`, `id="view-code"`,
-		`data-view="welfare"`, `data-view="sessions"`, `data-view="keys"`, `data-view="billing"`,
+		`data-view="welfare"`, `data-view="sessions"`, `data-view="billing"`,
 		`data-view="plan"`, `data-view="codes"`, `data-view="sat"`, `data-view="code"`,
 	} {
 		if strings.Contains(html, gone) {
@@ -67,6 +71,11 @@ func TestPanelScriptWiring(t *testing.T) {
 		"api('/code/models'", "api('/requests?limit=2000'", "data-copy",
 		"api('/code/accounts/reset-all'",
 		"models:   {", "ttl: '模型'",
+		// API 密钥（恢复的密钥访问）：加载 / 渲染 / 新建（明文只显示一次）/ 启停删除
+		"async function loadKeys(", "function renderKeyRows(", "async function keyAction(",
+		"function openCreateKey(", "function showNewKey(",
+		"api('/keys'", "api('/keys/'", "data-kact",
+		"keys:     {", "ttl: 'API 密钥'",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js 缺少 %s", want)
@@ -78,7 +87,7 @@ func TestPanelScriptWiring(t *testing.T) {
 		}
 	}
 	for _, gone := range []string{
-		"/welfare", "/sessions", "/growth", "/keys", "/redirects", "/billing", "/plan",
+		"/welfare", "/sessions", "/growth", "/redirects", "/billing", "/plan",
 		"/onboard", "/sat/", "/code/credential", "genCodeCred",
 	} {
 		if strings.Contains(js, gone) {
@@ -267,5 +276,78 @@ process.stdout.write(JSON.stringify({ body, sorted, pick, capDef, cap1m, q, note
 	}
 	if strings.Count(got.Body, "<tr>") != 3 || got.Note != "—" || got.Count == "" {
 		t.Errorf("行数/备注/计数异常: rows=%d note=%q count=%q", strings.Count(got.Body, "<tr>"), got.Note, got.Count)
+	}
+}
+
+// API 密钥视图渲染：行含名称 / 掩码密钥（sk-••••尾号）/ 启停标签 / 请求计数 /
+// 最近使用 / 操作按钮；禁用行带 off 类；空表给出引导文案。
+func TestKeysViewRender(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; skipping keys render check")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('let keysData = null;');
+const end = src.indexOf('/* ── 请求日志');
+if (start < 0 || end < 0) throw new Error('keys block not found');
+const code = 'const els = {};' +
+  'const esc = s => String(s == null ? "" : s).split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;").split(String.fromCharCode(34)).join("&quot;");' +
+  'const fmt = n => Number(n || 0).toLocaleString("en-US");' +
+  'const fmtTime = t => "T-" + String(t).slice(0, 10);' +
+  'const $ = id => els[id] || (els[id] = { innerHTML: "", textContent: "" });' +
+  'els.ckRows = { innerHTML: "", querySelectorAll: () => [] };' +
+  src.slice(start, end) +
+  '; globalThis.__ctx = { els, renderKeyRows, setData: d => { keysData = d; } };';
+const ctx = { Number, String, Math, Date, isNaN, parseInt, parseFloat, JSON, Array, Set, confirm: () => true, toast: () => {}, encodeURIComponent };
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+const C = ctx.__ctx;
+C.setData({ keys: [
+  { id: 'a2144e1a9426', name: 'cn', tail: '78e7', enabled: true, requests: 47991, created_at: '2026-12-23T18:03:10+08:00', last_used_at: '2026-12-24T15:51:46+08:00', note: '主力' },
+  { id: '7c942179738a', name: 'df', tail: 'f751', enabled: false, requests: 132, created_at: '2026-12-14T18:31:26+08:00', note: '' },
+] });
+C.renderKeyRows();
+const body = C.els.ckRows.innerHTML;
+C.setData({ keys: [] });
+C.renderKeyRows();
+process.stdout.write(JSON.stringify({ body, empty: C.els.ckRows.innerHTML }));`
+	f, err := os.CreateTemp(t.TempDir(), "keys-render-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	cmd := exec.Command(node, f.Name(), "app.js")
+	cmd.Dir = "."
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node render failed: %v\n%s", err, out)
+	}
+	var got struct {
+		Body  string `json:"body"`
+		Empty string `json:"empty"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"cn", "a2144e1a9426", "sk-••••78e7", "启用", "47,991", "主力",
+		"T-2026-12-24", "T-2026-12-23",
+		"df", "sk-••••f751", "已禁用", "tr class=\"off\"",
+		`data-kact="toggle"`, `data-kact="del"`, "禁用", "删除",
+	} {
+		if !strings.Contains(got.Body, want) {
+			t.Errorf("API 密钥表缺少 %q：%s", want, got.Body)
+		}
+	}
+	if strings.Count(got.Body, "<tr") != 2 {
+		t.Errorf("应有 2 行：%s", got.Body)
+	}
+	if !strings.Contains(got.Empty, "还没有 API 密钥") || !strings.Contains(got.Empty, "新建密钥") {
+		t.Errorf("空表引导缺失：%s", got.Empty)
 	}
 }
