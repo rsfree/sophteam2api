@@ -1,7 +1,7 @@
 'use strict';
 /* ══════════════════════════════════════════════════════════════════════════
    SOPHTEAM2API · Code 池控制台前端
-   视图：账号池（Code 池账号） · 模型 · 请求日志 · 错误分布 · API 密钥（下游调用密钥）。
+   视图：账号池（Code 池账号） · 模型（目录 + 模型重定向） · 请求日志 · 错误分布 · API 密钥。
    - 密钥只存本机（localStorage），请求时以 Bearer 发出；
    - GET 带超时与同路径防重入，POST 给长任务留足时间；
    - 401 一律弹密钥框，不静默重试；
@@ -358,6 +358,7 @@ async function loadModelStats() {
   } catch (e) { /* 统计失败不影响目录展示 */ }
 }
 async function loadModelsView(force) {
+  loadRedirects().catch(() => {});   // 重定向与模型目录同页，失败不拖垮目录
   if (!force && mdAll.length) { renderModels(); return; }
   const note = $('mdNote');
   if (note) note.textContent = '加载中…（initialize 握手约 3–10 秒）';
@@ -711,6 +712,109 @@ function renderLogTable() {
   }).join('') || '<tr><td colspan="10"><div class="empty"><div class="big">暂无请求明细</div>发一条 /code/v1 请求后这里会出现记录（内存保留最近 2000 条）</div></td></tr>';
 }
 
+/* ── 模型重定向（客户端模型名 → 引擎目录模型名，保存即生效）────────────
+   数据源 GET/PUT /panel/api/redirects：规则单跳（左边 = 客户端调用名，右边 = 引擎目录
+   里的模型名/别名），保存后下一个 /code/v1 请求即按新映射改写；重定向名会作为虚拟模型
+   出现在 /code/v1/models（以及同样挂载的 /v1/models）供客户端发现。 */
+let redirectsData = null;
+let redirectRows = [];
+let rdDirty = false;
+
+async function loadRedirects() {
+  redirectsData = await api('/redirects', { quiet: true });
+  redirectRows = ((redirectsData && redirectsData.redirects) || [])
+    .map(r => ({ from: (r && r.from) || '', to: (r && r.to) || '' }));
+  rdDirty = false;
+  renderRedirects();
+}
+
+function updateRdNote() {
+  const saved = ((redirectsData && redirectsData.redirects) || []).length;
+  let txt = saved + ' 条 · 已生效';
+  if (rdDirty) txt += ' · 未保存';
+  if ($('rdNote')) $('rdNote').textContent = txt;
+}
+
+function renderRedirects() {
+  const models = (redirectsData && redirectsData.models) || [];
+  const dl = $('rdModelList');
+  if (dl) dl.innerHTML = models.map(id => `<option value="${esc(id)}"></option>`).join('');
+  updateRdNote();
+  renderRedirectRows();
+  const err = redirectsData && redirectsData.models_error;
+  const ebox = $('rdModelsErr');
+  if (ebox) ebox.textContent = err ? '（引擎模型目录获取失败：' + err + '，可手填右侧模型名）' : '';
+}
+
+function renderRedirectRows(focusLast) {
+  const box = $('rdRows');
+  if (!box) return;
+  if (!redirectRows.length) {
+    box.innerHTML = '<div class="pad"><div class="sub">还没有重定向规则；点右上「+ 添加一行」开始。</div></div>';
+    return;
+  }
+  box.innerHTML = '<div class="pad">' + redirectRows.map((r, i) => `
+    <div class="rd-row" data-i="${i}">
+      <input class="rd-from" placeholder="客户端调用的名字，如 glm-5.4" value="${esc(r.from)}" spellcheck="false" autocomplete="off" aria-label="客户端模型名">
+      <span class="rd-arrow">→</span>
+      <input class="rd-to" list="rdModelList" placeholder="引擎模型名，如 GLM-5.4（可从下拉选）" value="${esc(r.to)}" spellcheck="false" autocomplete="off" aria-label="引擎模型名">
+      <button class="xs danger rd-del" type="button" title="删除这一行" aria-label="删除这一行">×</button>
+    </div>`).join('') + '</div>';
+  box.querySelectorAll('.rd-row').forEach(row => {
+    const i = Number(row.dataset.i);
+    const from = row.querySelector('.rd-from'), to = row.querySelector('.rd-to');
+    const onKey = e => { if (e.key === 'Enter') { e.preventDefault(); saveRedirects(); } };
+    from.oninput = () => { redirectRows[i].from = from.value; rdDirty = true; updateRdNote(); };
+    to.oninput = () => { redirectRows[i].to = to.value; rdDirty = true; updateRdNote(); };
+    from.onkeydown = onKey;
+    to.onkeydown = onKey;
+    row.querySelector('.rd-del').onclick = () => {
+      redirectRows.splice(i, 1);
+      rdDirty = true;
+      renderRedirectRows();
+      updateRdNote();
+    };
+  });
+  if (focusLast) {
+    const last = box.querySelector('.rd-row:last-child .rd-from');
+    if (last) last.focus();
+  }
+}
+
+function addRedirectRow() {
+  redirectRows.push({ from: '', to: '' });
+  rdDirty = true;
+  renderRedirectRows(true);
+  updateRdNote();
+  const rows = $('rdRows').querySelectorAll('.rd-row');
+  if (rows.length) rows[rows.length - 1].scrollIntoView({ block: 'nearest' });
+}
+
+async function saveRedirects() {
+  const rows = redirectRows
+    .map(r => ({ from: String(r.from || '').trim(), to: String(r.to || '').trim() }))
+    .filter(r => r.from || r.to);
+  for (let i = 0; i < rows.length; i++) {
+    if (!rows[i].from || !rows[i].to) {
+      toast('第 ' + (i + 1) + ' 行：左边和右边都必须填写', 'err');
+      return;
+    }
+  }
+  const btn = $('rdSave');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/redirects', { method: 'PUT', body: JSON.stringify({ redirects: rows }) });
+    toast('重定向已保存（' + (r.count || 0) + ' 条），立即生效', 'ok');
+    if (r.models_error) toast('注意：' + r.models_error, 'warn');
+    await loadRedirects();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || '保存失败', 'err');
+  } finally {
+    const b = $('rdSave');
+    if (b) b.disabled = false;
+  }
+}
+
 /* ── 错误分布（上游原始错误 | 客户端看到的错误 两列对照）─────────────
    数据源 /panel/api/code/error_stats：每次失败请求一条，左右两列对照同一错误的两种形态——
    · 上游原始错误：引擎 error / refused 终态（error_code + errors[]）、事件流缺失终态、
@@ -898,6 +1002,8 @@ function bind() {
   $('ckNew').onclick = openCreateKey;
   $('ckRefresh').onclick = () => loadKeys().catch(() => {});
   $('mdReload').onclick = () => loadModelsView(true);
+  $('rdAdd').onclick = addRedirectRow;
+  $('rdSave').onclick = saveRedirects;
   let mdQTimer = null;
   $('mdQ').oninput = () => {
     clearTimeout(mdQTimer);

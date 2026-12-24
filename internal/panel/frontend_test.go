@@ -19,6 +19,9 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		// 「配置」分组 + API 密钥视图（恢复的密钥访问：下游调用密钥 sk-…）
 		`<li class="nav-h">配置</li>`, `data-view="keys"`, `href="#keys"`, `API 密钥</a></li>`,
 		`id="view-keys"`, `id="ckStats"`, `id="ckRows"`, `id="ckNew"`, `id="ckRefresh"`, `id="ckLegacy"`,
+		// 模型视图内的「模型重定向」编辑框（客户端模型名 → 引擎目录模型名）
+		`id="rdBox"`, `id="rdRows"`, `id="rdAdd"`, `id="rdSave"`, `id="rdNote"`, `id="rdModelList"`, `id="rdModelsErr"`,
+		`模型重定向`, `保存重定向`,
 		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
 		// 模型视图（参考 xhx2api #models）：筛选条 + 表格列
 		`id="mdFilter"`, `id="mdQ"`, `id="mdCap"`, `id="mdSort"`, `id="mdCount"`, `id="mdReset"`,
@@ -76,6 +79,10 @@ func TestPanelScriptWiring(t *testing.T) {
 		"function openCreateKey(", "function showNewKey(",
 		"api('/keys'", "api('/keys/'", "data-kact",
 		"keys:     {", "ttl: 'API 密钥'",
+		// 模型重定向：加载 / 渲染 / 新增行 / 保存（PUT /redirects）
+		"async function loadRedirects(", "function renderRedirects(", "function renderRedirectRows(",
+		"function addRedirectRow(", "async function saveRedirects(",
+		"api('/redirects'", "method: 'PUT'", "rdAdd", "rdSave", "rdModelList",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js 缺少 %s", want)
@@ -87,7 +94,7 @@ func TestPanelScriptWiring(t *testing.T) {
 		}
 	}
 	for _, gone := range []string{
-		"/welfare", "/sessions", "/growth", "/redirects", "/billing", "/plan",
+		"/welfare", "/sessions", "/growth", "/billing", "/plan",
 		"/onboard", "/sat/", "/code/credential", "genCodeCred",
 	} {
 		if strings.Contains(js, gone) {
@@ -349,5 +356,99 @@ process.stdout.write(JSON.stringify({ body, empty: C.els.ckRows.innerHTML }));`
 	}
 	if !strings.Contains(got.Empty, "还没有 API 密钥") || !strings.Contains(got.Empty, "新建密钥") {
 		t.Errorf("空表引导缺失：%s", got.Empty)
+	}
+}
+
+// 模型重定向渲染：行含左侧 from / 箭头 / 右侧 to（挂在 datalist） / 删除按钮；
+// 有规则时按行渲染、空表给出引导；候选目标 datalist 来自引擎目录 models。
+func TestRedirectsViewRender(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; skipping redirects render check")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('let redirectsData = null;');
+const end = src.indexOf('/* ── 错误分布');
+if (start < 0 || end < 0) throw new Error('redirects block not found');
+const code = 'const els = {};' +
+  'const esc = s => String(s == null ? "" : s).split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;").split(String.fromCharCode(34)).join("&quot;");' +
+  'const $ = id => els[id] || (els[id] = { innerHTML: "", textContent: "" });' +
+  'els.rdRows = { innerHTML: "", querySelectorAll: () => [], querySelector: () => null };' +
+  src.slice(start, end) +
+  '; globalThis.__ctx = { els, renderRedirects, renderRedirectRows, updateRdNote,' +
+  ' setData: d => { redirectsData = d; }, setRows: r => { redirectRows = r; }, addRow: addRedirectRow,' +
+  ' getRows: () => redirectRows, getDirty: () => rdDirty };';
+const ctx = { Number, String, Math, Date, isNaN, parseInt, parseFloat, JSON, Array, Set };
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+const C = ctx.__ctx;
+C.setData({ redirects: [{ from: 'glm-5-4', to: 'GLM-5.3' }], models: ['Auto', 'GLM-5.3', 'Qwen4-Max'] });
+C.setRows([{ from: 'glm-5-4', to: 'GLM-5.3' }]);
+C.renderRedirects();
+const body = C.els.rdRows.innerHTML;
+const list = C.els.rdModelList.innerHTML;
+const note = C.els.rdNote.textContent;
+const withRule = body;
+C.setData({ redirects: [], models: [] });
+C.setRows([]);
+C.renderRedirects();
+const empty = C.els.rdRows.innerHTML;
+const errNote = C.els.rdModelsErr.textContent;
+// addRow：加一行空白 + 标脏
+C.setRows([]);
+C.addRow();
+const added = C.getRows().length + '|' + C.getDirty();
+process.stdout.write(JSON.stringify({ body: withRule, list, note, empty, errNote, added }));`
+	f, err := os.CreateTemp(t.TempDir(), "redirects-render-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	cmd := exec.Command(node, f.Name(), "app.js")
+	cmd.Dir = "."
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node render failed: %v\n%s", err, out)
+	}
+	var got struct {
+		Body    string `json:"body"`
+		List    string `json:"list"`
+		Note    string `json:"note"`
+		Empty   string `json:"empty"`
+		ErrNote string `json:"errNote"`
+		Added   string `json:"added"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		`value="glm-5-4"`, `value="GLM-5.3"`, `class="rd-arrow"`, "→",
+		`class="rd-from"`, `class="rd-to"`, `list="rdModelList"`, `class="xs danger rd-del"`,
+	} {
+		if !strings.Contains(got.Body, want) {
+			t.Errorf("重定向行缺少 %q：%s", want, got.Body)
+		}
+	}
+	for _, want := range []string{`value="Auto"`, `value="GLM-5.3"`, `value="Qwen4-Max"`} {
+		if !strings.Contains(got.List, want) {
+			t.Errorf("候选 datalist 缺少 %q：%s", want, got.List)
+		}
+	}
+	if !strings.Contains(got.Note, "1 条") || !strings.Contains(got.Note, "已生效") {
+		t.Errorf("备注不对: %q", got.Note)
+	}
+	if !strings.Contains(got.Empty, "还没有重定向规则") {
+		t.Errorf("空表引导缺失：%s", got.Empty)
+	}
+	if got.ErrNote != "" {
+		t.Errorf("目录正常时不应有错误提示: %q", got.ErrNote)
+	}
+	if got.Added != "1|true" {
+		t.Errorf("addRow 结果不对: %q", got.Added)
 	}
 }

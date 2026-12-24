@@ -211,6 +211,20 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
 .tags-cell .tag { margin-right: 3px; }
 .tag.alias { cursor: pointer; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2); font-family: var(--mono); }
 
+/* ── 模型重定向（客户端名 → 引擎目录模型名） ───────────────────────── */
+.rd-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr) 34px;
+  gap: 8px; align-items: center; margin-bottom: 8px;
+}
+.rd-row:last-child { margin-bottom: 0; }
+.rd-row .rd-arrow { color: var(--ink-3); text-align: center; font-family: var(--mono); }
+.rd-row input { font-family: var(--mono); font-size: 12.5px; padding: 6px 10px; }
+.rd-row .rd-del { padding: 5px 0; width: 34px; text-align: center; line-height: 1.2; }
+@media (max-width: 640px) {
+  .rd-row { grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr) 30px; gap: 5px; }
+  .rd-row input { font-size: 12px; padding: 6px 8px; }
+}
+
 /* ── 错误分布（上游原始错误 | 客户端看到的错误 两列对照） ──────────── */
 .err-spark { display: inline-flex; align-items: flex-end; gap: 1px; height: 22px; width: 120px; }
 .err-spark i { flex: 1; min-height: 2px; background: var(--bad); opacity: .6; border-radius: 1px 1px 0 0; }
@@ -367,6 +381,23 @@ table.acc.err-pairs td { vertical-align: top; }
             <tbody id="mdBody"></tbody>
           </table>
         </div>
+      </div>
+
+      <!-- ── 模型重定向（客户端模型名 → 引擎目录里的模型名，保存即生效） ── -->
+      <div class="box" id="rdBox">
+        <header>
+          <h3>模型重定向 <span class="hint">客户端用左边名字调 /code/v1 → 自动改写成右边引擎模型名；保存即生效</span></h3>
+          <div class="grow"></div>
+          <span class="note" id="rdNote">-</span>
+          <button class="xs" id="rdAdd">+ 添加一行</button>
+          <button class="xs primary" id="rdSave">保存重定向</button>
+        </header>
+        <div id="rdRows"></div>
+        <div class="pad tight sub" id="rdHint" style="border-top:1px solid var(--line-soft)">
+          右侧填引擎模型名（可从下拉选，也可手填，大小写不敏感）：左边填客户端习惯调用的名字（如 glm-5.4），右边填引擎目录里的模型（如 GLM-5.4）。
+          重定向名会出现在 /code/v1/models（与 /v1/models）供客户端发现；目标必须是引擎目录里的模型名或别名；单跳，不支持链式（右边不能再是另一条规则的左边）。按回车可直接保存。<span id="rdModelsErr"></span>
+        </div>
+        <datalist id="rdModelList"></datalist>
       </div>
     </section>
 

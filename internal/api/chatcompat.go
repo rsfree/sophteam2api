@@ -18,10 +18,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/rsfree/sophteam2api/internal/modelredirect"
 
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
@@ -267,9 +270,15 @@ func writePublicError(w http.ResponseWriter, status int, typ, code, message stri
 
 // RegisterChatCompat 挂载 OpenAI 兼容前门。
 func RegisterChatCompat(mux *http.ServeMux, s *Server) {
-	mux.HandleFunc("POST /code/v1/chat/completions", s.chatCompletions)
-	mux.HandleFunc("GET /code/v1/models", s.chatModels)
-	mux.HandleFunc("GET /code/v1/policy", s.chatPolicyInfo)
+	// OpenAI 兼容面同时挂在 /code/v1/* 与 /v1/*：
+	//   - base_url 写 https://host/code 的客户端（含 jieapi 渠道 #434）会打 /code/v1/...；
+	//   - base_url 写 https://host 的 OpenAI SDK / 网关默认拼 /v1/...，走同一组 handler
+	//     （同一套鉴权、同一 Code 池、同一重定向与会话复用）。
+	for _, base := range []string{"/code/v1", "/v1"} {
+		mux.HandleFunc("POST "+base+"/chat/completions", s.chatCompletions)
+		mux.HandleFunc("GET "+base+"/models", s.chatModels)
+		mux.HandleFunc("GET "+base+"/policy", s.chatPolicyInfo)
+	}
 }
 
 // chatPolicyInfo 把投影策略公开给客户端：页面据此决定是否显示工作目录输入框，
@@ -323,17 +332,46 @@ func (s *Server) chatModels(w http.ResponseWriter, r *http.Request) {
 		writePublicError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
 		return
 	}
-	out := make([]map[string]any, 0, len(models))
+	now := time.Now().Unix()
+	// 面板「模型重定向」：from 作为虚拟模型条目列出（客户端可发现），被 from 接管的
+	// 目录条目只输出一次（以重定向名为准），避免同一 id 出现两条。
+	var rules []modelredirect.Rule
+	shadowed := map[string]bool{}
+	if s.Redirects != nil {
+		rules = s.Redirects.List()
+		for _, rule := range rules {
+			shadowed[rule.From] = true
+		}
+	}
+	out := make([]map[string]any, 0, len(models)+len(rules))
 	for _, m := range models {
+		id := displayOrValue(m)
+		if shadowed[id] {
+			continue
+		}
 		// 严格 OpenAI /v1/models 字段：只留 id/object/created/owned_by。
 		// 倍率、别名、场景等扩展信息全部隔离，不进入公开响应。
-		item := map[string]any{
-			"id":       displayOrValue(m),
+		out = append(out, map[string]any{
+			"id":       id,
 			"object":   "model",
-			"created":  time.Now().Unix(),
+			"created":  now,
 			"owned_by": "sophteam",
+		})
+	}
+	sort.SliceStable(rules, func(i, j int) bool {
+		li, lj := strings.ToLower(rules[i].From), strings.ToLower(rules[j].From)
+		if li != lj {
+			return li < lj
 		}
-		out = append(out, item)
+		return rules[i].From < rules[j].From
+	})
+	for _, rule := range rules {
+		out = append(out, map[string]any{
+			"id":       rule.From,
+			"object":   "model",
+			"created":  now,
+			"owned_by": "sophteam",
+		})
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": out})
@@ -544,6 +582,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			displayModel = "auto"
 		}
 	}
+	// 面板「模型重定向」：客户端写的 from 先改写成引擎目录里的 to，再走目录匹配 / 计价 /
+	// 引擎别名解析。回应里的 model 与请求日志都记改写后的目标名（与引擎实际调用的模型一致）。
+	displayModel = s.redirectModel(displayModel)
 	rec.Model = displayModel
 	models, catalogErr := s.codeCatalog(r.Context())
 	if catalogErr != nil && s.Chat.MaxPrice > 0 {
@@ -553,7 +594,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	model := matchModel(models, displayModel)
 	if ts != nil {
 		model = ts.alias
-		name := strings.TrimSpace(req.Model)
+		name := s.redirectModel(strings.TrimSpace(req.Model))
 		if name != "" && !strings.EqualFold(name, displayModel) && !strings.EqualFold(matchModel(models, name), model) {
 			writePublicError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", msgInvalid)
 			return

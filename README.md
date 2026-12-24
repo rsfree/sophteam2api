@@ -3,14 +3,15 @@
 把 SophCode 引擎（官方 `qodercli`）包装成可直接调用的标准 **OpenAI 兼容**服务，带
 **多账号 Code 池**（设备授权 → 租约 → SAT 凭证）。
 
-- 推理入口：`http://127.0.0.1:8788/code/v1/*`（OpenAI Chat Completions 协议）
+- 推理入口：`http://127.0.0.1:8788/code/v1/*`（OpenAI Chat Completions 协议；`/v1/*` 为等价别名）
 - 网页客户端：`http://127.0.0.1:8788/code`
-- 管理面板：`http://127.0.0.1:8788/panel/`（`#accounts` 账号池 / `#models` 模型 / `#logs` 请求日志 / `#errors` 错误分布 / `#keys` API 密钥）
+- 管理面板：`http://127.0.0.1:8788/panel/`（`#accounts` 账号池 / `#models` 模型（含模型重定向） / `#logs` 请求日志 / `#errors` 错误分布 / `#keys` API 密钥）
 - 形态：单二进制，零第三方依赖（纯标准库）
 
-> **范围**：本服务只承载 **Code 号池**（`/code/v1/*` 与 `/code`）。旧版的号池 `/v1/*`、
-> SAT 直连 `/sat/v1/*`、福利中心、会话池、模型重定向、套餐、账单等接口与面板
-> 视图已全部移除。保留：**API 密钥**（面板「配置 → API 密钥」，下游调用密钥 `sk-…`，用于调 `/code/v1`，见 §2.1）
+> **范围**：本服务只承载 **Code 号池**（`/code/v1/*`、`/v1/*` 与 `/code`）。旧版的号池数据面
+> `/v1` 多密钥状态机（stkp / 3ae_ 号池转发）、SAT 直连 `/sat/v1/*`、福利中心、会话池、
+> 套餐、账单等接口与面板视图已移除。保留：**API 密钥**（面板「配置 → API 密钥」，下游调用密钥
+> `sk-…` 用于调 `/code/v1`，见 §2.1）、**模型重定向**（面板「模型 → 模型重定向」，见 §2.2）
 > 与一个 **stkp 导出接口**（`POST /panel/api/stkp`，见 §7，不接入号池）。
 
 ## 0. 文档
@@ -61,6 +62,10 @@ print(client.chat.completions.create(
 ).choices[0].message.content)
 ```
 
+> `/v1/*`（`/v1/chat/completions`、`/v1/models`、`/v1/policy`）与 `/code/v1/*` 是**同一组处理器**：
+> 同一鉴权（ADMIN_KEY / 面板 API 密钥 / 开开关的 LOCAL_KEY）、同一 Code 池、同一重定向与会话复用。
+> base_url 写 `https://host/code`（如 jieapi 渠道 #434）或 `https://host`（OpenAI SDK 默认拼 `/v1/...`）都能用。
+
 模型名支持显示名与引擎别名（大小写不敏感）；省略 `model` 时用 `SOPHTEAM_CODE_MODEL`（默认 `auto`）。
 
 ### 2.1 API 密钥（下游调用密钥，恢复的密钥访问）
@@ -84,6 +89,29 @@ curl -s https://sophteam.1task.cn/code/v1/chat/completions \
   `SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true` 时）环境里的 `LOCAL_KEY`；管理面 `/panel/api/*` 只认 `ADMIN_KEY`。
 - 禁用 / 删除立即生效：下一个请求即 `401 invalid_api_key`。一把 key 用整条 Code 池，池内轮换 / 换号对调用方透明。
 - 旧 `data/keys.json` 里的密钥（名称 / 尾号 / 计数）恢复后直接可用，无需重新下发。
+
+### 2.2 模型重定向（客户端模型名 → 引擎目录模型名）
+
+面板「模型 → 模型重定向」维护一张映射表，**保存即生效**（下一个请求按新规则改写）：
+
+```bash
+# 查询（含候选目标 = 引擎目录里的模型名）
+curl -s https://sophteam.1task.cn/panel/api/redirects -H "Authorization: Bearer $ADMIN"
+# 整体替换
+curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
+  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
+  -d '{"redirects":[{"from":"glm-5.4","to":"GLM-5.4"},{"from":"fast","to":"qfmodel"}]}'
+```
+
+- 客户端在 `/code/v1/chat/completions`（或 `/v1/chat/completions`）里写 `model: "glm-5.4"` →
+  网关先改写成 `to`，再做目录匹配 / 倍率计价 / 引擎别名解析；响应回显与请求日志都记改写后的目标名。
+- `to` 必须是引擎目录里的模型名或别名（`/code/v1/models` 列出的名字；大小写不敏感）；保存时校验，
+  不在目录里的目标直接 400，避免规则「看起来已生效却永远打不通」。
+- 单跳：`to` 不能再是另一条规则的 `from`（链式/环状被 `Normalize` 拒绝）；`from` 不能重复、左右不能相同。
+- `from` 会作为虚拟模型条目出现在 `/code/v1/models` 与 `/v1/models`（已被接管的目录条目不再重复）；
+- 存储 `data/redirects.json`（`SOPHTEAM_REDIRECTS_FILE`，0600，原子写盘）；`Store=nil` 时管理接口 503，
+  推理面不受影响（不重定向）。
+- 最多 500 条；模型名 ≤ 200 字符、不含空白。
 公开错误体固定四键 `{"error":{"message","type","param","code"}}`，不回显上游原文 / requestId。
 支持 `stream`、`tools`（客户端工具经内嵌 MCP 协商回填）、`max_tokens` / `stop`（网关侧裁剪）、
 `thinking` / `reasoning_effort`、`X-Sophteam-Workdir`（需配置 `SOPHTEAM_CHAT_WORKROOT`）。
@@ -92,9 +120,9 @@ curl -s https://sophteam.1task.cn/code/v1/chat/completions \
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/code/v1/chat/completions` | OpenAI Chat Completions 前门（流式 / 非流式 / 客户端工具 / 多轮会话复用） |
-| GET | `/code/v1/models` | 模型目录（标准 `id/object/created/owned_by` 字段） |
-| GET | `/code/v1/policy` | `/code/v1` 投影策略（workdir 根、权限模式、限价、RPM） |
+| POST | `/code/v1/chat/completions` · `/v1/chat/completions` | OpenAI Chat Completions 前门（流式 / 非流式 / 客户端工具 / 多轮会话复用）；两个路径同一处理器 |
+| GET | `/code/v1/models` · `/v1/models` | 模型目录（标准 `id/object/created/owned_by` 字段；含模型重定向的 `from` 虚拟条目） |
+| GET | `/code/v1/policy` · `/v1/policy` | `/code/v1` 投影策略（workdir 根、权限模式、限价、RPM） |
 | GET | `/code` | 网页聊天客户端（`go:embed`） |
 | GET | `/healthz` | 版本 / Code 池规模 / 多轮会话池 / 请求日志统计 |
 | GET | `/panel/` | 面板页面（HTML，不含密钥） |
@@ -112,6 +140,7 @@ curl -s https://sophteam.1task.cn/code/v1/chat/completions \
 | GET | `/panel/api/requests` | 请求日志明细与累计聚合（含 `account_id/account_label`） |
 | GET \| POST | `/panel/api/keys` | API 密钥列表（尾号 + 计数）/ 新建（明文只返回一次 `token`） |
 | PATCH \| DELETE | `/panel/api/keys/{id}` | 启停（`{"enabled":bool}`）/ 删除（立即失效） |
+| GET \| PUT | `/panel/api/redirects` | 模型重定向规则列表（含候选目标 `models`）/ 整体替换（校验后落盘，保存即生效） |
 | POST | `/panel/api/stkp` | stkp 套餐密钥导出（按 Web 会话 reveal，仅管理面，见 §7） |
 
 管理接口要求 `SOPHTEAM_ADMIN_KEY`（`Authorization: Bearer` 或 `x-api-key`）。`/admin/*` 是旧路径
@@ -124,7 +153,7 @@ curl -s https://sophteam.1task.cn/code/v1/chat/completions \
 | 视图 | 锚点 | 内容 |
 |---|---|---|
 | **账号池** | `#accounts` | Code 池统计 5 卡；账号表（名称/已登录/租约/状态/额度/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态 |
-| **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手 |
+| **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手。同页下方「**模型重定向**」：左边客户端调用名 → 右边引擎模型名（带目录 datalist 下拉），`+ 添加一行` / 删除行 / `保存重定向`（回车即保存），保存后下一个请求即按新映射改写（见 §2.2） |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
 | **API 密钥**（「配置」分组） | `#keys` | 下游调用密钥表（名称 / 掩码 `sk-••••尾号` / 状态 / 请求次数 / 最近使用 / 创建 / 备注 / 操作：禁用·启用·删除）；右上「新建密钥」弹出明文一次（带复制）；统计 4 卡；底部提示环境 `LOCAL_KEY` 的可用状态 |
@@ -211,6 +240,7 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_ADMIN_KEY` | 空 | 管理面与 `/code/v1` 推理鉴权（必须随机值；面板公网可达） |
 | `SOPHTEAM_LOCAL_KEY` | 空 | 本地调用密钥；仅当 `SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true` 时可用于 `/code/v1`，不能用于管理面 |
 | `SOPHTEAM_KEYS_FILE` | `data/keys.json` | 面板「API 密钥」存储文件（只存 sha256，0600）；已启用密钥可调 `/code/v1` |
+| `SOPHTEAM_REDIRECTS_FILE` | `data/redirects.json` | 面板「模型重定向」规则文件（0600）；保存即生效 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_PLATFORM_BASE` | `https://www.sophnet.com` | 平台业务域（设备授权 / 额度快照） |
 | `SOPHTEAM_SAT_STATE` | `data/sat.json` | 主账号 state（其余账号 `data/code-*.json`） |
@@ -249,9 +279,11 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 
 ## 10. 已移除的能力（历史）
 
-号池 `/v1/*`（OpenAI / Anthropic / Responses 转发与多密钥状态机）、SAT 直连 `/sat/v1/*`、
-福利中心（签到 / 任务 / 交互 / 邀请）、Web 会话池与增长域、模型重定向、套餐、账单与用量、
+号池数据面 `/v1/*`（stkp / 3ae_ 多密钥状态机与 OpenAI / Anthropic / Responses 转发）、SAT 直连 `/sat/v1/*`、
+福利中心（签到 / 任务 / 交互 / 邀请）、Web 会话池与增长域、套餐、账单与用量、
 一键接入 `/panel/api/onboard`、接码、SMTP。相关逆向与设计笔记仍留在 `recon/`、`docs/` 作为历史参考。
 
 > 注：旧版「调用密钥」曾随号池一起移除，现已作为面板「配置 → API 密钥」恢复（`#keys`，
 > `clientkeys` 存储 + `/panel/api/keys`），改为对 `/code/v1` 生效，见 §2.1。
+> 旧版「模型重定向」（针对 `/v1` 号池）现已恢复为面板「模型 → 模型重定向」（`modelredirect` 存储 +
+> `/panel/api/redirects`），改为对 `/code/v1` 生效，见 §2.2。`/v1/*` 路径现在只是 `/code/v1/*` 的别名。
