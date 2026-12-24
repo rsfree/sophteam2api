@@ -525,12 +525,27 @@ func isResult(line []byte) bool {
 }
 
 // Model 引擎上报的可用模型。
+//
+// 目录来自 initialize 握手的 available_models_update 事件，除名称与倍率外还带
+// 窗口元数据（实测 engine 1.1.71：maxInputTokens 分 1M/200K/180K 三档；
+// maxOutputTokens 恒 32000；availableContextWindows 为 --context-window 可接受档位；
+// defaultContextWindow 恒 200000）。这些字段只用于面板展示，不参与推理决策。
 type Model struct {
 	Value       string  `json:"value"`
 	DisplayName string  `json:"displayName"`
 	PriceFactor float64 `json:"priceFactor"`
 	Scene       string  `json:"scene,omitempty"`
 	IsDefault   bool    `json:"isDefault,omitempty"`
+	// OriginPriceFactor 原始倍率（有活动/折扣时与 PriceFactor 不同）。
+	OriginPriceFactor float64 `json:"originPriceFactor,omitempty"`
+	// MaxInputTokens 模型最大输入 token 数（0 = 引擎未上报）。
+	MaxInputTokens int `json:"maxInputTokens,omitempty"`
+	// MaxOutputTokens 模型单轮最大输出 token 数（引擎目录恒 32000）。
+	MaxOutputTokens int `json:"maxOutputTokens,omitempty"`
+	// AvailableContextWindows 引擎 --context-window 可接受的档位（如 [200000,400000,1000000]）。
+	AvailableContextWindows []int `json:"availableContextWindows,omitempty"`
+	// DefaultContextWindow 引擎目录的默认窗口标签（恒 200000）。
+	DefaultContextWindow int `json:"defaultContextWindow,omitempty"`
 }
 
 // Catalog 只做 initialize 握手，取 available_models_update 后立即结束，

@@ -5,7 +5,7 @@
 
 - 推理入口：`http://127.0.0.1:8788/code/v1/*`（OpenAI Chat Completions 协议）
 - 网页客户端：`http://127.0.0.1:8788/code`
-- 管理面板：`http://127.0.0.1:8788/panel/`（`#accounts` 账号池 / `#logs` 请求日志 / `#errors` 错误分布）
+- 管理面板：`http://127.0.0.1:8788/panel/`（`#accounts` 账号池 / `#models` 模型 / `#logs` 请求日志 / `#errors` 错误分布）
 - 形态：单二进制，零第三方依赖（纯标准库）
 
 > **范围**：本服务只承载 **Code 号池**（`/code/v1/*` 与 `/code`）。旧版的号池 `/v1/*`、
@@ -82,7 +82,7 @@ print(client.chat.completions.create(
 | POST | `/panel/api/code/accounts/{id}/reset` \| `/quota` | 清冷却 / 用 Web 会话刷新额度快照 |
 | POST | `/panel/api/code/accounts/quota-sync` | 批量补额度（按 JWT userId 自动匹配池内账号） |
 | POST | `/panel/api/code/credential` | 用 Web 会话换一份 code 凭证（`save=true` 写主账号 SAT） |
-| GET | `/panel/api/code/status` \| `/models` | 引擎状态 / 模型目录 |
+| GET | `/panel/api/code/status` \| `/models` | 引擎状态 / 模型目录（含窗口元数据：maxInputTokens / maxOutputTokens / availableContextWindows / defaultContextWindow / originPriceFactor） |
 | POST | `/panel/api/code/run` | 直接驱动引擎（SSE 原始事件，管理面） |
 | GET | `/panel/api/code/error_stats?hours=1..24` | Code 通道错误分布快照（`errstats` 聚合，进程内 24h） |
 | GET | `/panel/api/requests` | 请求日志明细与累计聚合（含 `account_id/account_label`） |
@@ -93,11 +93,12 @@ print(client.chat.completions.create(
 
 ## 4. 面板
 
-三个视图（侧栏）：
+四个视图（侧栏）：
 
 | 视图 | 锚点 | 内容 |
 |---|---|---|
-| **账号池** | `#accounts` | Code 池统计 5 卡；账号表（名称/已登录/租约/状态/额度/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「批量补额度」；Code 模型目录；最近动态 |
+| **账号池** | `#accounts` | Code 池统计 5 卡；账号表（名称/已登录/租约/状态/额度/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「批量补额度」；最近动态 |
+| **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手 |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
 

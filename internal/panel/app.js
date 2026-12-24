@@ -189,6 +189,7 @@ async function api(path, opts = {}) {
 /* ── 视图路由 ─────────────────────────────────────────────────────── */
 const VIEWS = {
   accounts: { ttl: '账号池', meta: 'Code 池 · 多账号 SAT 凭证 · /code/v1 轮询选号，失败自动冷却换号', action: '添加账号' },
+  models:   { ttl: '模型', meta: '引擎目录 · 倍率 · 窗口 · 实测', action: '刷新' },
   logs:     { ttl: '请求日志', meta: 'Code 通道请求明细 · 每次请求用了哪个账号', action: '刷新' },
   errors:   { ttl: '错误分布', meta: '上游原始错误 → 客户端看到的错误', action: '刷新' },
 };
@@ -215,6 +216,7 @@ async function loadView(v, force) {
   refreshing = true;
   try {
     if (v === 'accounts') await loadCodePool();
+    else if (v === 'models') await loadModelsView(false);
     else if (v === 'logs') await loadLogs();
     else if (v === 'errors') await loadErrorStats();
     setConn(true);
@@ -240,35 +242,137 @@ function setConn(ok) {
 /* ── Code 池（多账号 SAT 凭证） ──────────────────────────────────── */
 let cpData = null;
 let cpTimer = null;
-let cpModels = null;
 
-async function loadCodePoolModels(force) {
-  const note = $('cpModelsNote'), box = $('cpModels');
-  if (!box) return;
-  if (cpModels && !force) { renderCodePoolModels(); return; }
-  note.textContent = '加载中…';
-  try {
-    const r = await api('/code/models', { timeoutMs: 60000, quiet: true });
-    cpModels = r.models || [];
-    renderCodePoolModels();
-    note.textContent = '共 ' + (r.count || cpModels.length) + ' 个模型';
-  } catch (e) {
-    note.textContent = '加载失败';
-    if (!cpModels) box.innerHTML = '<span class="sub">模型目录加载失败：' + esc(e.message || '') + '</span>';
+/* ── 模型目录（参考 xhx2api #models：表格 + 搜索/特征筛选/排序 + 实测）────
+   数据源 GET /panel/api/code/models：每次调用都做一次 initialize 握手（不消耗额度），
+   取引擎 available_models_update：value(别名) / displayName / priceFactor /
+   maxInputTokens / maxOutputTokens / availableContextWindows / isDefault / scene。
+   「实测」取自请求日志（最近 2000 条）：按模型统计成功中位耗时与失败次数。 */
+let mdAll = [];
+let mdLoadedAt = 0;
+let mdFilter = { q: '', cap: '', sort: 'default' };
+let mdStats = {};
+
+function mdNorm(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
+function mdRateOf(m) { const n = Number(m && m.priceFactor); return isFinite(n) ? n : 999; }
+function mdWindowMax(m) { const ws = (m && m.availableContextWindows) || []; return ws.length ? Math.max.apply(null, ws) : 0; }
+function mdFmtLen(n) {
+  n = Number(n || 0);
+  if (!n) return '—';
+  if (n >= 1000000) return (Math.round(n / 100000) / 10) + 'M';
+  if (n >= 1000) return Math.round(n / 1000) + 'K';
+  return String(n);
+}
+function mdRateText(v) { const n = Number(v); return isFinite(n) ? '×' + n : '—'; }
+function mdMatch(m, f) {
+  f = f || mdFilter;
+  if (f.cap === 'default' && !m.isDefault) return false;
+  if (f.cap === 'window1m' && mdWindowMax(m) < 1000000) return false;
+  if (f.cap === 'cheap' && mdRateOf(m) > 0.5) return false;
+  if (f.q) {
+    const text = [m.value, m.displayName, m.scene].filter(Boolean).join(' ').toLowerCase();
+    for (const kw of f.q.toLowerCase().split(/\s+/).filter(Boolean)) if (!text.includes(kw)) return false;
+  }
+  return true;
+}
+function mdSortList(list, f) {
+  const arr = list.slice();
+  if (!f || f.sort === 'default') return arr;
+  if (f.sort === 'rate') return arr.sort((a, b) => mdRateOf(a) - mdRateOf(b) || String(a.value).localeCompare(String(b.value)));
+  if (f.sort === 'context') return arr.sort((a, b) => (b.maxInputTokens || 0) - (a.maxInputTokens || 0));
+  if (f.sort === 'output') return arr.sort((a, b) => (b.maxOutputTokens || 0) - (a.maxOutputTokens || 0));
+  if (f.sort === 'name') return arr.sort((a, b) => String(a.value).localeCompare(String(b.value)));
+  return arr;
+}
+function mdModelStats(m) {
+  const keys = Array.from(new Set([mdNorm(m.value), mdNorm(m.displayName)].filter(Boolean)));
+  let ok = 0, fail = 0, lats = [];
+  for (const k of keys) {
+    const s = mdStats[k];
+    if (!s) continue;
+    ok += s.ok || 0; fail += s.fail || 0;
+    if (s.lats && s.lats.length) lats = lats.concat(s.lats);
+  }
+  lats.sort((a, b) => a - b);
+  return { ok, fail, median: lats.length ? lats[Math.floor(lats.length / 2)] : 0 };
+}
+function mdRowHtml(m) {
+  const tags = [];
+  if (m.isDefault) tags.push('<span class="tag ok">默认</span>');
+  if (mdWindowMax(m) >= 1000000) tags.push('<span class="tag mute" title="可用窗口档位含 1M">1M 窗口</span>');
+  if (m.scene) tags.push('<span class="tag mute">' + esc(m.scene) + '</span>');
+  let rate;
+  if (m.priceFactor === 0) rate = '<span class="tag ok">免费</span>';
+  else rate = '<span class="num">' + esc(mdRateText(m.priceFactor)) + '</span>' +
+    (m.originPriceFactor && m.originPriceFactor !== m.priceFactor ? ' <s style="color:var(--ink-3)">' + esc(mdRateText(m.originPriceFactor)) + '</s>' : '');
+  const wins = (m.availableContextWindows || []).map(mdFmtLen).join(' / ') || '—';
+  const st = mdModelStats(m);
+  const stats = [];
+  if (st.median) stats.push('<span title="请求日志中该模型成功请求的中位耗时">' + fmt(st.median) + 'ms</span>');
+  if (st.fail) stats.push('<span class="tag bad" title="请求日志中该模型的失败次数">失败 ' + fmt(st.fail) + '</span>');
+  return '<tr>' +
+    '<td class="mark" aria-hidden="true"><i></i></td>' +
+    '<td class="who" title="' + esc(m.displayName || '') + '"><div class="nm"><span class="md-copy" data-copy="' + esc(m.value) + '" title="点击复制模型 ID">' + esc(m.value) + '</span></div>' +
+      (m.displayName ? '<div class="id">' + esc(m.displayName) + '</div>' : '') + '</td>' +
+    '<td class="num">' + rate + '</td>' +
+    '<td class="tags-cell">' + (tags.join(' ') || '<span class="muted">—</span>') + '</td>' +
+    '<td class="num">' + esc(wins) + '</td>' +
+    '<td class="num">' + esc(mdFmtLen(m.maxInputTokens)) + '</td>' +
+    '<td class="num">' + esc(mdFmtLen(m.maxOutputTokens)) + '</td>' +
+    '<td class="num">' + (stats.join(' ') || '<span class="muted">—</span>') + '</td>' +
+  '</tr>';
+}
+function renderModels() {
+  const tb = $('mdBody');
+  if (!tb) return;
+  const filtered = mdSortList(mdAll.filter(m => mdMatch(m)), mdFilter);
+  tb.innerHTML = filtered.length ? filtered.map(mdRowHtml).join('')
+    : '<tr><td colspan="8"><div class="empty">' + (mdAll.length ? '没有符合当前筛选条件的模型' : '目录为空（未登录或引擎不可达？点「从引擎刷新」重试）') + '</div></td></tr>';
+  if ($('mdNote')) {
+    $('mdNote').textContent = mdLoadedAt ? '目录更新于 ' + fmtTime(mdLoadedAt) : '—';
+  }
+  if ($('mdCount')) {
+    const on = !!(mdFilter.q || mdFilter.cap);
+    $('mdCount').textContent = mdAll.length ? (on ? '命中 ' + filtered.length + ' / ' + mdAll.length + ' 个模型' : mdAll.length + ' 个模型') : '';
   }
 }
-
-function renderCodePoolModels() {
-  const box = $('cpModels');
-  if (!box) return;
-  const ms = cpModels || [];
-  box.innerHTML = ms.length
-    ? ms.map(m => `<span class="chip static" title="${esc((m.scene || '') + (m.isDefault ? ' · 默认' : ''))}">` +
-        `<b>${esc(m.value)}</b> · ${esc(m.displayName || '')} · ${esc(String(m.priceFactor ?? '-'))}×` +
-        `${m.isDefault ? ' · 默认' : ''}</span>`).join('')
-    : '<span class="sub">目录为空</span>';
-  const note = $('cpModelsNote');
-  if (note && !note.textContent) note.textContent = '共 ' + ms.length + ' 个模型';
+async function loadModelStats() {
+  try {
+    const d = await api('/requests?limit=2000', { quiet: true });
+    const entries = (d && d.entries) || [];
+    const st = {};
+    for (const e of entries) {
+      const k = mdNorm(e.model);
+      if (!k) continue;
+      const o = st[k] || (st[k] = { lats: [], ok: 0, fail: 0 });
+      if (e.status >= 200 && e.status < 400) {
+        o.ok++;
+        if (e.latency_ms > 0) o.lats.push(e.latency_ms);
+      } else {
+        o.fail++;
+      }
+    }
+    mdStats = st;
+  } catch (e) { /* 统计失败不影响目录展示 */ }
+}
+async function loadModelsView(force) {
+  if (!force && mdAll.length) { renderModels(); return; }
+  const note = $('mdNote');
+  if (note) note.textContent = '加载中…（initialize 握手约 3–10 秒）';
+  try {
+    const r = await api('/code/models', { timeoutMs: 60000, quiet: true });
+    mdAll = r.models || [];
+    mdLoadedAt = Date.now();
+  } catch (e) {
+    if (e.status !== 401) {
+      if (note) note.textContent = '加载失败：' + (e.message || '');
+      if (!mdAll.length) renderModels();
+      toast(e.message || '模型目录加载失败', 'err');
+    }
+    return;
+  }
+  await loadModelStats();
+  renderModels();
 }
 
 async function loadCodePool() {
@@ -285,7 +389,6 @@ async function loadCodePool() {
     `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
   renderCodePoolRows();
   renderCodePoolEvents();
-  if (!cpModels) loadCodePoolModels(false); // 只在首次进页签拉一次，避免 8 秒轮询反复握手
   // 在「账号池」页签上时每 8 秒自动刷新（冷却到期/换号命中会自己变）
   if (view === 'accounts') cpTimer = setTimeout(() => { if (view === 'accounts') loadCodePool().catch(() => {}); }, 8000);
 }
@@ -660,6 +763,7 @@ async function loadErrorStats() {
 /* ── 顶栏动作与事件绑定 ───────────────────────────────────────────── */
 function topAction() {
   if (view === 'accounts') openAddCodeAccount();
+  else if (view === 'models') loadModelsView(true);
   else if (view === 'logs') loadLogs();
   else if (view === 'errors') loadErrorStats();
 }
@@ -685,7 +789,26 @@ function bind() {
   });
   $('cpNew').onclick = openAddCodeAccount;
   $('cpQuotaSync').onclick = openQuotaSync;
-  $('cpModelsReload').onclick = () => loadCodePoolModels(true);
+  $('mdReload').onclick = () => loadModelsView(true);
+  let mdQTimer = null;
+  $('mdQ').oninput = () => {
+    clearTimeout(mdQTimer);
+    mdQTimer = setTimeout(() => { mdFilter.q = $('mdQ').value.trim(); renderModels(); }, 120);
+  };
+  $('mdCap').onchange = () => { mdFilter.cap = $('mdCap').value; renderModels(); };
+  $('mdSort').onchange = () => { mdFilter.sort = $('mdSort').value; renderModels(); };
+  $('mdReset').onclick = () => {
+    mdFilter = { q: '', cap: '', sort: 'default' };
+    $('mdQ').value = ''; $('mdCap').value = ''; $('mdSort').value = 'default';
+    renderModels();
+  };
+  $('mdBody').addEventListener('click', async ev => {
+    const el = ev.target.closest('[data-copy]');
+    if (!el) return;
+    const text = el.getAttribute('data-copy') || '';
+    try { await navigator.clipboard.writeText(text); toast('已复制 ' + text, 'ok'); }
+    catch (e) { prompt('复制这个模型名：', text); }
+  });
   $('lgQ').oninput = e => { logsQ = e.target.value.trim(); renderLogTable(); };
   $('lgErrs').onchange = e => { logsErrs = e.target.checked; loadLogs().catch(() => {}); };
   if ($('errRangeChips')) $('errRangeChips').addEventListener('click', ev => {
