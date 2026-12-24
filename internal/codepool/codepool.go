@@ -57,11 +57,13 @@ type Account struct {
 	svc Provider
 	// 仅非主账号持久化到索引
 	stateFile string
-	// okSavedAt 最近一次把 last_ok_at 落盘的时间（成功路径限流落盘，避免每个请求写索引）
-	okSavedAt time.Time
-	quota     Quota
-	quotaMu   sync.RWMutex
-	usage     *usageSnapshot // 仅驻留内存，随账号删除或重新授权失效
+	// savedAt 最近一次把计数（requests / errors）与 last_ok_at 落盘的时间：
+	// 成功与「冷却中的并发重复失败」路径限流落盘（最多每 countSaveInterval 写一次索引），
+	// 避免每个请求都写盘；新的失败（进入冷却）与清冷却等状态变更总是立即落盘。
+	savedAt time.Time
+	quota   Quota
+	quotaMu sync.RWMutex
+	usage   *usageSnapshot // 仅驻留内存，随账号删除或重新授权失效
 }
 
 // Quota 来自 Web 会话的额度快照。/me 调用次数单独缓存在内存中。
@@ -126,6 +128,10 @@ const defaultCooldownExhausted = 6 * time.Hour
 
 // defaultCooldownMax 是指数退避的冷却上限（SOPHTEAM_CODEPOOL_COOLDOWN_MAX）。
 const defaultCooldownMax = 24 * time.Hour
+
+// countSaveInterval 成功计数（requests / errors、last_ok_at）的落盘节流间隔：
+// 重启后最多丢最后 ~30 秒的成功计数，避免每个请求都重写索引文件。
+const countSaveInterval = 30 * time.Second
 
 // 401 与其它错误的退避基数 / 上限。
 const (
@@ -248,6 +254,10 @@ type indexEntry struct {
 	FailStreak int `json:"fail_streak,omitempty"`
 	// LastOKAt 最近一次取 SAT 成功时间（重启后恢复「最近使用」列）。
 	LastOKAt string `json:"last_ok_at,omitempty"`
+	// Requests / Errors 取 SAT 成功 / 失败累计次数（落盘，重启保留；
+	// 正常成功路径按 countSaveInterval 节流落盘，见 Account.savedAt）。
+	Requests int64 `json:"requests,omitempty"`
+	Errors   int64 `json:"errors,omitempty"`
 }
 
 type indexDoc struct {
@@ -431,6 +441,22 @@ func (p *Pool) SetSchedule(mode string, batch int) error {
 	return nil
 }
 
+// prepaidSnapshot 返回账号的预付余额口径（排序与 /healthz 统计共用，避免两处口径漂移）：
+//   - Prepaid != nil → 精确快照值（estimated=false）；
+//   - 旧快照（无 prepaid 字段但有 QuotaAt）→ 用赠送余额近似（estimated=true，实测充值余额为 0）；
+//   - 无快照 → 未知（known=false，不参与排序（排后）也不计入合计）。
+func (a *Account) prepaidSnapshot() (v float64, known, estimated bool) {
+	a.quotaMu.RLock()
+	defer a.quotaMu.RUnlock()
+	if a.quota.Prepaid != nil {
+		return *a.quota.Prepaid, true, false
+	}
+	if a.quota.QuotaAt != "" {
+		return a.quota.Gift, true, true
+	}
+	return 0, false, false
+}
+
 type rankedAccount struct {
 	*Account
 	index   int
@@ -466,14 +492,7 @@ func (p *Pool) schedWindowLocked(now time.Time, tried map[string]bool) []rankedA
 			continue
 		}
 		c := rankedAccount{Account: a, index: i}
-		a.quotaMu.RLock()
-		if a.quota.Prepaid != nil {
-			c.prepaid, c.known = *a.quota.Prepaid, true
-		} else if a.quota.QuotaAt != "" {
-			// 旧快照仅在排序时用赠金近似，不能当作已知预付计入合计。
-			c.prepaid, c.known = a.quota.Gift, true
-		}
-		a.quotaMu.RUnlock()
+		c.prepaid, c.known, _ = a.prepaidSnapshot()
 		if batch > smallWindow {
 			win = append(win, c)
 			continue
@@ -554,10 +573,12 @@ func (p *Pool) Load() error {
 				}
 				a.LastError = e.LastError
 				a.FailStreak = e.FailStreak
+				a.Requests = e.Requests
+				a.Errors = e.Errors
 				if e.LastOKAt != "" {
 					if t, err := time.Parse(time.RFC3339, e.LastOKAt); err == nil {
 						a.LastUsedAt = t
-						a.okSavedAt = t
+						a.savedAt = t
 					}
 				}
 			}
@@ -588,10 +609,12 @@ func (p *Pool) Load() error {
 		}
 		acct.LastError = e.LastError
 		acct.FailStreak = e.FailStreak
+		acct.Requests = e.Requests
+		acct.Errors = e.Errors
 		if e.LastOKAt != "" {
 			if t, err := time.Parse(time.RFC3339, e.LastOKAt); err == nil {
 				acct.LastUsedAt = t
-				acct.okSavedAt = t
+				acct.savedAt = t
 			}
 		}
 		p.accounts = append(p.accounts, acct)
@@ -632,6 +655,7 @@ func (p *Pool) saveLocked() error {
 			CreatedAt: a.CreatedAt.Format(time.RFC3339), StateFile: a.stateFile, Quota: qp,
 			CooldownUntil: cd, LastError: a.LastError,
 			FailStreak: a.FailStreak, LastOKAt: okAt,
+			Requests: a.Requests, Errors: a.Errors,
 		})
 	}
 	buf, err := json.MarshalIndent(doc, "", "  ")
@@ -932,7 +956,7 @@ func (p *Pool) Stats() map[string]any {
 }
 
 func (p *Pool) statsLocked(now time.Time, win []rankedAccount) map[string]any {
-	var enabled, loggedIn, cooling, available, known int
+	var enabled, loggedIn, cooling, available, known, estimated int
 	var req int64
 	var prepaid float64
 	for _, a := range p.accounts {
@@ -947,12 +971,15 @@ func (p *Pool) statsLocked(now time.Time, win []rankedAccount) map[string]any {
 			cooling++
 		} else if a.Enabled && logged {
 			available++
-			a.quotaMu.RLock()
-			if a.quota.Prepaid != nil {
-				prepaid += *a.quota.Prepaid
+			// 与调度排序同口径（prepaidSnapshot）：精确 Prepaid 优先，旧快照按赠送余额近似
+			// 计入并单独用 available_prepaid_estimated 标明个数；未知（无快照）不计入。
+			if v, ok, est := a.prepaidSnapshot(); ok {
+				prepaid += v
 				known++
+				if est {
+					estimated++
+				}
 			}
-			a.quotaMu.RUnlock()
 		}
 		req += a.Requests
 	}
@@ -963,6 +990,7 @@ func (p *Pool) statsLocked(now time.Time, win []rankedAccount) map[string]any {
 	return map[string]any{
 		"total": len(p.accounts), "enabled": enabled, "logged_in": loggedIn, "cooling": cooling, "requests": req,
 		"available": available, "window": window, "available_prepaid": prepaid, "available_prepaid_known": known,
+		"available_prepaid_estimated": estimated,
 	}
 }
 
@@ -1059,14 +1087,15 @@ func (p *Pool) markResult(a *Account, err error) {
 		a.Requests++
 		a.LastUsedAt = time.Now()
 		// 成功即清零连败：账号恢复「干净」，调度排序回到最前。
-		// 只有之前带错误 / 冷却 / 连败时才需要落盘；纯成功不必每次写索引。
+		// 落盘：状态有变更（清错误/冷却/连败）时立即写；纯成功也把 requests 计数与
+		// last_ok_at 按 countSaveInterval 节流写（重启后最多丢最后 ~30 秒成功计数）。
 		cleared := a.LastError != "" || !a.CooldownUntil.IsZero() || a.FailStreak != 0
 		a.LastError = ""
 		a.CooldownUntil = time.Time{}
 		a.FailStreak = 0
 		now := time.Now()
-		if cleared || a.okSavedAt.IsZero() || now.Sub(a.okSavedAt) >= 30*time.Second {
-			a.okSavedAt = now
+		if cleared || a.savedAt.IsZero() || now.Sub(a.savedAt) >= countSaveInterval {
+			a.savedAt = now
 			_ = p.saveLocked()
 		}
 		p.record("info", "ok", a, fmt.Sprintf("最近取 SAT 成功（该账号累计 %d 次）", a.Requests))
@@ -1086,8 +1115,10 @@ func (p *Pool) markResult(a *Account, err error) {
 	}
 	now := time.Now()
 	if now.Before(a.CooldownUntil) {
-		// 同一轮并发失败只计错误次数，若后到的 402 修正了快照仍需落盘。
-		if zeroed {
+		// 同一轮并发失败只计错误次数，不重复退避；若后到的 402 修正了快照需立即落盘，
+		// 否则错误计数也按 countSaveInterval 节流落盘（不抬高退避指数）。
+		if zeroed || a.savedAt.IsZero() || now.Sub(a.savedAt) >= countSaveInterval {
+			a.savedAt = now
 			_ = p.saveLocked()
 		}
 		return
@@ -1095,6 +1126,7 @@ func (p *Pool) markResult(a *Account, err error) {
 	a.FailStreak++
 	d, reason := p.satBackoff(err, a.FailStreak)
 	a.CooldownUntil = now.Add(d)
+	a.savedAt = now
 	_ = p.saveLocked()
 	p.record("error", "fail", a, fmt.Sprintf("取 SAT 失败（%s · 连败 %d → 冷却 %s），冷却至 %s：%v",
 		reason, a.FailStreak, d.Round(time.Second), a.CooldownUntil.Format("15:04:05"), err))

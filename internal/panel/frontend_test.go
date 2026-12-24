@@ -574,7 +574,7 @@ const data = {
     {id: 'b', label: 'Bob', in_window: true, window_rank: 1, enabled: true, logged_in: true, prepaid: 1.25},
     {id: 'c', label: 'C', quota_at: '2026-12-24T16:00:00Z'},
   ],
-  stats: {available: 2, available_prepaid: 1.25, available_prepaid_known: 2},
+  stats: {available: 2, available_prepaid: 1.25, available_prepaid_known: 2, available_prepaid_estimated: 1},
   events: [{kind:'switch', account_label:'<Alice>', message:'from Bob'}, {kind:'fail',account_id:'b',message:'<bad>'}],
   schedule: {mode:'fill',batch:2},
 };
@@ -611,7 +611,7 @@ const next = async ms => {
   assert.match(html,/未知/);
   assert.match(html,/未查询/);
   assert.match(els.cpLog.innerHTML,/换号.*&lt;Alice&gt;.*失败.*&lt;bad&gt;/);
-  assert.match(els.cpStats.innerHTML,/¥1.25.*已知 2 个/);
+  assert.match(els.cpStats.innerHTML,/¥1.25.*已知 2 个，含 1 个按赠金近似/);
   respond=ok;
   await next(10000);
   document.hidden=true;

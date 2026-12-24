@@ -61,13 +61,15 @@ func TestWindowRankAndAvailablePrepaid(t *testing.T) {
 	p.SetEnabled(ids[4], false)
 	p.markResult(p.accounts[6], errors.New("401"))
 	p.markResult(p.accounts[2], errors.New("401"))
-	expireCooldown(p, ids[2])             // 已可用，仍按连败排后
-	p.SetQuota(ids[7], Quota{Gift: 0.25}) // 旧快照仅参与排序
+	expireCooldown(p, ids[2]) // 已可用，仍按连败排后
+	// 旧快照（无 prepaid 字段，只有赠送余额）与排序同口径：按赠金近似参与排序，
+	// 也按 0.25 近似计入 available_prepaid，并用 estimated 标明个数。
+	p.SetQuota(ids[7], Quota{Gift: 0.25})
 	order := []int{9, 7, 1, 3, 10, 0, 8, 2}
 	for _, batch := range []int{1, 2, 5, 8, 9, 100} {
 		p.SetScheduleDefaults(ScheduleRoundRobin, batch)
 		rows, st := p.ListAndStats()
-		if st["available"] != 8 || st["available_prepaid_known"] != 7 || st["available_prepaid"] != float64(25) {
+		if st["available"] != 8 || st["available_prepaid_known"] != 8 || st["available_prepaid"] != float64(25.25) || st["available_prepaid_estimated"] != 1 {
 			t.Fatalf("可用号统计错误 %v", st)
 		}
 		win := st["window"].([]string)

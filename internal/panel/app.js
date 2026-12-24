@@ -443,7 +443,7 @@ function renderCodePool() {
     ['已登录', fmt(st.logged_in), st.logged_in ? 'good' : 'warn'],
     ['冷却', fmt(st.cooling), st.cooling ? 'warn' : ''],
     ['可用', fmt(st.available), st.available ? 'good' : 'warn'],
-    ['可用号预付快照（已知 ' + fmt(st.available_prepaid_known) + ' 个）', st.available_prepaid_known ? '¥' + money(st.available_prepaid) : '—'],
+    ['可用号预付（已知 ' + fmt(st.available_prepaid_known) + ' 个' + (Number(st.available_prepaid_estimated) > 0 ? '，含 ' + fmt(st.available_prepaid_estimated) + ' 个按赠金近似' : '') + '）', st.available_prepaid_known ? '¥' + money(st.available_prepaid) : '—'],
     ['累计请求', fmt(st.requests)],
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
