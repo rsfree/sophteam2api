@@ -77,7 +77,13 @@ func TestQuotaExhaustedLongCooldownPersisted(t *testing.T) {
 	if deadView == nil || !deadView.Cooling || !strings.Contains(deadView.LastError, "quota_exhausted") {
 		t.Fatalf("重启后 402 冷却应保留: %+v", deadView)
 	}
-	// 冷却中的死号不再被选中。
+	// 主账号的冷却/连败也随索引持久化（重启后不会被当干净号立刻再探一次 402）；
+	// 清掉主账号冷却后，pool2b 里只有主账号可用（alive 的假凭证无 state 文件），
+	// 此时验证「冷却中的死号不再被选中」。
+	if v := primaryView(pool2b); v == nil || !v.Cooling {
+		t.Fatalf("重启后主账号冷却应保留: %+v", v)
+	}
+	pool2b.ResetCooldown("primary")
 	if _, _, err := pool2b.SATExpiring(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -167,4 +173,14 @@ func TestSATExpiringContextExpiredDoesNotCoolAccounts(t *testing.T) {
 			t.Fatalf("ctx 到期不应冷却/记错: %+v", v)
 		}
 	}
+}
+
+func primaryView(p *Pool) *View {
+	for _, v := range p.List() {
+		if v.Primary {
+			vv := v
+			return &vv
+		}
+	}
+	return nil
 }

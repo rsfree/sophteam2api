@@ -262,3 +262,34 @@ func TestFailStreakAndLastOKPersisted(t *testing.T) {
 		}
 	}
 }
+
+// 主账号（data/sat.json，不入索引的账号条目）的冷却/连败/最近成功也随索引持久化：
+// 重启后不会被当成干净号立刻再探一次 402。
+func TestPrimaryCooldownPersistedAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	pool := New(dir, satZeroTpl(), &fakeProv{logged: true, err: err402}, "primary")
+	ctx := context.Background()
+	if _, _, err := pool.SATExpiring(ctx); err == nil {
+		t.Fatal("应失败")
+	}
+	expireCooldown(pool, "primary")
+	if _, _, err := pool.SATExpiring(ctx); err == nil {
+		t.Fatal("应第二次失败")
+	}
+	// 连败 2 → 退避 12h ±10%。
+	pool2 := New(dir, satZeroTpl(), &fakeProv{logged: true, tok: "sat-new"}, "primary")
+	if err := pool2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	v := primaryView(pool2)
+	if v == nil || !v.Cooling || v.FailStreak != 2 {
+		t.Fatalf("重启后主账号冷却/连败应恢复: %+v", v)
+	}
+	if d := cooldownRemaining(pool2, "primary"); d < 10*time.Hour || d > 14*time.Hour {
+		t.Fatalf("重启后主账号剩余冷却 = %v，期望 ≈12h", d)
+	}
+	// 主账号冷却中 → 不会选它（窗口为空 → 报无可用账号）。
+	if _, _, err := pool2.SATExpiring(ctx); err == nil {
+		t.Fatal("主账号冷却中不应被选中")
+	}
+}

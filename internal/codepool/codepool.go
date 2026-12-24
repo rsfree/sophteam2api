@@ -455,7 +455,28 @@ func (p *Pool) Load() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, e := range doc.Accounts {
-		if e.ID == "" || e.ID == "primary" {
+		if e.ID == "" {
+			continue
+		}
+		if e.ID == "primary" {
+			// 主账号的凭证在 sat.json（不在此索引），这里只恢复它的调度状态
+			// （冷却 / 连败 / 最近成功）：否则每次重启主账号都被当成干净号先探一次 402。
+			if len(p.accounts) > 0 && p.accounts[0].Primary {
+				a := p.accounts[0]
+				if e.CooldownUntil != "" {
+					if t, err := time.Parse(time.RFC3339, e.CooldownUntil); err == nil {
+						a.CooldownUntil = t
+					}
+				}
+				a.LastError = e.LastError
+				a.FailStreak = e.FailStreak
+				if e.LastOKAt != "" {
+					if t, err := time.Parse(time.RFC3339, e.LastOKAt); err == nil {
+						a.LastUsedAt = t
+						a.okSavedAt = t
+					}
+				}
+			}
 			continue
 		}
 		file := e.StateFile
@@ -507,9 +528,6 @@ func (p *Pool) saveLocked() error {
 	}
 	doc := indexDoc{Version: 1, Mode: p.schedMode, Batch: p.schedBatch}
 	for _, a := range p.accounts {
-		if a.Primary {
-			continue
-		}
 		a.quotaMu.RLock()
 		qv := a.quota
 		a.quotaMu.RUnlock()
