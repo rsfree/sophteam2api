@@ -75,7 +75,16 @@ type Pool struct {
 	cursor   int
 	logf     func(string, ...any)
 	events   []Event
+	// cooldownExhausted 是取 SAT 返回 402 quota_exhausted 后的冷却时长。
+	// 该错误表示账号「预付余额（赠送+充值）为 0」，不是瞬时限流：充值/赠金到账前
+	// 反复重试必然继续 402。若冷却很短，轮询会在每次到期后把全池死号挨个试一遍
+	// （实测 102 个死号 ×0.3s ≈ 30s，首个请求/目录握手被拖到超时）。
+	cooldownExhausted time.Duration
 }
+
+// defaultCooldownExhausted 是 402 quota_exhausted 的默认冷却时长（可用
+// SetCooldownExhausted / SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED 覆盖）。
+const defaultCooldownExhausted = 6 * time.Hour
 
 // Event Code 池动态（选号 / 成功 / 失败冷却 / 启停 / 增删），环形保留最近 200 条。
 type Event struct {
@@ -155,6 +164,10 @@ type indexEntry struct {
 	CreatedAt string `json:"created_at"`
 	StateFile string `json:"state_file"`
 	Quota     *Quota `json:"quota,omitempty"`
+	// CooldownUntil / LastError 持久化账号冷却状态：重启 / 发版后不必重新把
+	// 已坐实 402 的死号挨个试一遍（冷却到期时间仍按墙钟判断）。
+	CooldownUntil string `json:"cooldown_until,omitempty"`
+	LastError     string `json:"last_error,omitempty"`
 }
 
 type indexDoc struct {
@@ -183,6 +196,23 @@ func (p *Pool) SetLogf(f func(string, ...any)) {
 	if f != nil {
 		p.logf = f
 	}
+}
+
+// SetCooldownExhausted 设置 402 quota_exhausted 后的冷却时长（<=0 时用默认 6h）。
+func (p *Pool) SetCooldownExhausted(d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if d <= 0 {
+		d = defaultCooldownExhausted
+	}
+	p.cooldownExhausted = d
+}
+
+func (p *Pool) exhaustedCooldown() time.Duration {
+	if p.cooldownExhausted > 0 {
+		return p.cooldownExhausted
+	}
+	return defaultCooldownExhausted
 }
 
 func (p *Pool) indexPath() string { return filepath.Join(p.dir, "code-accounts.json") }
@@ -241,6 +271,12 @@ func (p *Pool) Load() error {
 		if e.Quota != nil {
 			acct.quota = *e.Quota
 		}
+		if e.CooldownUntil != "" {
+			if t, err := time.Parse(time.RFC3339, e.CooldownUntil); err == nil {
+				acct.CooldownUntil = t
+			}
+		}
+		acct.LastError = e.LastError
 		p.accounts = append(p.accounts, acct)
 	}
 	return nil
@@ -262,9 +298,14 @@ func (p *Pool) saveLocked() error {
 		if qv.QuotaAt != "" || qv.PlanCode != "" || qv.Balance > 0 || qv.UserID != "" {
 			qp = &qv
 		}
+		cd := ""
+		if !a.CooldownUntil.IsZero() && a.CooldownUntil.After(time.Now()) {
+			cd = a.CooldownUntil.Format(time.RFC3339)
+		}
 		doc.Accounts = append(doc.Accounts, indexEntry{
 			ID: a.ID, Label: a.Label, Enabled: a.Enabled,
 			CreatedAt: a.CreatedAt.Format(time.RFC3339), StateFile: a.stateFile, Quota: qp,
+			CooldownUntil: cd, LastError: a.LastError,
 		})
 	}
 	buf, err := json.MarshalIndent(doc, "", "  ")
@@ -411,10 +452,29 @@ func (p *Pool) ResetCooldown(id string) bool {
 			a.CooldownUntil = time.Time{}
 			a.LastError = ""
 			p.record("info", "reset", a, "已清冷却与最近错误")
+			_ = p.saveLocked()
 			return true
 		}
 	}
 	return false
+}
+
+// ResetAllCooldowns 清空全部账号的冷却与最近错误（充值 / 赠金到账后批量解除 402 冷却用）。
+// 返回被清除的账号数。
+func (p *Pool) ResetAllCooldowns() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, a := range p.accounts {
+		if !a.CooldownUntil.IsZero() || a.LastError != "" {
+			n++
+		}
+		a.CooldownUntil = time.Time{}
+		a.LastError = ""
+	}
+	p.record("info", "reset", nil, fmt.Sprintf("已清全部冷却与最近错误（%d 个账号）", n))
+	_ = p.saveLocked()
+	return n
 }
 
 // SetQuota 记录账号的额度快照（加账号时用 Web 会话查到后写入）。
@@ -634,7 +694,13 @@ func (p *Pool) markResult(a *Account, err error) {
 	if err == nil {
 		a.Requests++
 		a.LastUsedAt = time.Now()
+		// 只有之前带错误 / 冷却时才需要落盘（清掉上次失败痕迹）；纯成功不必每次写索引。
+		cleared := a.LastError != "" || !a.CooldownUntil.IsZero()
 		a.LastError = ""
+		a.CooldownUntil = time.Time{}
+		if cleared {
+			_ = p.saveLocked()
+		}
 		p.record("info", "ok", a, fmt.Sprintf("取 SAT 成功（累计 %d 次）", a.Requests))
 		return
 	}
@@ -644,14 +710,15 @@ func (p *Pool) markResult(a *Account, err error) {
 	reason := "默认"
 	switch {
 	case strings.Contains(msg, "quota_exhausted") || strings.Contains(msg, "402"):
-		a.CooldownUntil = time.Now().Add(10 * time.Minute)
-		reason = "402 配额/额度耗尽"
+		a.CooldownUntil = time.Now().Add(p.exhaustedCooldown())
+		reason = "402 配额/额度耗尽（预付余额为 0，冷却较久；充值/赠金到账后点「清冷却」）"
 	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
 		a.CooldownUntil = time.Now().Add(60 * time.Second)
 		reason = "401 未授权"
 	default:
 		a.CooldownUntil = time.Now().Add(30 * time.Second)
 	}
+	_ = p.saveLocked()
 	p.record("error", "fail", a, fmt.Sprintf("取 SAT 失败（%s），冷却至 %s：%v", reason, a.CooldownUntil.Format("15:04:05"), err))
 	p.logf("[codepool] 账号 %s(%s) 失败，冷却至 %s: %v", a.Label, a.ID, a.CooldownUntil.Format("15:04:05"), err)
 }
@@ -715,6 +782,12 @@ func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 		tried[cand.ID] = true
 		slot.set(AccountRef{ID: cand.ID, Label: cand.Label})
 		tok, exp, err := cand.svc.SATExpiring(ctx)
+		if err != nil && ctx.Err() != nil {
+			// 请求上下文已结束（超时 / 取消）：不是账号故障，不计错误也不冷却，
+			// 否则一次超时会把还没试到的账号批量打成默认冷却。
+			lastErr = err
+			break
+		}
 		p.markResult(cand, err)
 		if err == nil {
 			return tok, exp, nil

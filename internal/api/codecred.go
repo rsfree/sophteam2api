@@ -28,6 +28,7 @@ func (s *Server) registerCodeCredential(mux *http.ServeMux, p string) {
 	mux.HandleFunc("PATCH "+p+"/code/accounts/{id}", s.codeAccountPatch)
 	mux.HandleFunc("DELETE "+p+"/code/accounts/{id}", s.codeAccountDelete)
 	mux.HandleFunc("POST "+p+"/code/accounts/{id}/reset", s.codeAccountReset)
+	mux.HandleFunc("POST "+p+"/code/accounts/reset-all", s.codeAccountResetAll)
 	mux.HandleFunc("POST "+p+"/code/accounts/{id}/quota", s.codeAccountQuota)
 	mux.HandleFunc("POST "+p+"/code/accounts/quota-sync", s.codeAccountQuotaSync)
 }
@@ -177,6 +178,15 @@ func (s *Server) codeAccountReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// codeAccountResetAll 清全部账号冷却（充值 / 赠金到账后批量解除 402 冷却用）。
+func (s *Server) codeAccountResetAll(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	n := s.CodePool.ResetAllCooldowns()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reset": n})
 }
 
 func (s *Server) codeCredential(w http.ResponseWriter, r *http.Request) {

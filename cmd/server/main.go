@@ -48,6 +48,8 @@ type config struct {
 	// Code 池后台保活
 	CodePoolKeepAlive     time.Duration
 	CodePoolKeepAliveLead time.Duration
+	// CodePoolCooldownExhausted 402 quota_exhausted 的冷却时长（默认 6h）
+	CodePoolCooldownExhausted time.Duration
 
 	// SophCode 编码代理
 	CodeEngine     string
@@ -110,6 +112,8 @@ func main() {
 	if err := codePool.Load(); err != nil {
 		log.Printf("[codepool] 载入账号索引失败: %v", err)
 	}
+	// 402 quota_exhausted 冷却时长（预付余额为 0 的号不是瞬时限流；默认 6h，避免每 10 分钟全池扫一遍）。
+	codePool.SetCooldownExhausted(cfg.CodePoolCooldownExhausted)
 	// Code 池后台保活：每 interval 检查一次，access_token 临近过期（≤lead）或已过期才用 refresh_token 续期。
 	if cfg.CodePoolKeepAlive > 0 {
 		codePool.StartKeepAlive(context.Background(), cfg.CodePoolKeepAlive, cfg.CodePoolKeepAliveLead)
@@ -207,8 +211,9 @@ func loadConfig() config {
 		SATVersion: envOr("SOPHTEAM_SAT_CLIENT_VERSION", sat.DefaultClientVersion),
 		SATWork:    envOr("SOPHTEAM_SAT_WORKSPACE", cwdOr("/")),
 
-		CodePoolKeepAlive:     envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE", 30*time.Minute),
-		CodePoolKeepAliveLead: envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD", 15*time.Minute),
+		CodePoolKeepAlive:         envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE", 30*time.Minute),
+		CodePoolKeepAliveLead:     envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD", 15*time.Minute),
+		CodePoolCooldownExhausted: envDuration("SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED", 6*time.Hour),
 
 		CodeEngine:     envOr("SOPHTEAM_CODE_ENGINE", "/Applications/Sophteam.app/Contents/Resources/engine/sophcode-engine"),
 		CodeWorkDir:    envOr("SOPHTEAM_CODE_WORKDIR", cwdOr("/tmp")),

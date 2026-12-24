@@ -80,6 +80,7 @@ print(client.chat.completions.create(
 | POST | `/panel/api/code/accounts` | 添加账号：Web 会话 `{access_token,label}` → 设备授权 → 入池 |
 | PATCH/DELETE | `/panel/api/code/accounts/{id}` | 启停 / 改名 / 删除（主账号不可删） |
 | POST | `/panel/api/code/accounts/{id}/reset` \| `/quota` | 清冷却 / 用 Web 会话刷新额度快照 |
+| POST | `/panel/api/code/accounts/reset-all` | 清全部账号冷却（充值 / 赠金到账后批量解除 402 冷却） |
 | POST | `/panel/api/code/accounts/quota-sync` | 批量补额度（按 JWT userId 自动匹配池内账号） |
 | POST | `/panel/api/code/credential` | 用 Web 会话换一份 code 凭证（`save=true` 写主账号 SAT） |
 | GET | `/panel/api/code/status` \| `/models` | 引擎状态 / 模型目录（含窗口元数据：maxInputTokens / maxOutputTokens / availableContextWindows / defaultContextWindow / originPriceFactor） |
@@ -97,7 +98,7 @@ print(client.chat.completions.create(
 
 | 视图 | 锚点 | 内容 |
 |---|---|---|
-| **账号池** | `#accounts` | Code 池统计 5 卡；账号表（名称/已登录/租约/状态/额度/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「批量补额度」；最近动态 |
+| **账号池** | `#accounts` | Code 池统计 5 卡；账号表（名称/已登录/租约/状态/额度/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态 |
 | **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手 |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
@@ -122,8 +123,14 @@ print(client.chat.completions.create(
    上次选中的下一个位置开始找可用账号，选中后游标前移一位。多个并发请求 / 新会话因此
    均匀落到池内各账号（旧实现永远从第一个可用账号开始，会导致首个账号独占流量）。
 3. **失败冷却换号**：取 SAT 失败按错误分类冷却该账号并继续找下一个：
-   `quota_exhausted / 402` → 10 分钟；`401 / unauthorized` → 60 秒；其余 → 30 秒。
-   选中结果写入选号槽（换号后同一会话也改用新账号）。
+   `quota_exhausted / 402` → **6 小时**（`SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED`）；`401 / unauthorized` → 60 秒；
+   其余 → 30 秒。选中结果写入选号槽（换号后同一会话也改用新账号）。
+   - 402 `quota_exhausted` 来自 `POST …/runtime/leases`，含义是账号**预付余额（赠送+充值）为 0**（只剩信控额度），
+     不是瞬时限流，短冷却到期重试仍然 402；若冷却很短，轮询会把整池死号反复逐个试探（实测 102 个死号 ×0.3s ≈ 30s，
+     把首个请求/目录握手拖到超时），因此用长冷却。
+   - 冷却状态（`cooldown_until` / `last_error`）持久化在 `data/code-accounts.json`，重启 / 发版不丢；
+     充值/赠金到账后在面板点「清全部冷却」（`POST /panel/api/code/accounts/reset-all`）或单账号「清冷却」重试。
+   - 请求上下文超时/取消不算账号故障：不冷却、不计错误，也不会把没试到的账号批量打成冷却。
 4. 后台**保活**：每 `SOPHTEAM_CODEPOOL_KEEPALIVE`（默认 30 分钟）检查一次，`access_token`
    距过期 ≤ `SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD`（默认 15 分钟）或已过期才用 `refresh_token` 续期。
 
@@ -186,6 +193,7 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_SAT_WORKSPACE` | 进程工作目录 | `workspaceHash` 来源目录 |
 | `SOPHTEAM_CODEPOOL_KEEPALIVE` | `30m` | Code 池保活检查间隔（`0` 关闭） |
 | `SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD` | `15m` | 距过期 ≤ lead 才续期 |
+| `SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED` | `6h` | 402 `quota_exhausted`（预付余额为 0）的冷却时长；冷却状态落盘，重启不丢 |
 | `SOPHTEAM_CODE_ENGINE` | macOS 默认路径 | SophCode 引擎（`qodercli`）路径 |
 | `SOPHTEAM_CODE_WORKDIR` | 进程工作目录 | 未指定目录头时的默认工作目录 |
 | `SOPHTEAM_CODE_MODEL` | `auto` | 省略 `model` 时的默认模型 |

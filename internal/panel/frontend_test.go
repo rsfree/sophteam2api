@@ -15,7 +15,7 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 	for _, want := range []string{
 		`data-view="accounts"`, `data-view="models"`, `data-view="logs"`, `data-view="errors"`,
 		`id="view-accounts"`, `id="view-models"`, `id="view-logs"`, `id="view-errors"`,
-		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`,
+		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
 		// 模型视图（参考 xhx2api #models）：筛选条 + 表格列
 		`id="mdFilter"`, `id="mdQ"`, `id="mdCap"`, `id="mdSort"`, `id="mdCount"`, `id="mdReset"`,
 		`id="mdReload"`, `id="mdBody"`, `id="mdNote"`,
@@ -65,6 +65,7 @@ func TestPanelScriptWiring(t *testing.T) {
 		"async function loadModelsView(", "function renderModels(", "function mdRowHtml(",
 		"function mdMatch(", "function mdSortList(", "function mdModelStats(",
 		"api('/code/models'", "api('/requests?limit=2000'", "data-copy",
+		"api('/code/accounts/reset-all'",
 		"models:   {", "ttl: '模型'",
 	} {
 		if !strings.Contains(js, want) {

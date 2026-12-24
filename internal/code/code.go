@@ -554,7 +554,9 @@ func (r *Runner) Catalog(ctx context.Context) ([]Model, error) {
 	if r.cfg.SAT == nil || !r.cfg.SAT.LoggedIn() {
 		return nil, fmt.Errorf("未登录：需先完成设备授权")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	// 超时给足 90s：取 SAT 走 Code 池轮询，池里若有一批 402 死号，首次选号会
+	// 逐个试到可用账号（每个 ~0.3s，100 个约 30s），25s 会把握手截断在半路。
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if _, _, err := r.cfg.SAT.SATExpiring(ctx); err != nil {
 		return nil, err

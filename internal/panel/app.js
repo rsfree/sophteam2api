@@ -789,6 +789,14 @@ function bind() {
   });
   $('cpNew').onclick = openAddCodeAccount;
   $('cpQuotaSync').onclick = openQuotaSync;
+  $('cpResetAll').onclick = async () => {
+    if (!confirm('清空全部账号的冷却与最近错误？')) return;
+    try {
+      const r = await api('/code/accounts/reset-all', { method: 'POST' });
+      toast('已清 ' + fmt(r.reset || 0) + ' 个账号的冷却', 'ok');
+      await loadCodePool();
+    } catch (e) { if (e.status !== 401) toast(e.message || '操作失败', 'err'); }
+  };
   $('mdReload').onclick = () => loadModelsView(true);
   let mdQTimer = null;
   $('mdQ').oninput = () => {
