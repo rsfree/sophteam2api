@@ -166,3 +166,131 @@ func TestListMarksWindowAccounts(t *testing.T) {
 		t.Fatalf("batch2 窗口应含 p1,p2: %v", labels)
 	}
 }
+
+// 设置账号的额度快照（预付余额 = 赠送 + 充值）。
+func setPrepaid(t *testing.T, pool *Pool, label string, v float64) {
+	t.Helper()
+	id := ""
+	for _, x := range pool.List() {
+		if x.Label == label {
+			id = x.ID
+		}
+	}
+	if id == "" {
+		t.Fatalf("找不到账号 %s", label)
+	}
+	val := v
+	if !pool.SetQuota(id, Quota{Prepaid: &val, Gift: v, QuotaAt: "2026-12-24T19:00:00+08:00"}) {
+		t.Fatalf("SetQuota(%s) 失败", label)
+	}
+}
+
+func windowLabels(pool *Pool) []string {
+	var out []string
+	for _, v := range pool.List() {
+		if v.InWindow {
+			out = append(out, v.Label)
+		}
+	}
+	return out
+}
+
+// 窗口按「预付余额正排」排序：余额少的先刷，烧完（402 冷却）再换下一个；
+// 余额多的（以及没有快照的未知号）排在后面。
+func TestWindowSortedByPrepaidAscending(t *testing.T) {
+	pool, provs := newTestPool(t) // p1, p2, p3（primary=p1 未设快照 → 未知）
+	setPrepaid(t, pool, "p1", 30)
+	setPrepaid(t, pool, "p2", 5)
+	setPrepaid(t, pool, "p3", 10)
+
+	// fill（默认 batch 1）→ 窗口第一个 = 余额最少的 p2。
+	if got := windowLabels(pool); len(got) != 1 || got[0] != "p2" {
+		t.Fatalf("窗口 = %v，期望 [p2]（余额 5 最少）", got)
+	}
+	if tok, _, err := pool.SATExpiring(context.Background()); err != nil || tok != "sat-p2" {
+		t.Fatalf("首取 = %q err=%v，期望 sat-p2", tok, err)
+	}
+	for i := 0; i < 3; i++ {
+		if tok, _, _ := pool.SATExpiring(context.Background()); tok != "sat-p2" {
+			t.Fatalf("p2 未耗尽前应一直打 p2，得到 %q", tok)
+		}
+	}
+	// p2 烧完（402）→ 换下一个余额最少的 p3（不是池序更靠前的 p1=30）。
+	provs["p2"].err = err402
+	if tok, _, err := pool.SATExpiring(context.Background()); err != nil || tok != "sat-p3" {
+		t.Fatalf("p2 耗尽后应换到 p3: tok=%q err=%v", tok, err)
+	}
+	if got := windowLabels(pool); len(got) != 1 || got[0] != "p3" {
+		t.Fatalf("p2 冷却后窗口 = %v，期望 [p3]", got)
+	}
+	// p3 也耗尽 → 才轮到余额 30 的 p1。
+	provs["p3"].err = err402
+	if tok, _, err := pool.SATExpiring(context.Background()); err != nil || tok != "sat-p1" {
+		t.Fatalf("p3 耗尽后应轮到 p1: tok=%q err=%v", tok, err)
+	}
+}
+
+// rr + batch=2：窗口 = 余额最低的 2 个号（p2=5, p3=10），余额高的 p1=30 休眠。
+func TestWindowBatchTakesLowestPrepaid(t *testing.T) {
+	pool, provs := newTestPool(t)
+	setPrepaid(t, pool, "p1", 30)
+	setPrepaid(t, pool, "p2", 5)
+	setPrepaid(t, pool, "p3", 10)
+	if err := pool.SetSchedule(ScheduleRoundRobin, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := windowLabels(pool); len(got) != 2 || got[0] != "p2" || got[1] != "p3" {
+		t.Fatalf("窗口 = %v，期望 [p2 p3]（余额最低的两个）", got)
+	}
+	var seq []string
+	for i := 0; i < 4; i++ {
+		tok, _, err := pool.SATExpiring(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq = append(seq, tok)
+	}
+	want := []string{"sat-p2", "sat-p3", "sat-p2", "sat-p3"}
+	for i := range want {
+		if seq[i] != want[i] {
+			t.Fatalf("窗口内轮询 = %v，期望 %v", seq, want)
+		}
+	}
+	if provs["p1"].calls != 0 {
+		t.Fatalf("余额 30 的 p1 不应参与（休眠）: calls=%d", provs["p1"].calls)
+	}
+	// p2 烧完 → 窗口把余额第三低的 p1 补进来，继续轮询 p3 / p1。
+	provs["p2"].err = err402
+	seen := map[string]int{}
+	for i := 0; i < 4; i++ {
+		tok, _, err := pool.SATExpiring(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[tok]++
+	}
+	if seen["sat-p3"] != 2 || seen["sat-p1"] != 2 {
+		t.Fatalf("p2 耗尽后应轮询 p3/p1 各 2 次: %v", seen)
+	}
+}
+
+// 没有额度快照（未知余额）的账号排在已知余额之后，即使它在池内更靠前。
+func TestUnknownPrepaidSortedAfterKnown(t *testing.T) {
+	pool, _ := newTestPool(t) // 只给 p2/p3 快照，primary(p1) 无快照 = 未知
+	setPrepaid(t, pool, "p2", 10)
+	setPrepaid(t, pool, "p3", 20)
+	if got := windowLabels(pool); len(got) != 1 || got[0] != "p2" {
+		t.Fatalf("窗口 = %v，期望 [p2]（未知余额的 primary 排后）", got)
+	}
+	if tok, _, err := pool.SATExpiring(context.Background()); err != nil || tok != "sat-p2" {
+		t.Fatalf("应选 p2 而非未知余额的 primary: tok=%q err=%v", tok, err)
+	}
+	// batch=3 时三号同窗（未知余额的 primary 也在内）：fill 仍先打 p2（余额 10）。
+	pool.SetSchedule(ScheduleFill, 3)
+	if got := windowLabels(pool); len(got) != 3 {
+		t.Fatalf("batch=3 窗口应含 3 个号: %v", got)
+	}
+	if tok, _, err := pool.SATExpiring(context.Background()); err != nil || tok != "sat-p2" {
+		t.Fatalf("同窗内 fill 仍应挑余额最少的 p2: tok=%q err=%v", tok, err)
+	}
+}

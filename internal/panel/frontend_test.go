@@ -24,6 +24,7 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		`模型重定向`, `保存重定向`,
 		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
 		`>预付余额</th>`, // 预付余额（充值+赠送，可用余额扣掉信控）独立列
+		`预付余额正排`, // 调度排序：干净号优先 → 预付余额正排（少的先刷）
 		// 调度控件：mode（fill 紧着刷 / rr 轮询）+ batch（调度窗口大小）
 		`id="cpMode"`, `id="cpBatch"`, `id="cpSchedHint"`, `value="fill"`, `value="rr"`,
 		`紧着刷 fill`, `轮询 rr`, `>调度`, `>批次`,
@@ -77,6 +78,7 @@ func TestPanelScriptWiring(t *testing.T) {
 		"method: 'PATCH'", "调度中", "in_window", "cpMode", "cpBatch", "cpSchedHint",
 		// 连败/退避展示（冷却标签带「连败 N」+ title 说明）
 		"fail_streak", "连败 ", "退避随连败次数指数增长",
+		"预付余额少的先刷",
 		"e.account_label", "loadErrorStats();", "loadCodePool()",
 		"accounts: {", "errors:   {", "ttl: '错误分布'",
 		// 模型视图：加载 / 渲染 / 筛选排序 / 实测统计 / 点击复制

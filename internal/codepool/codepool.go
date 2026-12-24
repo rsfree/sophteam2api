@@ -389,12 +389,32 @@ func (p *Pool) SetSchedule(mode string, batch int) error {
 	return nil
 }
 
+// prepaidSortKey 返回该账号的预付余额（赠送 + 充值，即租约准入看的「能烧的钱」）
+// 与是否已知：优先用快照里的 Prepaid；旧快照（v0.3.77 前）没有该字段，用 赠送余额
+// 近似（实测充值余额为 0）。没有额度快照的账号视为未知（排序靠后）。
+func (a *Account) prepaidSortKey() (float64, bool) {
+	a.quotaMu.RLock()
+	q := a.quota
+	a.quotaMu.RUnlock()
+	if q.Prepaid != nil {
+		return *q.Prepaid, true
+	}
+	if q.QuotaAt != "" {
+		return q.Gift, true
+	}
+	return 0, false
+}
+
 // schedWindowLocked 返回当前参与调度的账号窗口：可用账号（跳过 tried）按
 // rankLess 排序后取前 schedBatch 个。窗口外的账号处于休眠——不接新流量，也不轮询。
 //
-// 排序（rankLess）：连败次数升序 → 池内顺序。干净号（连败 0，含刚成功过的）永远排在
-// 连败号（冷却到期后的死号）前面：死号一过冷却不会插队到窗口最前被集体探测，
-// 只有干净号都用尽后才会轮到它们（每 6h/12h/24h 退避到期探一次）。
+// 排序（rankLess）：
+//  1. 连败次数升序：干净号（连败 0，含刚成功过的）排在连败号（冷却到期后的死号）
+//     前面——死号不会插队回窗口最前被集体探测，只有干净号用尽才轮到它探活；
+//  2. 预付余额升序（正排）：余额少的先刷，先烧完先退出，把余额多的留到最后；
+//     余额未知（无额度快照）的排在已知之后；
+//  3. 池内顺序（SliceStable）。
+//
 // 调用方需持有 p.mu。
 func (p *Pool) schedWindowLocked(now time.Time, tried map[string]bool) []*Account {
 	batch := p.schedBatch
@@ -412,7 +432,15 @@ func (p *Pool) schedWindowLocked(now time.Time, tried map[string]bool) []*Accoun
 		if cands[i].FailStreak != cands[j].FailStreak {
 			return cands[i].FailStreak < cands[j].FailStreak
 		}
-		return false // 同连败次数保持池内顺序（SliceStable）
+		pi, ki := cands[i].prepaidSortKey()
+		pj, kj := cands[j].prepaidSortKey()
+		if ki != kj {
+			return ki // 已知余额的排在未知之前
+		}
+		if ki && pi != pj {
+			return pi < pj // 正排：预付余额少的优先刷
+		}
+		return false // 同余额保持池内顺序（SliceStable）
 	})
 	if len(cands) > batch {
 		cands = cands[:batch]
