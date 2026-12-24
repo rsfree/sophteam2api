@@ -488,9 +488,11 @@ func (p *Pool) Load() error {
 		}
 		if e.ID == "primary" {
 			// 主账号的凭证在 sat.json（不在此索引），这里只恢复它的调度状态
-			// （冷却 / 连败 / 最近成功）：否则每次重启主账号都被当成干净号先探一次 402。
+			// （启停 / 冷却 / 连败 / 最近成功）：否则每次重启主账号被禁用状态丢失（回到启用）、
+			// 也会被当成干净号先探一次 402。
 			if len(p.accounts) > 0 && p.accounts[0].Primary {
 				a := p.accounts[0]
+				a.Enabled = e.Enabled
 				if e.CooldownUntil != "" {
 					if t, err := time.Parse(time.RFC3339, e.CooldownUntil); err == nil {
 						a.CooldownUntil = t

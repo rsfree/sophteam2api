@@ -294,3 +294,20 @@ func TestUnknownPrepaidSortedAfterKnown(t *testing.T) {
 		t.Fatalf("同窗内 fill 仍应挑余额最少的 p2: tok=%q err=%v", tok, err)
 	}
 }
+
+// 主账号的禁用状态随索引持久化：重启/发版后不会被重新启用（不丢 panel 的「禁用」操作）。
+func TestPrimaryDisabledPersisted(t *testing.T) {
+	dir := t.TempDir()
+	pool := New(dir, satZeroTpl(), &fakeProv{logged: true, tok: "sat-p"}, "primary")
+	if !pool.SetEnabled("primary", false) {
+		t.Fatal("SetEnabled(primary) 失败")
+	}
+	pool2 := New(dir, satZeroTpl(), &fakeProv{logged: true, tok: "sat-p"}, "primary")
+	if err := pool2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	v := primaryView(pool2)
+	if v == nil || v.Enabled {
+		t.Fatalf("重启后主账号应仍为禁用: %+v", v)
+	}
+}
