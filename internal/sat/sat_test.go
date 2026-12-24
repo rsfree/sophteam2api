@@ -287,3 +287,38 @@ func fileMode(t *testing.T, path string) os.FileMode {
 	}
 	return st.Mode().Perm()
 }
+
+func TestRefreshDoesNotOverwriteNewLogin(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		writeJSON(w, map[string]any{"access_token": "stale", "refresh_token": "rotated", "expires_in": 3600})
+	}))
+	defer srv.Close()
+	s := newTestService(t, srv.URL)
+	if err := s.ImportDeviceTokens("first", "old", time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Refresh(t.Context()) }()
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.accessToken(ctx); err != context.Canceled {
+		t.Errorf("等待中的查询应允许取消 %v", err)
+	}
+	if err := s.ImportDeviceTokens("second", "new", time.Time{}); err != nil {
+		t.Error(err)
+	}
+	close(release)
+	if err := <-done; err == nil {
+		t.Error("旧续期结果应被丢弃")
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if s.st.AccessToken != "second" || s.st.RefreshToken != "new" {
+		t.Fatal("续期覆盖了重新授权的凭证")
+	}
+}

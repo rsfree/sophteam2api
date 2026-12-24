@@ -20,6 +20,7 @@ import (
 	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,9 +61,10 @@ type Account struct {
 	okSavedAt time.Time
 	quota     Quota
 	quotaMu   sync.RWMutex
+	usage     *usageSnapshot // 仅驻留内存，随账号删除或重新授权失效
 }
 
-// Quota 账号额度快照（来自 Web 会话：REWARD credits / 余额）+ 实时用量（code token 的 /me）。
+// Quota 来自 Web 会话的额度快照。/me 调用次数单独缓存在内存中。
 //
 // Prepaid 是租约准入实际看的口径：充值余额 + 赠送余额（= 可用余额扣掉信控额度，
 // 不含欠费）。租约 POST /runtime/leases 只认它，Prepaid<=0 恒 402 quota_exhausted；
@@ -92,13 +94,16 @@ const (
 
 // Pool Code 池。
 type Pool struct {
-	mu       sync.Mutex
-	dir      string
-	tpl      sat.Config
-	accounts []*Account
-	cursor   int
-	logf     func(string, ...any)
-	events   []Event
+	mu        sync.Mutex
+	dir       string
+	tpl       sat.Config
+	accounts  []*Account
+	cursor    int
+	logf      func(string, ...any)
+	events    []Event
+	lastPick  Event
+	lastOK    Event
+	usageGate chan struct{}
 	// cooldownExhausted 是取 SAT 返回 402 quota_exhausted 后的冷却时长。
 	// 该错误表示账号「预付余额（赠送+充值）为 0」，不是瞬时限流：充值/赠金到账前
 	// 反复重试必然继续 402。若冷却很短，轮询会在每次到期后把全池死号挨个试一遍
@@ -109,7 +114,7 @@ type Pool struct {
 	// schedMode / schedBatch：选号调度。schedBatch 是调度窗口大小——只有排序后
 	// 最靠前的 schedBatch 个可用账号参与调度（「开启」），其余账号休眠不接流量；
 	// 窗口内的号被耗尽（402 冷却）后，后面的号自动补进窗口。
-	// 排序见 rankLess（连败次数升序 → 池内顺序）。
+	// 排序见 schedWindowLocked（连败次数 → 预付余额 → 池内顺序）。
 	// fill 模式下窗口内只打第 1 个；rr 模式下窗口内轮询。
 	schedMode  string
 	schedBatch int
@@ -136,7 +141,7 @@ type Event struct {
 	AccountID    string    `json:"account_id,omitempty"`
 	AccountLabel string    `json:"account_label,omitempty"`
 	Level        string    `json:"level"` // info | warn | error
-	Kind         string    `json:"kind"`  // pick / ok / fail / exhausted / reset / toggle / add / remove / load
+	Kind         string    `json:"kind"`  // pick / ok / switch / fail / exhausted / reset / toggle / add / remove / schedule / keepalive
 	Message      string    `json:"message"`
 }
 
@@ -146,6 +151,20 @@ func (p *Pool) record(level, kind string, a *Account, msg string) {
 	ev := Event{At: time.Now(), Level: level, Kind: kind, Message: msg}
 	if a != nil {
 		ev.AccountID, ev.AccountLabel = a.ID, a.Label
+	}
+	// 即使 rr 每次命中不同账号，最近选号和成功也只各占一个位置。
+	switch kind {
+	case "pick":
+		p.lastPick = ev
+		return
+	case "ok":
+		p.lastOK = ev
+		return
+	case "exhausted":
+		if n := len(p.events); n > 0 && p.events[n-1].Kind == kind {
+			p.events[n-1].At = ev.At
+			return
+		}
 	}
 	if len(p.events) >= maxEvents {
 		p.events = append(p.events[1:], ev)
@@ -158,15 +177,20 @@ func (p *Pool) record(level, kind string, a *Account, msg string) {
 func (p *Pool) Events(limit int) []Event {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n := len(p.events)
-	if limit <= 0 || limit > n {
-		limit = n
+	if limit <= 0 || limit > maxEvents {
+		limit = maxEvents
 	}
-	out := make([]Event, 0, limit)
-	for i := n - 1; i >= 0 && len(out) < limit; i-- {
+	out := make([]Event, 0, min(limit, len(p.events))+2)
+	for i := len(p.events) - 1; i >= 0 && len(out) < limit; i-- {
 		out = append(out, p.events[i])
 	}
-	return out
+	for _, ev := range []Event{p.lastPick, p.lastOK} {
+		if !ev.At.IsZero() {
+			i := sort.Search(len(out), func(i int) bool { return out[i].At.Before(ev.At) })
+			out = slices.Insert(out, i, ev)
+		}
+	}
+	return out[:min(limit, len(out))]
 }
 
 // View 给面板/接口的脱敏视图。
@@ -188,8 +212,9 @@ type View struct {
 	FailStreak    int    `json:"fail_streak,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	// InWindow 当前是否在调度窗口内（= 参与选号；窗口大小见 Schedule 的 batch）。
-	InWindow bool `json:"in_window,omitempty"`
-	// 额度快照 + 实时用量
+	InWindow   bool `json:"in_window,omitempty"`
+	WindowRank int  `json:"window_rank,omitempty"`
+	// 额度快照 + 最近查询的调用次数
 	PlanCode      string   `json:"plan_code,omitempty"`
 	QuotaCredits  float64  `json:"quota_credits,omitempty"`
 	RemainCredits float64  `json:"remain_credits,omitempty"`
@@ -204,6 +229,7 @@ type View struct {
 	MonthlyUsed   int      `json:"monthly_used"`
 	MonthlyLimit  int      `json:"monthly_limit"`
 	QuotaError    string   `json:"quota_error,omitempty"`
+	UsageAt       string   `json:"usage_at,omitempty"`
 	UserID        string   `json:"user_id,omitempty"`
 }
 
@@ -239,6 +265,7 @@ func New(dir string, tpl sat.Config, primary Provider, primaryLabel string) *Poo
 	}
 	tpl.StatePath = ""
 	p := &Pool{dir: dir, tpl: tpl, logf: func(string, ...any) {}, schedMode: ScheduleFill, schedBatch: 1}
+	p.usageGate = make(chan struct{}, 1)
 	if primary != nil {
 		p.accounts = append(p.accounts, &Account{
 			ID: "primary", Label: primaryLabel, Enabled: true, Primary: true,
@@ -250,6 +277,8 @@ func New(dir string, tpl sat.Config, primary Provider, primaryLabel string) *Poo
 
 // SetLogf 设置日志函数。
 func (p *Pool) SetLogf(f func(string, ...any)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if f != nil {
 		p.logf = f
 	}
@@ -293,13 +322,26 @@ func (p *Pool) cooldownCeiling() time.Duration {
 // 再加 ±10% 抖动（避免同一批号同一时刻冷却到期、一起涌进窗口被同时探测）。
 // streak 为连败次数（本次失败之前已连续失败的次数 + 1）。
 func (p *Pool) satBackoff(err error, streak int) (d time.Duration, reason string) {
-	msg := strings.ToLower(err.Error())
+	// 真实控制面错误优先看 HTTP 状态，描述和请求 ID 可能恰好含 401/402。
+	var apiErr *sat.APIError
+	var status int
+	if errors.As(err, &apiErr) {
+		status = apiErr.Status
+	} else {
+		msg := strings.ToLower(err.Error())
+		switch {
+		case strings.Contains(msg, "quota_exhausted") || strings.Contains(msg, "402"):
+			status = 402
+		case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
+			status = 401
+		}
+	}
 	var base, capD time.Duration
-	switch {
-	case strings.Contains(msg, "quota_exhausted") || strings.Contains(msg, "402"):
+	switch status {
+	case 402:
 		base, capD = p.exhaustedCooldown(), p.cooldownCeiling()
 		reason = "402 配额/额度耗尽（预付余额为 0，充值/赠金到账后点「清冷却」）"
-	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
+	case 401:
 		base, capD = cooldownBase401, cooldownMax401
 		reason = "401 未授权"
 	default:
@@ -389,63 +431,70 @@ func (p *Pool) SetSchedule(mode string, batch int) error {
 	return nil
 }
 
-// prepaidSortKey 返回该账号的预付余额（赠送 + 充值，即租约准入看的「能烧的钱」）
-// 与是否已知：优先用快照里的 Prepaid；旧快照（v0.3.77 前）没有该字段，用 赠送余额
-// 近似（实测充值余额为 0）。没有额度快照的账号视为未知（排序靠后）。
-func (a *Account) prepaidSortKey() (float64, bool) {
-	a.quotaMu.RLock()
-	q := a.quota
-	a.quotaMu.RUnlock()
-	if q.Prepaid != nil {
-		return *q.Prepaid, true
-	}
-	if q.QuotaAt != "" {
-		return q.Gift, true
-	}
-	return 0, false
+type rankedAccount struct {
+	*Account
+	index   int
+	prepaid float64
+	known   bool
 }
 
-// schedWindowLocked 返回当前参与调度的账号窗口：可用账号（跳过 tried）按
-// rankLess 排序后取前 schedBatch 个。窗口外的账号处于休眠——不接新流量，也不轮询。
-//
-// 排序（rankLess）：
-//  1. 连败次数升序：干净号（连败 0，含刚成功过的）排在连败号（冷却到期后的死号）
-//     前面——死号不会插队回窗口最前被集体探测，只有干净号用尽才轮到它探活；
-//  2. 预付余额升序（正排）：余额少的先刷，先烧完先退出，把余额多的留到最后；
-//     余额未知（无额度快照）的排在已知之后；
-//  3. 池内顺序（SliceStable）。
-//
-// 调用方需持有 p.mu。
-func (p *Pool) schedWindowLocked(now time.Time, tried map[string]bool) []*Account {
-	batch := p.schedBatch
-	if batch < 1 {
-		batch = 1
+func (a rankedAccount) less(b rankedAccount) bool {
+	if a.FailStreak != b.FailStreak {
+		return a.FailStreak < b.FailStreak
 	}
-	cands := make([]*Account, 0, len(p.accounts))
-	for _, a := range p.accounts {
+	if a.known != b.known {
+		return a.known
+	}
+	if a.prepaid != b.prepaid {
+		return a.prepaid < b.prepaid
+	}
+	return a.index < b.index
+}
+
+// schedWindowLocked 按连败、预付余额、池内顺序取前 batch 个可用账号。
+// 小窗口只保留前几名，避免每次取 SAT 都在池锁内全量排序、反复锁额度快照。
+func (p *Pool) schedWindowLocked(now time.Time, tried map[string]bool) []rankedAccount {
+	batch := max(1, p.schedBatch)
+	const smallWindow = 8
+	size := len(p.accounts)
+	if batch <= smallWindow {
+		size = min(size, batch)
+	}
+	win := make([]rankedAccount, 0, size)
+	for i, a := range p.accounts {
 		if tried[a.ID] || !a.usableLocked(now) {
 			continue
 		}
-		cands = append(cands, a)
+		c := rankedAccount{Account: a, index: i}
+		a.quotaMu.RLock()
+		if a.quota.Prepaid != nil {
+			c.prepaid, c.known = *a.quota.Prepaid, true
+		} else if a.quota.QuotaAt != "" {
+			// 旧快照仅在排序时用赠金近似，不能当作已知预付计入合计。
+			c.prepaid, c.known = a.quota.Gift, true
+		}
+		a.quotaMu.RUnlock()
+		if batch > smallWindow {
+			win = append(win, c)
+			continue
+		}
+		if len(win) == batch && !c.less(win[batch-1]) {
+			continue
+		}
+		if len(win) < batch {
+			win = append(win, c)
+		}
+		j := len(win) - 1
+		for j > 0 && c.less(win[j-1]) {
+			win[j] = win[j-1]
+			j--
+		}
+		win[j] = c
 	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		if cands[i].FailStreak != cands[j].FailStreak {
-			return cands[i].FailStreak < cands[j].FailStreak
-		}
-		pi, ki := cands[i].prepaidSortKey()
-		pj, kj := cands[j].prepaidSortKey()
-		if ki != kj {
-			return ki // 已知余额的排在未知之前
-		}
-		if ki && pi != pj {
-			return pi < pj // 正排：预付余额少的优先刷
-		}
-		return false // 同余额保持池内顺序（SliceStable）
-	})
-	if len(cands) > batch {
-		cands = cands[:batch]
+	if batch > smallWindow {
+		sort.Slice(win, func(i, j int) bool { return win[i].less(win[j]) })
 	}
-	return cands
+	return win[:min(len(win), batch)]
 }
 
 func (p *Pool) indexPath() string { return filepath.Join(p.dir, "code-accounts.json") }
@@ -493,6 +542,11 @@ func (p *Pool) Load() error {
 			if len(p.accounts) > 0 && p.accounts[0].Primary {
 				a := p.accounts[0]
 				a.Enabled = e.Enabled
+				if e.Quota != nil {
+					a.quotaMu.Lock()
+					a.quota = *e.Quota
+					a.quotaMu.Unlock()
+				}
 				if e.CooldownUntil != "" {
 					if t, err := time.Parse(time.RFC3339, e.CooldownUntil); err == nil {
 						a.CooldownUntil = t
@@ -562,7 +616,7 @@ func (p *Pool) saveLocked() error {
 		qv := a.quota
 		a.quotaMu.RUnlock()
 		var qp *Quota
-		if qv.QuotaAt != "" || qv.PlanCode != "" || qv.Balance > 0 || qv.UserID != "" {
+		if qv.QuotaAt != "" || qv.PlanCode != "" || qv.Balance > 0 || qv.UserID != "" || qv.Prepaid != nil {
 			qp = &qv
 		}
 		cd := ""
@@ -671,10 +725,14 @@ func (p *Pool) Remove(id string) bool {
 	for i, a := range p.accounts {
 		if a.ID == id && !a.Primary {
 			if a.stateFile != "" && p.dir != "" {
+				if svc, ok := a.svc.(*sat.Service); ok {
+					svc.SetStatePath("")
+				}
 				_ = os.Remove(filepath.Join(p.dir, a.stateFile))
 			}
+			a.Enabled = false
 			p.record("info", "remove", a, "账号从 Code 池移除")
-			p.accounts = append(p.accounts[:i], p.accounts[i+1:]...)
+			p.accounts = slices.Delete(p.accounts, i, i+1)
 			_ = p.saveLocked()
 			return true
 		}
@@ -767,6 +825,9 @@ func (p *Pool) SetQuota(id string, q Quota) bool {
 			if q.OrgID == "" {
 				q.OrgID = a.quota.OrgID
 			}
+			if q.Prepaid != nil {
+				q.Prepaid = new(*q.Prepaid)
+			}
 			a.quota = q
 			a.quotaMu.Unlock()
 			_ = p.saveLocked()
@@ -796,7 +857,15 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 	q := a.quota
 	a.quotaMu.RUnlock()
 	v.PlanCode, v.QuotaCredits, v.RemainCredits, v.Balance, v.Gift, v.QuotaAt = q.PlanCode, q.QuotaCredits, q.RemainCredits, q.Balance, q.Gift, q.QuotaAt
-	v.Prepaid, v.CreditLimit, v.Debt = q.Prepaid, q.CreditLimit, q.Debt
+	v.CreditLimit, v.Debt = q.CreditLimit, q.Debt
+	if q.Prepaid != nil {
+		v.Prepaid = new(*q.Prepaid)
+	}
+	if u := a.usage; u != nil && !u.at.IsZero() {
+		v.UsageAt, v.QuotaError = u.at.Format(time.RFC3339), u.err
+		v.DailyUsed, v.DailyLimit = u.dailyUsed, u.dailyLimit
+		v.MonthlyUsed, v.MonthlyLimit = u.monthlyUsed, u.monthlyLimit
+	}
 	v.UserID = q.UserID
 	if v.UserID == "" && a.svc != nil {
 		if up, ok := a.svc.(interface{ UserID() string }); ok {
@@ -819,47 +888,27 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 	return v
 }
 
-// List 全部账号视图（含主账号）。顺带用 code 凭证查 /me 的实时用量（失败只记 quota_error）。
+// List 仅读本地状态与最近一次用量快照，绝不触发 /me 或续期。
 func (p *Pool) List() []View {
-	p.mu.Lock()
-	now := time.Now()
-	accts := append([]*Account(nil), p.accounts...)
-	out := make([]View, 0, len(accts))
-	for _, a := range accts {
-		out = append(out, p.viewOf(a, now))
-	}
-	// 标记当前调度窗口内（参与选号）的账号，面板显示「调度中」。
-	win := p.schedWindowLocked(now, nil)
-	inWin := make(map[string]bool, len(win))
-	for _, a := range win {
-		inWin[a.ID] = true
-	}
-	for i := range out {
-		out[i].InWindow = inWin[out[i].ID]
-	}
-	p.mu.Unlock()
+	views, _ := p.ListAndStats()
+	return views
+}
 
-	type usageProv interface {
-		Usage(ctx context.Context) (map[string]any, error)
+// ListAndStats 让列表位次和统计共用同一个调度窗口，避免在响应中途换号。
+func (p *Pool) ListAndStats() ([]View, map[string]any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	win := p.schedWindowLocked(now, nil)
+	out := make([]View, len(p.accounts))
+	for i, a := range p.accounts {
+		out[i] = p.viewOf(a, now)
 	}
-	for i, a := range accts {
-		up, ok := a.svc.(usageProv)
-		if !ok || a.svc == nil || !a.svc.LoggedIn() {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		u, err := up.Usage(ctx)
-		cancel()
-		if err != nil {
-			out[i].QuotaError = err.Error()
-			continue
-		}
-		out[i].DailyUsed = anyInt(u["dailyUsed"])
-		out[i].DailyLimit = anyInt(u["dailyLimit"])
-		out[i].MonthlyUsed = anyInt(u["monthlyUsed"])
-		out[i].MonthlyLimit = anyInt(u["monthlyLimit"])
+	for i, a := range win {
+		out[a.index].InWindow = true
+		out[a.index].WindowRank = i + 1
 	}
-	return out
+	return out, p.statsLocked(now, win)
 }
 
 func anyInt(v any) int {
@@ -874,26 +923,47 @@ func anyInt(v any) int {
 	return 0
 }
 
-// Stats 概览。
+// Stats 给 /healthz 的窗口只放账号 ID，避免暴露用户填写的标签。
 func (p *Pool) Stats() map[string]any {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	var enabled, loggedIn, cooling int
+	return p.statsLocked(now, p.schedWindowLocked(now, nil))
+}
+
+func (p *Pool) statsLocked(now time.Time, win []rankedAccount) map[string]any {
+	var enabled, loggedIn, cooling, available, known int
 	var req int64
+	var prepaid float64
 	for _, a := range p.accounts {
 		if a.Enabled {
 			enabled++
 		}
-		if a.svc != nil && a.svc.LoggedIn() {
+		logged := a.svc != nil && a.svc.LoggedIn()
+		if logged {
 			loggedIn++
 		}
 		if now.Before(a.CooldownUntil) {
 			cooling++
+		} else if a.Enabled && logged {
+			available++
+			a.quotaMu.RLock()
+			if a.quota.Prepaid != nil {
+				prepaid += *a.quota.Prepaid
+				known++
+			}
+			a.quotaMu.RUnlock()
 		}
 		req += a.Requests
 	}
-	return map[string]any{"total": len(p.accounts), "enabled": enabled, "logged_in": loggedIn, "cooling": cooling, "requests": req}
+	window := make([]string, len(win))
+	for i, a := range win {
+		window[i] = a.ID
+	}
+	return map[string]any{
+		"total": len(p.accounts), "enabled": enabled, "logged_in": loggedIn, "cooling": cooling, "requests": req,
+		"available": available, "window": window, "available_prepaid": prepaid, "available_prepaid_known": known,
+	}
 }
 
 // LoggedIn 是否有任一生效账号已登录（引擎入口检查用）。
@@ -970,7 +1040,16 @@ func pickSlotFrom(ctx context.Context) *PickSlot {
 
 // usableLocked 账号当前是否可参与选号（启用、已登录、未冷却）。调用方需持有 p.mu。
 func (a *Account) usableLocked(now time.Time) bool {
-	return a.Enabled && a.svc != nil && a.svc.LoggedIn() && !now.Before(a.CooldownUntil)
+	return a.Enabled && !now.Before(a.CooldownUntil) && a.svc != nil && a.svc.LoggedIn()
+}
+
+func isQuotaExhausted(err error) bool {
+	var apiErr *sat.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == 402 && strings.EqualFold(apiErr.Code, "quota_exhausted")
+	}
+	// 兼容只返回文本的 Provider，不能因请求 ID 等碰巧含 402 就清零。
+	return strings.Contains(strings.ToLower(err.Error()), "quota_exhausted")
 }
 
 func (p *Pool) markResult(a *Account, err error) {
@@ -990,16 +1069,27 @@ func (p *Pool) markResult(a *Account, err error) {
 			a.okSavedAt = now
 			_ = p.saveLocked()
 		}
-		p.record("info", "ok", a, fmt.Sprintf("取 SAT 成功（累计 %d 次）", a.Requests))
+		p.record("info", "ok", a, fmt.Sprintf("最近取 SAT 成功（该账号累计 %d 次）", a.Requests))
 		return
 	}
 	a.Errors++
 	a.LastError = err.Error()
+	zeroed := false
+	if isQuotaExhausted(err) {
+		a.quotaMu.Lock()
+		if a.quota.Prepaid != nil && *a.quota.Prepaid != 0 {
+			// 替换指针，已返回的快照不随并发 402 变动。旧快照仍为未知。
+			a.quota.Prepaid = new(float64)
+			zeroed = true
+		}
+		a.quotaMu.Unlock()
+	}
 	now := time.Now()
 	if now.Before(a.CooldownUntil) {
-		// 并发请求同时撞上同一个坏号：已被前一个请求冷却。不重复累加连败
-		// （否则一次并发失败会把退避指数抬高），沿用既有冷却即可。
-		p.record("warn", "fail", a, fmt.Sprintf("取 SAT 失败（账号已在冷却中，不重复退避）：%v", err))
+		// 同一轮并发失败只计错误次数，若后到的 402 修正了快照仍需落盘。
+		if zeroed {
+			_ = p.saveLocked()
+		}
 		return
 	}
 	a.FailStreak++
@@ -1021,7 +1111,7 @@ func (p *Pool) SAT(ctx context.Context) (string, error) {
 // SATExpiring 从池里取 SAT 与到期时间（unix 毫秒）。逐个尝试，失败账号冷却并继续。
 //
 // 选号顺序（2026-12-24 调度策略，mode + batch 见 SetSchedule）：
-//   - 先算「调度窗口」：池内顺序最靠前的 batch 个可用账号（启用 / 已登录 / 未冷却），
+//   - 先算「调度窗口」：排序最靠前的 batch 个可用账号（启用 / 已登录 / 未冷却），
 //     窗口外的账号休眠，不接新流量；
 //   - ctx 带选号槽且槽里已 pin 的账号仍在窗口内 → 沿用（同一引擎会话续签不换号）；
 //   - 否则在窗口内按模式选号：
@@ -1030,6 +1120,7 @@ func (p *Pool) SAT(ctx context.Context) (string, error) {
 //   - 失败（401/402/quota_exhausted 等）冷却该账号并继续找下一个，选中结果写入槽。
 func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 	slot := pickSlotFrom(ctx)
+	var previous AccountRef
 	var lastErr error
 	tried := map[string]bool{}
 	for {
@@ -1037,55 +1128,53 @@ func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 		now := time.Now()
 		win := p.schedWindowLocked(now, tried)
 		var cand *Account
-		// 1) 会话 pin 住的账号仍在调度窗口内 → 沿用（不换号，prompt cache 前缀不变）。
-		if slot != nil && len(win) > 0 {
-			if pin := slot.Get().ID; pin != "" {
-				for _, a := range win {
-					if a.ID == pin {
-						cand = a
-						break
-					}
+		if previous.ID == "" {
+			previous = slot.Get()
+		}
+		// 先沿用窗口内的会话绑定，再为新会话选号。
+		if previous.ID != "" {
+			for _, a := range win {
+				if a.ID == previous.ID {
+					cand = a.Account
+					break
 				}
 			}
 		}
-		// 2) 否则在窗口内选号：fill = 窗口第一个；rr = 从游标起在窗口内轮询。
 		if cand == nil && len(win) > 0 {
+			cand = win[0].Account
 			if p.schedMode == ScheduleRoundRobin {
+				// 保持原有池序游标，窗口排名不等于下一次轮询顺序。
 				n := len(p.accounts)
-				for i := 0; i < n && cand == nil; i++ {
-					idx := (p.cursor + i) % n
-					a := p.accounts[idx]
-					for _, w := range win {
-						if w == a {
-							cand = a
-							p.cursor = (idx + 1) % n
-							break
-						}
+				start, best := p.cursor%n, n
+				for _, a := range win {
+					if distance := (a.index - start + n) % n; distance < best {
+						cand, best = a.Account, distance
 					}
 				}
-			} else {
-				cand = win[0]
+				p.cursor = (start + best + 1) % n
 			}
 		}
-		if cand != nil {
-			msg := "选中该账号取 SAT"
-			if cand.FailStreak > 0 {
-				msg = fmt.Sprintf("选中该账号取 SAT（连败 %d，探活）", cand.FailStreak)
-			}
-			p.record("info", "pick", cand, msg)
-		}
-		p.mu.Unlock()
 		if cand == nil {
+			p.mu.Unlock()
 			break
 		}
+		if previous.ID != "" && previous.ID != cand.ID {
+			p.record("info", "switch", cand, fmt.Sprintf("从 %s（%s）换到该账号", previous.Label, previous.ID))
+		}
+		msg := "最近选中该账号取 SAT"
+		if cand.FailStreak > 0 {
+			msg = fmt.Sprintf("选中该账号取 SAT（连败 %d，探活）", cand.FailStreak)
+		}
+		p.record("info", "pick", cand, msg)
+		previous = AccountRef{ID: cand.ID, Label: cand.Label}
+		slot.set(previous)
+		p.mu.Unlock()
 		tried[cand.ID] = true
-		slot.set(AccountRef{ID: cand.ID, Label: cand.Label})
 		tok, exp, err := cand.svc.SATExpiring(ctx)
 		if err != nil && ctx.Err() != nil {
 			// 请求上下文已结束（超时 / 取消）：不是账号故障，不计错误也不冷却，
 			// 否则一次超时会把还没试到的账号批量打成默认冷却。
-			lastErr = err
-			break
+			return "", 0, err
 		}
 		p.markResult(cand, err)
 		if err == nil {
@@ -1116,10 +1205,17 @@ type keepAliveRefresher interface {
 func (p *Pool) KeepAliveOnce(ctx context.Context, lead time.Duration) (refreshed, skipped, failed int) {
 	p.mu.Lock()
 	accts := append([]*Account(nil), p.accounts...)
+	logf := p.logf
 	p.mu.Unlock()
 	now := time.Now()
 	for _, a := range accts {
-		if !a.Enabled || a.svc == nil || !a.svc.LoggedIn() {
+		if ctx.Err() != nil {
+			break
+		}
+		p.mu.Lock()
+		enabled, label := a.Enabled, a.Label
+		p.mu.Unlock()
+		if !enabled || a.svc == nil || !a.svc.LoggedIn() {
 			continue
 		}
 		ref, ok := a.svc.(keepAliveRefresher)
@@ -1145,18 +1241,30 @@ func (p *Pool) KeepAliveOnce(ctx context.Context, lead time.Duration) (refreshed
 		err := ref.Refresh(cctx)
 		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			failed++
-			p.mu.Lock()
-			p.record("error", "keepalive", a, "保活续期失败："+err.Error())
-			p.mu.Unlock()
-			p.logf("[codepool] 保活续期失败 %s(%s): %v", a.Label, a.ID, err)
+			// 全池故障时也为调度事件留出空间，完整失败明细仍进日志。
+			if failed <= 10 {
+				p.mu.Lock()
+				p.record("error", "keepalive", a, "保活续期失败："+err.Error())
+				p.mu.Unlock()
+			}
+			logf("[codepool] 保活续期失败 %s(%s): %v", label, a.ID, err)
 			continue
 		}
 		refreshed++
+	}
+	if refreshed+failed > 0 {
+		msg := fmt.Sprintf("保活续期成功 %d，跳过 %d，失败 %d", refreshed, skipped, failed)
+		if failed > 10 {
+			msg += "（仅列前 10 条失败，完整明细见日志）"
+		}
 		p.mu.Lock()
-		p.record("info", "keepalive", a, "保活：access_token 自动续期成功")
+		p.record("info", "keepalive", nil, msg)
 		p.mu.Unlock()
-		p.logf("[codepool] 保活续期成功 %s(%s)", a.Label, a.ID)
+		logf("[codepool] %s", msg)
 	}
 	return
 }

@@ -69,10 +69,11 @@ type Config struct {
 type Service struct {
 	cfg Config
 
-	mu sync.Mutex // 保护 st 与 token 刷新
+	mu sync.Mutex // 只保护本地状态，保活的网络往返不能阻塞全池选号和列表
 	st state
 
-	leaseMu sync.Mutex // 串行化租约获取与 SAT 签发
+	tokenGate chan struct{} // 串行轮换一次性 refresh_token，等待者可按请求超时退出
+	leaseMu   sync.Mutex    // 串行化租约获取与 SAT 签发
 }
 
 type state struct {
@@ -143,10 +144,10 @@ func New(cfg Config) *Service {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &Service{cfg: cfg}
+	return &Service{cfg: cfg, tokenGate: make(chan struct{}, 1)}
 }
 
-// SetStatePath 改写 state 落盘路径（codepool 为每个账号分配独立 state 文件时用）。
+// SetStatePath 分配账号文件；移出池时传空路径，禁止在途续期重新生成凭证文件。
 func (s *Service) SetStatePath(path string) {
 	s.mu.Lock()
 	s.cfg.StatePath = path
@@ -205,6 +206,9 @@ func (s *Service) Save() error {
 // saveLocked 在已持有 s.mu 时落盘。
 // Save() 会重新加锁，锁内调用它会死锁（sync.Mutex 不可重入）。
 func (s *Service) saveLocked() error {
+	if s.cfg.StatePath == "" {
+		return nil
+	}
 	return writeState(s.cfg.StatePath, s.st)
 }
 
@@ -351,25 +355,46 @@ func (s *Service) LoggedIn() bool {
 
 // Refresh 强制轮换 access token。refresh token 一次性，必须串行。
 func (s *Service) Refresh(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.refreshLocked(ctx)
+	_, err := s.token(ctx, true)
+	return err
 }
 
-func (s *Service) refreshLocked(ctx context.Context) error {
-	if s.st.RefreshToken == "" {
-		return &APIError{Code: "unauthenticated", Status: http.StatusUnauthorized, Desc: "尚未完成设备授权"}
+func (s *Service) accessToken(ctx context.Context) (string, error) {
+	return s.token(ctx, false)
+}
+
+func (s *Service) token(ctx context.Context, force bool) (string, error) {
+	select {
+	case s.tokenGate <- struct{}{}:
+		defer func() { <-s.tokenGate }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	s.mu.Lock()
+	access, refresh, expires := s.st.AccessToken, s.st.RefreshToken, s.st.ExpiresAt
+	s.mu.Unlock()
+	if !force && access != "" && expires-s.nowMs() > int64(clockSkew/time.Millisecond) {
+		return access, nil
+	}
+	if refresh == "" {
+		return "", &APIError{Code: "unauthenticated", Status: http.StatusUnauthorized, Desc: "尚未完成设备授权"}
 	}
 	var out struct {
 		AccessToken  string          `json:"access_token"`
 		RefreshToken string          `json:"refresh_token"`
 		ExpiresIn    json.RawMessage `json:"expires_in"`
 	}
-	if err := s.call(ctx, http.MethodPost, "/auth/refresh", map[string]any{"refreshToken": s.st.RefreshToken}, "", nil, &out); err != nil {
-		return err
+	if err := s.call(ctx, http.MethodPost, "/auth/refresh", map[string]any{"refreshToken": refresh}, "", nil, &out); err != nil {
+		return "", err
 	}
 	if out.AccessToken == "" || out.RefreshToken == "" {
-		return errors.New("刷新响应缺少 access_token / refresh_token")
+		return "", errors.New("刷新响应缺少 access_token / refresh_token")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 续期期间可能重新授权，旧响应不能覆盖新凭证。
+	if s.st.RefreshToken != refresh {
+		return "", errors.New("续期期间设备凭证已更换")
 	}
 	s.st.AccessToken = out.AccessToken
 	s.st.RefreshToken = out.RefreshToken
@@ -381,19 +406,6 @@ func (s *Service) refreshLocked(ctx context.Context) error {
 	// 落盘失败不阻断本次调用：内存里的新凭证仍然有效，代价是重启会丢。
 	if err := s.saveLocked(); err != nil {
 		s.cfg.Logf("[sat] 刷新后落盘失败: %v", err)
-	}
-	return nil
-}
-
-// accessToken 返回可用的控制面 token，必要时先刷新。
-func (s *Service) accessToken(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.st.AccessToken != "" && s.st.ExpiresAt-s.nowMs() > int64(clockSkew/time.Millisecond) {
-		return s.st.AccessToken, nil
-	}
-	if err := s.refreshLocked(ctx); err != nil {
-		return "", err
 	}
 	return s.st.AccessToken, nil
 }

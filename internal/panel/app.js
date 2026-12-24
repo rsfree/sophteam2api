@@ -206,7 +206,7 @@ function showView(v) {
   $('btnAction').textContent = meta.action;
   if (location.hash.slice(1) !== v) history.replaceState(null, '', '#' + v);
   clearTimeout(logsTimer); logsTimer = null;
-  cpTimer = null;
+  clearTimeout(cpTimer); cpTimer = null;
   loadView(v);
 }
 
@@ -244,6 +244,9 @@ function setConn(ok) {
 /* ── Code 池（多账号 SAT 凭证） ──────────────────────────────────── */
 let cpData = null;
 let cpTimer = null;
+const CP_INTERVAL = 10000;
+let cpDelay = CP_INTERVAL;
+let cpLoading = false, cpReload = false;
 
 /* ── 模型目录（参考 xhx2api #models：表格 + 搜索/特征筛选/排序 + 实测）────
    数据源 GET /panel/api/code/models：每次调用都做一次 initialize 握手（不消耗额度），
@@ -378,23 +381,75 @@ async function loadModelsView(force) {
   renderModels();
 }
 
-async function loadCodePool() {
+async function loadCodePool(afterChange = false) {
+  if (view !== 'accounts' || document.hidden) return;
+  if (cpLoading) {
+    // 写操作可能晚于在途列表，完成后只补一次读取。
+    if (afterChange) cpReload = true;
+    return;
+  }
   clearTimeout(cpTimer); cpTimer = null;
-  const acc = await api('/code/accounts', { quiet: true });
-  cpData = acc;
+  cpLoading = true;
+  let retry = true;
+  try {
+    const acc = await api('/code/accounts', { quiet: true });
+    if (!Array.isArray(acc.accounts)) throw new Error('账号列表响应异常');
+    cpDelay = CP_INTERVAL;
+    if (view !== 'accounts' || document.hidden) return;
+    cpData = acc;
+    renderCodePool();
+    setConn(true);
+  } catch (e) {
+    retry = e.status !== 401;
+    cpDelay = retry ? Math.min(cpDelay * 2, 60000) : CP_INTERVAL;
+    if (view === 'accounts') setConn(false);
+    throw e;
+  } finally {
+    cpLoading = false;
+    if (retry && view === 'accounts' && !document.hidden) {
+      cpTimer = setTimeout(() => loadCodePool().catch(() => {}), cpReload ? 0 : cpDelay);
+    }
+    cpReload = false;
+  }
+}
+
+function codePoolVisibility() {
+  clearTimeout(cpTimer); cpTimer = null;
+  if (!document.hidden && view === 'accounts' && !keyDlgOpen) loadCodePool().catch(() => {});
+}
+
+async function refreshCodeUsage() {
+  const btn = $('cpUsage');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '查询中…';
+  try {
+    const r = await api('/code/accounts/usage', { method: 'POST', timeoutMs: 90000 });
+    const failed = r.accounts.filter(a => a.quota_error).length;
+    toast(failed ? '有 ' + failed + ' 个账号用量查询失败，详见用量列' : '已读取用量（缓存 60 秒）', failed ? 'err' : 'ok');
+    await loadCodePool(true);
+  } catch (e) {
+    if (e.status !== 401) toast(e.message || '用量查询失败', 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '查询用量';
+  }
+}
+
+function renderCodePool() {
   const st = cpData.stats || {};
   $('cpStats').innerHTML = [
     ['账号', fmt(st.total)], ['启用', fmt(st.enabled)],
     ['已登录', fmt(st.logged_in), st.logged_in ? 'good' : 'warn'],
     ['冷却', fmt(st.cooling), st.cooling ? 'warn' : ''],
+    ['可用', fmt(st.available), st.available ? 'good' : 'warn'],
+    ['可用号预付快照（已知 ' + fmt(st.available_prepaid_known) + ' 个）', st.available_prepaid_known ? '¥' + money(st.available_prepaid) : '—'],
     ['累计请求', fmt(st.requests)],
   ].map(([k, v, cls]) =>
     `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
   syncScheduleUi(cpData.schedule);
   renderCodePoolRows();
   renderCodePoolEvents();
-  // 在「账号池」页签上时每 8 秒自动刷新（冷却到期/换号命中会自己变）
-  if (view === 'accounts') cpTimer = setTimeout(() => { if (view === 'accounts') loadCodePool().catch(() => {}); }, 8000);
 }
 
 // syncScheduleUi 把服务端调度策略（cpData.schedule）回填到「调度 / 批次」控件。
@@ -422,7 +477,7 @@ async function saveSchedule() {
     const r = await api('/code/schedule', { method: 'PATCH', body: JSON.stringify({ mode: mode, batch: batch }) });
     const sch = (r && r.schedule) || { mode: mode, batch: batch };
     toast('调度已更新：' + (sch.mode === 'rr' ? '轮询' : '紧着刷') + ' · 批次 ' + sch.batch, 'ok');
-    await loadCodePool();
+    await loadCodePool(true);
   } catch (e) { if (e.status !== 401) toast(e.message || '调度设置失败', 'err'); }
 }
 
@@ -432,12 +487,13 @@ function renderCodePoolRows() {
     const cls = !a.enabled ? 'off' : (a.cooling ? 'cool' : '');
     return `<tr class="${cls}">
     <td class="mark"><i></i></td>
-    <td class="who"><div class="nm">${esc(a.label || a.id)}${a.primary ? ' <span class="tag mute">主账号</span>' : ''}${a.in_window ? ' <span class="tag ok" title="当前调度窗口内：参与选号（窗口大小 = batch）">调度中</span>' : ''}</div>
+    <td class="who"><div class="nm">${a.in_window ? '<span class="tag ok" title="调度窗口排名，轮询按游标选号，已有会话优先沿用原账号">' + (a.window_rank ? '先刷 ' + esc(a.window_rank) : '调度中') + '</span> ' : ''}${esc(a.label || a.id)}${a.primary ? ' <span class="tag mute">主账号</span>' : ''}</div>
       <div class="id">${esc(a.id)}</div></td>
     <td>${a.logged_in ? '<span class="tag ok">已登录</span>' : '<span class="tag bad">未登录</span>'}</td>
     <td>${a.has_lease ? '<span class="tag ok">有</span>' : '<span class="tag mute">无</span>'}</td>
     <td>${!a.enabled ? '<span class="tag mute">已禁用</span>' : (a.cooling
       ? '<span class="tag warn" title="' + esc('连败 ' + (a.fail_streak || 1) + ' 次，上次错误：' + (a.last_error || '') + '（退避随连败次数指数增长，成功一次即清零）') + '">冷却至 ' + esc(fmtTime(a.cooldown_until)) + (a.fail_streak > 1 ? ' · 连败 ' + a.fail_streak : '') + '</span>'
+      : !a.logged_in ? '<span class="tag mute">不可用</span>'
       : '<span class="tag ok" title="' + esc((a.fail_streak ? '曾连败 ' + a.fail_streak + ' 次，当前未冷却（连败号会排在干净号之后）' : '可用（干净号，调度优先）')) + '">可用</span>')}</td>
     <td style="font-size:12px">${quotaCell(a)}</td>
     <td style="font-size:12px">${prepaidCell(a)}</td>
@@ -458,11 +514,11 @@ function renderCodePoolRows() {
   });
 }
 
+// quotaCell 额度列只展示「可用余额（含信控）」：Token Plan 的 credits（REWARD 2400/2400 等）
+// 只有 stkp 密钥调 GLM-5.2 才用得到，与 Code 通道取 SAT 是两本账；放在号池看板会让人误以为
+// 那是号还能刷的额度，所以不展示（接口字段保留，stkp 用量另查 /api/orgs/{id}/token-plan/account）。
 function quotaCell(a) {
   const parts = [];
-  if (a.quota_credits || a.remain_credits) {
-    parts.push('credits <b>' + fmtCredits(a.remain_credits) + '</b> / ' + fmtCredits(a.quota_credits) + (a.plan_code ? ' <span class="tag mute">' + esc(a.plan_code) + '</span>' : ''));
-  }
   if (a.balance != null && (a.balance || a.gift || a.credit_limit)) {
     parts.push('可用余额 ¥' + money(a.balance) + (a.credit_limit ? ' <span class="sub">含信控 ¥' + money(a.credit_limit) + '</span>' : ''));
   }
@@ -490,13 +546,13 @@ function prepaidCell(a) {
 }
 
 function usageCell(a) {
-  if (!a.daily_limit && !a.monthly_limit) {
-    return a.quota_error ? '<span class="sub" title="' + esc(a.quota_error) + '">查询失败</span>' : '<span class="sub">-</span>';
-  }
+  const at = a.usage_at ? '<div class="sub">查询于 ' + esc(fmtTime(a.usage_at)) + '</div>' : '';
+  if (a.quota_error) return '<span class="tag warn" title="' + esc(a.quota_error) + '">查询失败</span>' + at;
+  if (!a.daily_limit && !a.monthly_limit) return at ? '暂无用量' + at : '<span class="sub">未查询</span>';
   const daily = fmt(a.daily_used) + ' / ' + fmt(a.daily_limit);
   const monthly = fmt(a.monthly_used) + ' / ' + fmt(a.monthly_limit);
   const warn = a.daily_limit && a.daily_used >= a.daily_limit ? 'warn' : '';
-  return '今日 ' + (warn ? '<span class="tag ' + warn + '">' + daily + '</span>' : daily) + '<br>本月 ' + monthly;
+  return '今日 ' + (warn ? '<span class="tag ' + warn + '">' + daily + '</span>' : daily) + '<br>本月 ' + monthly + at;
 }
 
 function renderCodePoolEvents() {
@@ -507,11 +563,11 @@ function renderCodePoolEvents() {
   box.innerHTML = evs.length
     ? evs.map(e => {
         const t = e.at ? new Date(e.at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
-        const tag = ({ pick: '选号', ok: '成功', fail: '失败', exhausted: '无可用', add: '新增', remove: '删除', toggle: '启停', reset: '清冷却', keepalive: '保活' })[e.kind] || e.kind;
+        const tag = ({ pick: '选号', ok: '成功', fail: '失败', switch: '换号', schedule: '调度', exhausted: '无可用', add: '新增', remove: '删除', toggle: '启停', reset: '清冷却', keepalive: '保活' })[e.kind] || e.kind;
         return '<div style="margin:2px 0;color:' + (color[e.level] || 'var(--ink-2)') + '">' +
           '<span class="mono" style="color:var(--ink-3)">' + esc(t) + '</span> ' +
           '<b>[' + esc(tag) + ']</b> ' +
-          (e.account_label ? esc(e.account_label) + ' · ' : '') + esc(e.message || '') + '</div>';
+          (e.account_label || e.account_id ? esc(e.account_label || e.account_id) + ' · ' : '') + esc(e.message || '') + '</div>';
       }).join('')
     : '（暂无动态）';
   $('cpLogNote').textContent = evs.length ? '共 ' + evs.length + ' 条' : '';
@@ -538,14 +594,14 @@ async function codePoolAction(act, id, on) {
       if (!confirm('从 Code 池删除该账号？')) return;
       await api('/code/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
     }
-    await loadCodePool();
+    await loadCodePool(true);
   } catch (e) {
     if (e.status !== 401) toast(e.message || '操作失败', 'err');
   }
 }
 
 function openQuotaSync() {
-  openDlg('批量补额度', '每行粘贴一个账号的 Web 会话（整段 cookie / authorized-token JSON / access_token 均可），按会话里的 userId 自动匹配 Code 池账号并刷新额度（credits + 余额）。最多 50 行。',
+  openDlg('批量补额度', '每行粘贴一个账号的 Web 会话（整段 cookie / authorized-token JSON / access_token 均可），按会话里的 userId 自动匹配 Code 池账号并刷新额度快照（可用余额 / 预付 / 信控）。最多 50 行。',
     '<label class="fld"><span class="lb">Web 会话（每行一个）</span><textarea id="cpBatch" rows="6" placeholder="authorized-token=…&#10;authorized-token=…"></textarea></label>' +
     '<div class="state" id="cpBatchState"></div>',
     '<div class="grow"></div><button data-close>取消</button><button class="primary" id="cpBatchGo">开始补额度</button>');
@@ -557,11 +613,11 @@ function openQuotaSync() {
     try {
       const r = await api('/code/accounts/quota-sync', { method: 'POST', body: JSON.stringify({ text }), timeoutMs: 120000 });
       const rows = (r.results || []).map(x => (x.ok ? '✓ ' : '✗ ') + (x.label || x.user_id || '?') +
-        (x.ok ? ('  credits ' + fmtCredits(x.remain_credits) + ' · 余额 ¥' + money(x.balance)) : ('  ' + (x.error || ''))));
+        (x.ok ? ('  可用余额 ¥' + money(x.balance) + (x.gift ? '（赠金 ¥' + money(x.gift) + '）' : '')) : ('  ' + (x.error || ''))));
       st.className = 'state ' + (r.updated ? 'ok' : 'err');
       st.style.whiteSpace = 'pre-wrap';
       st.textContent = '成功 ' + r.updated + ' / ' + r.total + '\n' + rows.join('\n');
-      await loadCodePool();
+      await loadCodePool(true);
     } catch (e) {
       if (e.status !== 401) { st.className = 'state err'; st.textContent = e.message || '批量补额度失败'; }
     } finally { if ($('cpBatchGo')) $('cpBatchGo').disabled = false; }
@@ -591,7 +647,7 @@ function openAddCodeAccount() {
     try {
       const r = await api('/code/accounts', { method: 'POST', body: JSON.stringify({ access_token: token, label: ($('cpLabel').value || '').trim() }), timeoutMs: 90000 });
       say('ok', '已入池：' + ((r.account && r.account.label) || '') + '（' + ((r.account && r.account.id) || '') + '）');
-      await loadCodePool();
+      await loadCodePool(true);
       setTimeout(closeDlg, 900);
     } catch (e) {
       if (e.status !== 401) {
@@ -1040,6 +1096,8 @@ function bind() {
     };
   });
   $('cpNew').onclick = openAddCodeAccount;
+  $('cpUsage').onclick = refreshCodeUsage;
+  document.addEventListener('visibilitychange', codePoolVisibility);
   $('cpQuotaSync').onclick = openQuotaSync;
   $('cpMode').onchange = saveSchedule;
   $('cpBatch').onchange = saveSchedule;
@@ -1048,7 +1106,7 @@ function bind() {
     try {
       const r = await api('/code/accounts/reset-all', { method: 'POST' });
       toast('已清 ' + fmt(r.reset || 0) + ' 个账号的冷却', 'ok');
-      await loadCodePool();
+      await loadCodePool(true);
     } catch (e) { if (e.status !== 401) toast(e.message || '操作失败', 'err'); }
   };
   $('ckNew').onclick = openCreateKey;

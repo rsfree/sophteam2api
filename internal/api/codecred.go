@@ -24,6 +24,7 @@ import (
 func (s *Server) registerCodeCredential(mux *http.ServeMux, p string) {
 	mux.HandleFunc("POST "+p+"/code/credential", s.codeCredential)
 	mux.HandleFunc("GET "+p+"/code/accounts", s.codeAccounts)
+	mux.HandleFunc("POST "+p+"/code/accounts/usage", s.codeAccountUsage)
 	mux.HandleFunc("POST "+p+"/code/accounts", s.codeAccountAdd)
 	mux.HandleFunc("PATCH "+p+"/code/accounts/{id}", s.codeAccountPatch)
 	mux.HandleFunc("DELETE "+p+"/code/accounts/{id}", s.codeAccountDelete)
@@ -52,17 +53,30 @@ func (s *Server) codeAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mode, batch := s.CodePool.Schedule()
+	accounts, stats := s.CodePool.ListAndStats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
-		"accounts": s.CodePool.List(),
-		"stats":    s.CodePool.Stats(),
+		"accounts": accounts,
+		"stats":    stats,
 		"events":   s.CodePool.Events(100),
 		"schedule": map[string]any{"mode": mode, "batch": batch},
 	})
 }
 
+// codeAccountUsage 单号查询失败只填该行 quota_error，保留其它账号的结果。
+func (s *Server) codeAccountUsage(w http.ResponseWriter, r *http.Request) {
+	if !s.codePoolGuard(w, r) {
+		return
+	}
+	if err := s.CodePool.RefreshUsage(r.Context()); err != nil {
+		writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": s.CodePool.List()})
+}
+
 // codeSchedule 更新选号调度策略：mode=fill（紧着一个号刷）| rr（窗口内轮询），
-// batch=调度窗口大小（池内顺序最靠前的 batch 个可用账号参与调度，其余休眠）。
+// batch=调度窗口大小（排序最靠前的 batch 个可用账号参与调度，其余休眠）。
 // 改完即生效并落盘（code-accounts.json 顶层 mode/batch），重启后仍生效。
 func (s *Server) codeSchedule(w http.ResponseWriter, r *http.Request) {
 	if !s.codePoolGuard(w, r) {
@@ -261,7 +275,11 @@ func (s *Server) codeCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	saved := false
 	if req.Save && s.SAT != nil {
-		if serr := s.SAT.ImportDeviceTokens(cred.AccessToken, cred.RefreshToken, cred.ExpiresAt); serr != nil {
+		serr := s.SAT.ImportDeviceTokens(cred.AccessToken, cred.RefreshToken, cred.ExpiresAt)
+		if s.CodePool != nil {
+			s.CodePool.InvalidatePrimaryUsage()
+		}
+		if serr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "写入 SAT 失败: " + serr.Error()})
 			return
 		}

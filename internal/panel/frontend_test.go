@@ -24,7 +24,7 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		`模型重定向`, `保存重定向`,
 		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
 		`>预付余额</th>`, // 预付余额（充值+赠送，可用余额扣掉信控）独立列
-		`预付余额正排`, // 调度排序：干净号优先 → 预付余额正排（少的先刷）
+		`预付余额正排`,     // 调度排序：干净号优先 → 预付余额正排（少的先刷）
 		// 调度控件：mode（fill 紧着刷 / rr 轮询）+ batch（调度窗口大小）
 		`id="cpMode"`, `id="cpBatch"`, `id="cpSchedHint"`, `value="fill"`, `value="rr"`,
 		`紧着刷 fill`, `轮询 rr`, `>调度`, `>批次`,
@@ -527,6 +527,11 @@ process.stdout.write(JSON.stringify({
 	if !strings.Contains(got.YQuota, "可用余额 ¥105.49") || !strings.Contains(got.YQuota, "含信控 ¥100.00") {
 		t.Errorf("额度列应展示可用余额与信控：%s", got.YQuota)
 	}
+	// Token Plan credits（REWARD 2400/2400 等）只给 stkp 调 GLM-5.2 用，与 Code 通道取 SAT 无关，
+	// 号池看板不展示，避免被误读成「号还有这么多额度」。
+	if strings.Contains(got.YQuota, "credits") || strings.Contains(got.YQuota, "REWARD") || strings.Contains(got.DQuota, "credits") {
+		t.Errorf("额度列不应展示 Token Plan credits：y=%s d=%s", got.YQuota, got.DQuota)
+	}
 	if !strings.Contains(got.YPre, "<b>¥5.49</b>") || !strings.Contains(got.YPre, "充值 0.00 + 赠金 5.49") {
 		t.Errorf("预付余额列应展示金额与充值/赠金拆分：%s", got.YPre)
 	}
@@ -541,5 +546,108 @@ process.stdout.write(JSON.stringify({
 	}
 	if !strings.Contains(got.NPre, ">-<") && !strings.Contains(got.NPre, ">-</span>") {
 		t.Errorf("无快照应显示 -：%s", got.NPre)
+	}
+}
+
+// 用真实请求封装和可控计时器验证账号页，不靠实际等待轮询周期。
+func TestCodePoolPollingAndRender(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal("账号页回归测试需要 node")
+	}
+	script := `const vm = require('vm'), assert = require('node:assert/strict');
+const src = require('fs').readFileSync(0, 'utf8');
+const els = {}, listeners = {}, timers = new Map(), requests = [];
+let seq = 0, respond;
+const document = {
+  hidden: false, addEventListener(name, f) { listeners[name] = f; },
+  querySelectorAll: () => [],
+  getElementById(id) {
+    if (id === 'toasts') return null;
+    return els[id] ||= { querySelectorAll: () => [], querySelector: () => null,
+      classList: {add(){}}, addEventListener(){}, innerHTML: '', textContent: '' };
+  },
+};
+const data = {
+  accounts: [
+    {id: 'a', label: '<Alice>', in_window: true, window_rank: 2, enabled: true, logged_in: true, prepaid: 0},
+    {id: 'b', label: 'Bob', in_window: true, window_rank: 1, enabled: true, logged_in: true, prepaid: 1.25},
+    {id: 'c', label: 'C', quota_at: '2026-12-24T16:00:00Z'},
+  ],
+  stats: {available: 2, available_prepaid: 1.25, available_prepaid_known: 2},
+  events: [{kind:'switch', account_label:'<Alice>', message:'from Bob'}, {kind:'fail',account_id:'b',message:'<bad>'}],
+  schedule: {mode:'fill',batch:2},
+};
+const ok = () => Promise.resolve({status:200,ok:true,json:async()=>data});
+const ctx = vm.createContext({
+  document, addEventListener(){}, localStorage:{getItem:()=> 'sk-change-me'},
+  setTimeout(f,ms) { timers.set(++seq,{f,ms}); return seq; },
+  clearTimeout(id) { timers.delete(id); },
+  fetch(path,opts) { requests.push([path,opts.method]); return respond(); },
+});
+vm.runInContext(src.slice(0,src.lastIndexOf('boot();')) + '\nbind();',ctx);
+const load = () => vm.runInContext('loadCodePool()',ctx);
+const tick = () => new Promise(resolve=>setImmediate(resolve));
+const next = async ms => {
+  assert.equal(timers.size,1);
+  const [id,timer] = [...timers][0];
+  assert.equal(timer.ms,ms);
+  timers.delete(id);
+  await timer.f();
+};
+(async () => {
+  let finish;
+  respond = () => new Promise(resolve=>{finish=resolve});
+  const first = load();
+  await load();
+  assert.deepEqual(requests,[['/panel/api/code/accounts','GET']]);
+  assert.equal(timers.size,0);
+  finish(await ok());
+  await first;
+  const html = els.cpRows.innerHTML;
+  assert.match(html,/先刷 2.*&lt;Alice&gt;/);
+  assert.match(html,/先刷 1.*Bob/);
+  assert.match(html,/¥0 无预付/);
+  assert.match(html,/未知/);
+  assert.match(html,/未查询/);
+  assert.match(els.cpLog.innerHTML,/换号.*&lt;Alice&gt;.*失败.*&lt;bad&gt;/);
+  assert.match(els.cpStats.innerHTML,/¥1.25.*已知 2 个/);
+  respond=ok;
+  await next(10000);
+  document.hidden=true;
+  listeners.visibilitychange();
+  await load();
+  assert.equal(timers.size,0);
+  assert.equal(requests.length,2);
+  document.hidden=false;
+  listeners.visibilitychange();
+  await tick();
+  assert.equal(requests.length,3);
+  respond=async()=>{throw Error('offline')};
+  for (const ms of [10000,20000,40000,60000]) await next(ms);
+  assert.equal(els.navState.textContent,'连接异常');
+  respond=ok;
+  await next(60000);
+  await next(10000);
+  assert.equal(els.navState.textContent,'已连接');
+  assert.ok(requests.every(([path,m])=>path==='/panel/api/code/accounts' && m==='GET'));
+  Object.assign(data.accounts[0],{usage_at:'2026-12-24T16:00:00Z',daily_used:7,daily_limit:200,monthly_used:10,monthly_limit:3000});
+  data.accounts[1].quota_error='<denied>';
+  const usage=els.cpUsage.onclick();
+  await els.cpUsage.onclick();
+  await usage;
+  assert.deepEqual(requests.slice(-2),[['/panel/api/code/accounts/usage','POST'],['/panel/api/code/accounts','GET']]);
+  assert.equal(requests.filter(([,m])=>m==='POST').length,1);
+  assert.match(els.cpRows.innerHTML,/今日 7 \/ 200.*本月 10 \/ 3,000.*查询于/);
+  assert.match(els.cpRows.innerHTML,/&lt;denied&gt;.*查询失败/);
+  respond=async()=>({status:401});
+  await next(10000);
+  assert.equal(timers.size,0);
+  console.log('passed');
+})().catch(e=>{console.error(e);process.exitCode=1});`
+	cmd := exec.Command(node, "-e", script)
+	cmd.Stdin = strings.NewReader(string(appJS))
+	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "passed" {
+		t.Fatalf("账号页渲染或轮询失败: %v\n%s", err, out)
 	}
 }

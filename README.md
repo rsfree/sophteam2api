@@ -124,10 +124,11 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 | GET | `/code/v1/models` · `/v1/models` | 模型目录（标准 `id/object/created/owned_by` 字段；含模型重定向的 `from` 虚拟条目） |
 | GET | `/code/v1/policy` · `/v1/policy` | `/code/v1` 投影策略（workdir 根、权限模式、限价、RPM） |
 | GET | `/code` | 网页聊天客户端（`go:embed`） |
-| GET | `/healthz` | 版本 / Code 池规模 / 多轮会话池 / 请求日志统计 |
+| GET | `/healthz` | 版本 / Code 池健康度与调度窗口 / 多轮会话池 / 请求日志统计 |
 | GET | `/panel/` | 面板页面（HTML，不含密钥） |
 | GET | `/panel/app.js` \| `/panel/mobile.css` \| `/panel/mobile.js` \| `/panel/favicon.svg` | 面板静态资源 |
-| GET | `/panel/api/code/accounts` | Code 池账号列表（脱敏）+ 统计 + 最近动态 |
+| GET | `/panel/api/code/accounts` | Code 池本地快照（脱敏）+ 统计 + 最近动态，不访问上游 |
+| POST | `/panel/api/code/accounts/usage` | 按需查询已登录账号的 `/me` 调用次数，返回 `{ok, accounts}`，单号失败见 `quota_error` |
 | POST | `/panel/api/code/accounts` | 添加账号：Web 会话 `{access_token,label}` → 设备授权 → 入池 |
 | PATCH/DELETE | `/panel/api/code/accounts/{id}` | 启停 / 改名 / 删除（主账号不可删） |
 | POST | `/panel/api/code/accounts/{id}/reset` \| `/quota` | 清冷却 / 用 Web 会话刷新额度快照 |
@@ -153,7 +154,7 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 
 | 视图 | 锚点 | 内容 |
 |---|---|---|
-| **账号池** | `#accounts` | Code 池统计 5 卡；**调度控件**「调度」（`紧着刷 fill` / `轮询 rr`）+「批次」（batch 窗口大小，1–9999）改完即保存（PATCH `/panel/api/code/schedule`）；当前调度窗口内的账号名称旁带绿色「调度中」标签；冷却标签显示「冷却至 … · 连败 N」（连败>1 时），悬停看上次错误与退避说明；账号表（名称/已登录/租约/状态/额度/**预付余额**/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态。**预付余额** = 充值余额 + 赠送余额（快照里由可用余额扣掉信控额度得出），租约准入只看这一项：`0` 显示红色「¥0 无预付」（取 SAT 恒 402），旧快照无该字段显示「未知」，点「补额度」刷新后出现 |
+| **账号池** | `#accounts` | Code 池统计（含可用号数和预付快照合计）；**调度控件**「调度」（`紧着刷 fill` / `轮询 rr`）+「批次」（batch 窗口大小，1–9999）改完即保存（PATCH `/panel/api/code/schedule`）；当前调度窗口内的账号名称旁带绿色「先刷 N」标签；冷却标签显示「冷却至 … · 连败 N」（连败>1 时），悬停看上次错误与退避说明；账号表（名称/已登录/租约/状态/额度/**预付余额**/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态。**预付余额** = 充值余额 + 赠送余额（快照里由可用余额扣掉信控额度得出），租约准入只看这一项：`0` 显示红色「¥0 无预付」（取 SAT 恒 402），旧快照无该字段显示「未知」，点「补额度」刷新后出现 |
 | **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手。同页下方「**模型重定向**」：左边客户端调用名 → 右边引擎模型名（带目录 datalist 下拉），`+ 添加一行` / 删除行 / `保存重定向`（回车即保存），保存后下一个请求即按新映射改写（见 §2.2） |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
@@ -172,7 +173,7 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 
 - **调度窗口（batch）**：只有**排序最靠前**的 `batch` 个可用账号（启用 / 已登录 / 未冷却）参与调度
   （「开启」），其余账号休眠、不接流量；窗口里的号耗尽（402 冷却）后，后面的号自动补进窗口。
-  面板上窗口内的账号名称旁显示「调度中」。
+  面板按 `window_rank` 显示「先刷 1 / 2 …」，同时保留 `in_window`。排名反映窗口优先级，实际命中还取决于会话绑定和轮询游标。
 - **窗口排序**：`(连败次数 FailStreak 升序 → 预付余额正排（少的先刷）→ 池内顺序)`。
   1. 连败 0 的干净号（从未失败或已成功恢复）永远排在连败号前面——死号冷却到期后不会插队回窗口最前
      被反复探测，只有干净号都用尽才轮到它探活（探活再失败 → 连败 +1，退避翻倍）。
@@ -204,9 +205,9 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
    | 其余 | 30s | 10m | 30s → 1m → 2m → … → 10m |
 
    - **成功一次即清零**：连败归零、冷却清空，账号恢复「干净」重新参与调度排序。
-   - **并发重复失败不重复计数**：账号已在冷却中时并发撞上的失败只记事件，不抬退避指数。
+   - **并发重复失败不重复计数**：账号已在冷却中时并发撞上的失败只累加错误次数，避免重复事件和额外退避。
    - 402 `quota_exhausted` 来自 `POST …/runtime/leases`，含义是账号**预付余额（赠送+充值）为 0**（只剩信控额度），
-     不是瞬时限流，短冷却到期重试仍然 402；因此长冷却 + 指数退避。
+     取 SAT 确认耗尽时将已有的 `prepaid` 置零并落盘。旧快照缺少该字段时仍显示未知。清冷却或成功取 SAT 不推算余额，点「补额度」用新快照覆盖。
    - **持久化**：`cooldown_until` / `last_error` / `fail_streak` / `last_ok_at` 都在 `data/code-accounts.json`，
      重启 / 发版不丢（连败号重启后也不会插到干净号前面；「最近使用」列也恢复）。
      充值/赠金到账后在面板点「清全部冷却」（`POST /panel/api/code/accounts/reset-all`）或单账号「清冷却」
@@ -219,8 +220,14 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 - 请求日志 `reqlog.Entry.AccountID / AccountLabel` 记本次请求实际绑定的账号（来自选号槽），
   面板「请求日志」与「Code 池 → 最近 Code 调用」都展示；`/panel/api/requests?account=<id>`
   可按账号过滤。
-- Code 池动态事件流（`/panel/api/code/accounts` 的 `events`）：`pick`（选中账号）、`ok`、
-  `fail`（冷却）、`exhausted`、`add/remove/toggle/reset/keepalive`，环形保留最近 200 条。
+- 账号页可见时，上一次列表返回 10 秒后再轮询。失败依次退避 20、40、60 秒，成功恢复，401 等待重新鉴权。
+  「查询用量」才会发起 `/me`，每池最多并发 8 个，单号超时 3 秒，成功和失败均缓存 60 秒。
+  列表保留最近一次结果和查询时间 `usage_at`，进程重启后清空。首次查询前四个日/月用量字段为 0，面板显示「未查询」。
+- `/healthz` 的 `codepool` 和列表的 `stats` 共用口径。`available` 统计启用、已登录、未冷却的账号，含冷却已过期的连败号。
+  `window` 按排名列出窗口内账号 ID。`available_prepaid` 合计所有可用号已知的预付快照（元），
+  `available_prepaid_known` 是计入合计的账号数。未抓取和缺少 `prepaid` 的旧快照都不计入。
+- 列表的 `events` 按时间倒序返回最近 100 条。`pick` 和 `ok` 各保留最近一次，独立于 200 条关键动态，
+  包括失败冷却、无可用账号、换号（`switch`）、增删、启停、重置和调度调整。保活按轮汇总，失败明细每轮最多展示 10 条，完整记录见日志。
 
 ## 6. 错误分布
 
@@ -279,7 +286,7 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED` | `6h` | 402 `quota_exhausted`（预付余额为 0）的冷却时长；冷却状态落盘，重启不丢 |
 | `SOPHTEAM_CODEPOOL_COOLDOWN_MAX` | `24h` | 指数退避的冷却上限（402 连败 6h→12h→24h 封顶） |
 | `SOPHTEAM_CODEPOOL_MODE` | `fill` | 选号调度模式：`fill` 紧着窗口第一个号刷，402 冷却才换下一个；`rr` 在调度窗口内轮询。面板保存过的值优先 |
-| `SOPHTEAM_CODEPOOL_BATCH` | `1` | 调度窗口大小：只开启池内顺序最靠前的 N 个可用账号参与调度，其余休眠；耗尽一个补一个 |
+| `SOPHTEAM_CODEPOOL_BATCH` | `1` | 调度窗口大小：只开启排序最靠前的 N 个可用账号参与调度，其余休眠；耗尽一个补一个 |
 | `SOPHTEAM_CODE_ENGINE` | macOS 默认路径 | SophCode 引擎（`qodercli`）路径 |
 | `SOPHTEAM_CODE_WORKDIR` | 进程工作目录 | 未指定目录头时的默认工作目录 |
 | `SOPHTEAM_CODE_MODEL` | `auto` | 省略 `model` 时的默认模型 |
