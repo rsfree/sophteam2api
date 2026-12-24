@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
@@ -494,7 +495,7 @@ func (t *chatSessionTurn) request() code.Request {
 // 记住该模型不支持该思考参数、去掉思考参数重建会话并透明重试一次。
 //
 // 重试成功后 turn 指向新会话与新哈希，后续续聊照常入池。
-func (s *Server) sessionThinkingFallback(ctx context.Context, pool *chatSessionPool, owner [sha256.Size]byte, alias, workdir string, msgs []chatMessage, turn *chatSessionTurn, firstEvents <-chan []byte, firstErrs <-chan error) (<-chan []byte, <-chan error) {
+func (s *Server) sessionThinkingFallback(ctx context.Context, r *http.Request, pool *chatSessionPool, owner [sha256.Size]byte, alias, workdir, displayModel string, msgs []chatMessage, turn *chatSessionTurn, firstEvents <-chan []byte, firstErrs <-chan error) (<-chan []byte, <-chan error) {
 	out := make(chan []byte, 64)
 	outErr := make(chan error, 1)
 	go func() {
@@ -506,6 +507,9 @@ func (s *Server) sessionThinkingFallback(ctx context.Context, pool *chatSessionP
 			for line := range events {
 				if !retried && isRejectedStreamLine(line) {
 					rejected = true
+					if ev, ok := rejectedEngineEvent(line); ok {
+						s.noteCodeAttempt(r, displayModel, engineEventToErrEvent(ev, displayModel))
+					}
 					break
 				}
 				select {

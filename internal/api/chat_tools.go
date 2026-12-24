@@ -349,6 +349,8 @@ type turnOutcome struct {
 	NoiseUnusable bool
 	// Rejected 表示终态是上游拒绝请求（如模型不支持 --thinking disabled）。
 	Rejected bool
+	// Failure 是错误终态的原始事实（error_code / errors[]），供错误分布记录。
+	Failure *engineEventCompact
 }
 
 // driveTurn 读到引擎终态或一批待回填调用。会话锁覆盖整个读取过程。
@@ -439,6 +441,10 @@ func (ts *toolSession) driveTurn(ctx context.Context, onText func(string)) *turn
 					out.Engine = ev.meta()
 					out.Refused = ev.Kind == "refused"
 					out.Rejected = ev.Kind == "error" && ev.Rejected
+					if ev.Kind != "result" {
+						evc := ev
+						out.Failure = &evc
+					}
 					if ev.Kind == "error" {
 						out.Err = errEngine
 					}
@@ -457,7 +463,7 @@ func (s *Server) resumeWithToolResults(w http.ResponseWriter, r *http.Request, r
 		if err := ts.sess.Respond(ts.mcpIDs[id], []string{contentText(m.Content)}, false); err != nil {
 			toolsPool.release(ts)
 			ts.sess.Close()
-			s.chatMapEngineError(w, err)
+			s.chatMapEngineError(w, r, ts.display, err)
 			return
 		}
 		delete(ts.mcpIDs, id)
@@ -480,6 +486,9 @@ func (s *Server) driveToolSession(w http.ResponseWriter, r *http.Request, req ch
 	out := ts.driveTurn(r.Context(), nil)
 	// 上游拒绝思考参数（如 --thinking disabled 不被该模型支持）：去掉思考参数重建
 	// 一次会话静默重试，对客户端与普通成功响应一致（不报错、不泄漏错误文案）。
+	if out.Failure != nil {
+		s.noteCodeAttempt(r, ts.display, engineEventToErrEvent(*out.Failure, ts.display))
+	}
 	if out.Err == errEngine && out.Rejected && !ts.thinkingRetried && hasThinkingParams(ts.base) {
 		ts.thinkingRetried = true
 		s.markThinkingRejected(ts.alias)
@@ -488,7 +497,11 @@ func (s *Server) driveToolSession(w http.ResponseWriter, r *http.Request, req ch
 		ts.base.Thinking, ts.base.ThinkingBudget, ts.base.ReasoningEffort = "", 0, ""
 		if sess, err := s.Code.RunSession(r.Context(), ts.base); err == nil {
 			ts.sess = sess
+			setRecAccount(rec, sess)
 			out = ts.driveTurn(r.Context(), nil)
+			if out.Failure != nil {
+				s.noteCodeAttempt(r, ts.display, engineEventToErrEvent(*out.Failure, ts.display))
+			}
 		}
 	}
 	window := s.usageWindow(ts.alias)
@@ -511,7 +524,7 @@ func (s *Server) driveToolSession(w http.ResponseWriter, r *http.Request, req ch
 		meta := subtractUsage(total.withEstimates(out.Text, window), prior)
 		meta.record(rec)
 		if out.Err != nil {
-			s.chatMapEngineError(w, out.Err)
+			s.chatMapEngineError(w, r, ts.display, out.Err)
 			return
 		}
 		if out.Refused {
@@ -520,7 +533,7 @@ func (s *Server) driveToolSession(w http.ResponseWriter, r *http.Request, req ch
 		}
 		if out.NoiseUnusable {
 			log.Printf("[chat] model=%s minimax_noise_dropped tools", ts.display)
-			s.chatMapEngineError(w, errNoise)
+			s.chatMapEngineError(w, r, ts.display, errNoise)
 			return
 		}
 		s.writeToolTurnText(w, req.Stream, ts.display, text, out.Reasoning, meta, truncated)

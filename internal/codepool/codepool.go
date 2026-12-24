@@ -563,19 +563,69 @@ func (p *Pool) LoggedIn() bool {
 	return false
 }
 
-// pickLocked 轮询选一个可用账号（启用、已登录、未冷却）。
-func (p *Pool) pickLocked(now time.Time) *Account {
-	n := len(p.accounts)
-	for i := 0; i < n; i++ {
-		idx := (p.cursor + i) % n
-		a := p.accounts[idx]
-		if !a.Enabled || a.svc == nil || !a.svc.LoggedIn() || now.Before(a.CooldownUntil) {
-			continue
-		}
-		p.cursor = (idx + 1) % n
-		return a
+// AccountRef 选中账号的标识（请求日志 / 面板展示用，脱敏：只有 ID 与展示名）。
+type AccountRef struct {
+	ID    string `json:"account_id"`
+	Label string `json:"account_label,omitempty"`
+}
+
+// PickSlot 记录同一条调用链上最近一次选中的 Code 池账号。
+//
+// 由 WithPickSlot 挂到 context 上，Pool.SATExpiring 每次选号时写入；引擎会话
+// 持有自己的槽（code.Session.Pick）：新建会话时按游标轮询选中一个账号并 pin 住，
+// 之后同一会话的 fetch_service_account_token 续签都用同一账号，直到该账号不可用
+// （冷却 / 禁用 / 未登录）再换下一个并更新槽。
+type PickSlot struct {
+	mu  sync.Mutex
+	ref AccountRef
+}
+
+// Get 返回最近一次选中的账号（零值 = 尚未选号）。
+func (s *PickSlot) Get() AccountRef {
+	if s == nil {
+		return AccountRef{}
 	}
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ref
+}
+
+func (s *PickSlot) set(ref AccountRef) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.ref = ref
+	s.mu.Unlock()
+}
+
+type pickSlotKey struct{}
+
+// WithPickSlot 返回带新选号槽的 ctx 与槽指针（调用方读取选号结果）。
+func WithPickSlot(ctx context.Context) (context.Context, *PickSlot) {
+	slot := &PickSlot{}
+	return context.WithValue(ctx, pickSlotKey{}, slot), slot
+}
+
+// EnsurePickSlot 复用 ctx 里已有的选号槽，没有则新建一个挂上。
+func EnsurePickSlot(ctx context.Context) (context.Context, *PickSlot) {
+	if slot, ok := ctx.Value(pickSlotKey{}).(*PickSlot); ok && slot != nil {
+		return ctx, slot
+	}
+	return WithPickSlot(ctx)
+}
+
+func pickSlotFrom(ctx context.Context) *PickSlot {
+	if ctx == nil {
+		return nil
+	}
+	slot, _ := ctx.Value(pickSlotKey{}).(*PickSlot)
+	return slot
+}
+
+// usableLocked 账号当前是否可参与选号（启用、已登录、未冷却）。调用方需持有 p.mu。
+func (a *Account) usableLocked(now time.Time) bool {
+	return a.Enabled && a.svc != nil && a.svc.LoggedIn() && !now.Before(a.CooldownUntil)
 }
 
 func (p *Pool) markResult(a *Account, err error) {
@@ -613,28 +663,57 @@ func (p *Pool) SAT(ctx context.Context) (string, error) {
 }
 
 // SATExpiring 从池里取 SAT 与到期时间（unix 毫秒）。逐个尝试，失败账号冷却并继续。
+//
+// 选号顺序（2026-12-24 起）：
+//   - ctx 带选号槽且槽里已 pin 了账号（同一引擎会话的后续续签）→ 优先用该账号；
+//   - 否则按游标轮询（round-robin）从下一个账号开始找可用账号；
+//   - 失败（401/402/quota_exhausted 等）冷却该账号并继续找下一个，选中结果写入槽。
+//
+// 旧实现总是从 accounts[0] 开始找第一个可用账号（pickLocked 是死代码），
+// 导致首个账号不冷却就永远独占流量（线上实测 104 个号里 1 个号 61 万次、
+// 其余 103 个 0 次）；面板请求日志也没有账号字段可展示。
 func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
+	slot := pickSlotFrom(ctx)
 	var lastErr error
 	tried := map[string]bool{}
 	for {
 		p.mu.Lock()
 		now := time.Now()
+		n := len(p.accounts)
 		var cand *Account
-		for _, a := range p.accounts {
-			if tried[a.ID] || !a.Enabled || a.svc == nil || !a.svc.LoggedIn() || now.Before(a.CooldownUntil) {
-				continue
+		// 1) 会话 pin 住的账号仍可用 → 直接沿用（不移动游标）。
+		if slot != nil {
+			if pin := slot.Get().ID; pin != "" && !tried[pin] {
+				for _, a := range p.accounts {
+					if a.ID == pin && a.usableLocked(now) {
+						cand = a
+						break
+					}
+				}
 			}
-			cand = a
-			break
+		}
+		// 2) 未 pin 或 pin 的账号不可用 → 从游标位置轮询下一个可用账号。
+		if cand == nil {
+			for i := 0; i < n; i++ {
+				idx := (p.cursor + i) % n
+				a := p.accounts[idx]
+				if tried[a.ID] || !a.usableLocked(now) {
+					continue
+				}
+				cand = a
+				p.cursor = (idx + 1) % n
+				break
+			}
+		}
+		if cand != nil {
+			p.record("info", "pick", cand, "选中该账号取 SAT")
 		}
 		p.mu.Unlock()
 		if cand == nil {
 			break
 		}
 		tried[cand.ID] = true
-		p.mu.Lock()
-		p.record("info", "pick", cand, "选中该账号取 SAT")
-		p.mu.Unlock()
+		slot.set(AccountRef{ID: cand.ID, Label: cand.Label})
 		tok, exp, err := cand.svc.SATExpiring(ctx)
 		p.markResult(cand, err)
 		if err == nil {

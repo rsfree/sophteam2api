@@ -1,51 +1,36 @@
-// Package api 提供号池管理面（JSON API + 内置面板）。
+// Package api 提供 Code 池管理面（JSON API + 内置面板）。
+//
+// 本服务只承载 Code 池：SophCode 引擎 + 多账号 SAT 凭证（/code/v1/* 与 /code）。
+// 号池（/v1/*）、SAT 直连（/sat/v1/*）、福利 / 会话 / 套餐 / 账单等其它接口已移除。
 package api
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/codepool"
-	"github.com/rsfree/sophteam2api/internal/modelredirect"
+	"github.com/rsfree/sophteam2api/internal/errstats"
 	"github.com/rsfree/sophteam2api/internal/onboard"
-	"github.com/rsfree/sophteam2api/internal/platform"
-	"github.com/rsfree/sophteam2api/internal/pool"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/sat"
-	"github.com/rsfree/sophteam2api/internal/sessions"
-	"github.com/rsfree/sophteam2api/internal/sms"
-	"github.com/rsfree/sophteam2api/internal/upstream"
-	"github.com/rsfree/sophteam2api/internal/welfare"
 )
 
 // Server 管理面。
 type Server struct {
-	Pool      *pool.Pool
 	AdminKey  string
 	LocalKey  string
-	Upstream  string
 	Client    *http.Client
 	StartedAt time.Time
-	Welfare   *welfare.Service
-	// Platform 平台侧只读客户端（余额 / 用量），会话凭证复用 Welfare
-	Platform *platform.Client
-	// Sessions 额外导入的 Web 会话池（探活 / 刷新 / 增长域）
-	Sessions *sessions.Store
-	// TeamClient 团队域客户端（sophteam.sophnet.com）
-	TeamClient *sessions.Client
-	// SAT 设备授权 + 运行时租约（推理凭证由租约按需签发）
+	// SAT 主账号（data/sat.json）：Code 池第 0 个账号，与 CodePool 共享同一实例。
 	SAT *sat.Service
-	// Code 编码代理（官方 SophCode 引擎）
+	// Code 编码代理（官方 SophCode 引擎）。
 	Code *code.Runner
-	// Onboard 一键接入（手机号/会话 → 组织 → 项目 → 明文密钥）
+	// Onboard 平台业务客户端（Code 凭证设备授权 + 额度快照）。
 	Onboard *onboard.Client
 	// Chat 是 /code/v1 投影策略（工作目录根、只读权限模式、成本上限、限流）。
 	Chat ChatPolicy
@@ -54,25 +39,11 @@ type Server struct {
 	ChatSessionMax int
 	chatSessMu     sync.Mutex
 	chatSessPool   *chatSessionPool
-	// Keys 面板新建的下游调用密钥；nil = 未启用。
-	Keys *clientkeys.Store
-	// Redirects 面板维护的 /v1 模型重定向规则；nil = 未启用。
-	Redirects *modelredirect.Store
-	// Aliases 环境变量旧别名（只读，面板展示 + 冲突提示用）。
-	Aliases map[string]string
-	// Allowlist 与 /v1 共用的模型白名单（下拉过滤 + 重定向目标校验）。
-	Allowlist map[string]bool
-	// SMS 接码平台客户端（豪猪）；nil 或未配置时 sms 接口返回 503。
-	SMS *sms.Client
 	// CodePool 多账号 Code 池（/code 与 /code/v1 的 SAT 来源）。
 	CodePool *codepool.Pool
-	// InviteToken / SophteamBase：一键接入后自动兑换 Sophteam 联系人邀请（可选）。
-	InviteToken  string
-	SophteamBase string
-	// LoginFile：注册后设置的登录账号/密码落盘文件（0600）；空 = 不落盘。
-	LoginFile string
+	// ErrStats Code 通道错误分布聚合器（面板「错误分布」的数据源）；nil = 不记录。
+	ErrStats *errstats.Recorder
 	// CodeAllowLocalKey 允许 /code* 同时接受 LOCAL_KEY（默认 false：只认 ADMIN_KEY）。
-	// 引擎自带 Bash/Write，放开等于把「调模型」升级成「能在容器里执行命令」。
 	CodeAllowLocalKey bool
 	// ReqLog 请求级明细（排障用）；nil = 未启用
 	ReqLog *reqlog.Log
@@ -92,7 +63,7 @@ const (
 	adminAlias = "/admin"
 )
 
-// Register 挂载全部管理路由。
+// Register 挂载全部路由。
 func (s *Server) Register(mux *http.ServeMux) {
 	s.registerPanelStatic(mux)
 	mux.HandleFunc("GET /code", s.codePanel)
@@ -103,32 +74,15 @@ func (s *Server) Register(mux *http.ServeMux) {
 	})
 	for _, p := range []string{PanelAPI, adminAlias} {
 		s.registerCore(mux, p)
-		s.registerWelfare(mux, p)
-		s.registerSessions(mux, p)
-		s.registerSAT(mux, p)
 		s.registerCode(mux, p)
-		s.registerOnboard(mux, p)
-		s.registerKeys(mux, p)
-		s.registerRedirects(mux, p)
-		s.registerSMS(mux, p)
+		s.registerCodeCredential(mux, p)
+		s.registerStkp(mux, p)
 	}
 }
 
-// registerCore 挂载号池 / 账单 / 套餐接口；p 为接口前缀。
+// registerCore 挂载请求日志接口；p 为接口前缀。
 func (s *Server) registerCore(mux *http.ServeMux, p string) {
-	mux.HandleFunc("GET "+p+"/overview", s.overview)
-	mux.HandleFunc("GET "+p+"/accounts", s.listAccounts)
-	mux.HandleFunc("POST "+p+"/accounts", s.addAccount)
-	mux.HandleFunc("PATCH "+p+"/accounts/{id}", s.patchAccount)
-	mux.HandleFunc("DELETE "+p+"/accounts/{id}", s.deleteAccount)
-	mux.HandleFunc("POST "+p+"/accounts/{id}/reset", s.resetAccount)
-	mux.HandleFunc("POST "+p+"/accounts/{id}/test", s.testAccount)
-	mux.HandleFunc("POST "+p+"/strategy", s.setStrategy)
-	mux.HandleFunc("GET "+p+"/models", s.models)
-	mux.HandleFunc("GET "+p+"/billing", s.billing)
-	mux.HandleFunc("GET "+p+"/usage", s.usage)
 	mux.HandleFunc("GET "+p+"/requests", s.requests)
-	mux.HandleFunc("GET "+p+"/plan", s.plan)
 }
 
 // callerToken 取出下游密钥（Authorization: Bearer 或 x-api-key）。
@@ -159,14 +113,9 @@ func (s *Server) authorized(r *http.Request) bool {
 	return callerToken(r) == expect
 }
 
-// authorizedLocal 校验下游调用密钥：环境里的 LOCAL_KEY 或面板新建的调用密钥。
-// 两者都没配置时一律拒绝 ——「没设 key」不能等价于「谁都能用 code 通道」。
+// authorizedLocal 校验下游调用密钥：只认环境里的 LOCAL_KEY。
 func (s *Server) authorizedLocal(r *http.Request) bool {
-	token := callerToken(r)
-	if s.LocalKey != "" && token == s.LocalKey {
-		return true
-	}
-	return s.Keys != nil && s.Keys.Verify(token)
+	return s.LocalKey != "" && callerToken(r) == s.LocalKey
 }
 
 // authorizedCode 是 /code 通道（/code/v1/*）的鉴权口径：
@@ -184,350 +133,16 @@ func (s *Server) codeAdmin(r *http.Request) bool {
 	return s.AdminKey != "" && callerToken(r) == s.AdminKey
 }
 
-func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"stats":        s.Pool.Stats(),
-		"model_matrix": s.Pool.ModelMatrix(),
-		"strategy":     s.Pool.Strategy(),
-		"strategies":   []string{pool.WeightedRandom, pool.RoundRobin, pool.SequentialExhaust},
-		"now":          time.Now().UTC().Format(time.RFC3339),
-	})
-}
-
-func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": s.Pool.View()})
-}
-
-type addRequest struct {
-	APIKey      string   `json:"api_key"`
-	Label       string   `json:"label"`
-	BaseURL     string   `json:"base_url"`
-	Kind        string   `json:"kind"`
-	Enabled     *bool    `json:"enabled"`
-	WeightScale *float64 `json:"weight_scale"`
-	MaxInFlight *int     `json:"max_in_flight"`
-}
-
-func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	var req addRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.APIKey) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "api_key 必填"})
-		return
-	}
-	a, err := s.Pool.Add(req.APIKey, req.Label, req.Enabled, req.WeightScale, req.MaxInFlight)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if req.BaseURL != "" || req.Kind != "" {
-		base := ""
-		if req.BaseURL != "" {
-			base = upstream.Normalize(req.BaseURL)
-		}
-		a, _ = s.Pool.SetMeta(a.ID, base, req.Kind)
-	}
-	_ = s.Pool.Save(false)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
-}
-
-type patchRequest struct {
-	Label       *string  `json:"label"`
-	BaseURL     string   `json:"base_url"`
-	Kind        string   `json:"kind"`
-	Enabled     *bool    `json:"enabled"`
-	WeightScale *float64 `json:"weight_scale"`
-	MaxInFlight *int     `json:"max_in_flight"`
-}
-
-func (s *Server) patchAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	id := r.PathValue("id")
-	var req patchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
-		return
-	}
-	a, ok := s.Pool.Update(id, req.Label, req.Enabled, req.WeightScale, req.MaxInFlight)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
-		return
-	}
-	if req.BaseURL != "" || req.Kind != "" {
-		base := ""
-		if req.BaseURL != "" {
-			base = upstream.Normalize(req.BaseURL)
-		}
-		a, _ = s.Pool.SetMeta(id, base, req.Kind)
-	}
-	_ = s.Pool.Save(false)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
-}
-
-func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	if !s.Pool.Remove(r.PathValue("id")) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
-		return
-	}
-	_ = s.Pool.Save(false)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) resetAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	a, ok := s.Pool.Reset(r.PathValue("id"))
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
-		return
-	}
-	_ = s.Pool.Save(false)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": a.View(time.Now())})
-}
-
-// testAccount 用指定模型真实调用一次，直接返回上游判定。
-func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	a := s.Pool.Get(r.PathValue("id"))
-	if a == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
-		return
-	}
-	var req struct {
-		Model string `json:"model"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = "GLM-5.2"
-	}
-
-	body, _ := json.Marshal(map[string]any{
-		"model":      model,
-		"messages":   []map[string]string{{"role": "user", "content": "Reply with exactly: OK"}},
-		"max_tokens": 8,
-		"stream":     false,
-	})
-	start := time.Now()
-	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
-		a.Base(s.Upstream)+"/v1/chat/completions", strings.NewReader(string(body)))
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+a.APIKey)
-
-	resp, err := s.Client.Do(httpReq)
-	elapsed := time.Since(start).Milliseconds()
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "连接失败: " + err.Error(), "elapsed_ms": elapsed})
-		return
-	}
-	defer resp.Body.Close()
-	payload, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode == http.StatusOK {
-		s.Pool.NoteSuccess(a, model, pool.Usage{})
-		_ = s.Pool.Save(false)
-		reply := ""
-		var doc struct {
-			Choices []struct {
-				Message struct {
-					Content string `json:"content"`
-				} `json:"message"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal(payload, &doc) == nil && len(doc.Choices) > 0 {
-			reply = doc.Choices[0].Message.Content
-			if len(reply) > 40 {
-				reply = reply[:40]
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": 200, "model": model, "reply": reply, "elapsed_ms": elapsed})
-		return
-	}
-
-	act := s.Pool.NoteError(a, model, resp.StatusCode, string(payload))
-	_ = s.Pool.Save(false)
-	text := string(payload)
-	if len(text) > 400 {
-		text = text[:400]
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": false, "status": resp.StatusCode, "body": text,
-		"action": act, "elapsed_ms": elapsed,
-	})
-}
-
-func (s *Server) setStrategy(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	var req struct {
-		Strategy string `json:"strategy"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体必须是 JSON"})
-		return
-	}
-	if err := s.Pool.SetStrategy(req.Strategy); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	_ = s.Pool.Save(false)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "strategy": s.Pool.Strategy()})
-}
-
-func (s *Server) models(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"model_matrix": s.Pool.ModelMatrix()})
-}
-
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// billing 返回组织余额；未配置平台凭据时给出明确原因而不是 500。
-func (s *Server) billing(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	if s.Platform == nil || !s.Platform.Configured() {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     false,
-			"reason": "未配置平台凭据（SOPHTEAM_PLATFORM_TOKEN / SOPHTEAM_ORG_ID）",
-		})
-		return
-	}
-	bal, err := s.Platform.Balance(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": err.Error()})
-		return
-	}
-	payload := map[string]any{"ok": true, "balance": bal}
-	if s.Welfare != nil {
-		if ac, rf, exp := s.Welfare.Client().Tokens(); true {
-			sess := map[string]any{"has_access": ac != "", "has_refresh": rf != ""}
-			if !exp.IsZero() {
-				sess["expires_at"] = exp.Format(time.RFC3339)
-			}
-			payload["session"] = sess
-		}
-	}
-	writeJSON(w, http.StatusOK, payload)
-}
-
-// usage 透传平台用量维度（stats / models / apikeys / members / detail）。
-func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	if s.Platform == nil || !s.Platform.Configured() {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     false,
-			"reason": "未配置平台凭据（SOPHTEAM_PLATFORM_TOKEN / SOPHTEAM_ORG_ID）",
-		})
-		return
-	}
-	kind := r.URL.Query().Get("kind")
-	if kind == "" {
-		kind = "stats"
-	}
-	extra := url.Values{}
-	for _, k := range []string{"pageNum", "pageSize", "startTime", "endTime"} {
-		if v := r.URL.Query().Get(k); v != "" {
-			extra.Set(k, v)
-		}
-	}
-	raw, err := s.Platform.Usage(r.Context(), kind, extra)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "reason": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": kind, "data": raw})
-}
-
-// plan 聚合 Coding Plan 数据。单项失败只影响该项，不拖垮整页。
-func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
-		return
-	}
-	if s.Platform == nil || !s.Platform.Configured() {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     false,
-			"reason": "未配置平台凭据（SOPHTEAM_ORG_ID / 会话 token）",
-		})
-		return
-	}
-	ctx := r.Context()
-	out := map[string]any{"ok": true, "errors": map[string]string{}}
-	errs := out["errors"].(map[string]string)
-
-	if acc, err := s.Platform.PlanAccount(ctx); err != nil {
-		errs["account"] = err.Error()
-	} else {
-		out["account"] = acc
-	}
-	if rw, err := s.Platform.PlanRewards(ctx); err != nil {
-		errs["rewards"] = err.Error()
-	} else {
-		out["rewards"] = rw
-	}
-	if keys, err := s.Platform.PlanKeys(ctx); err != nil {
-		errs["keys"] = err.Error()
-	} else {
-		out["keys"] = keys
-	}
-	for _, what := range []string{"packs", "plans", "usage"} {
-		if raw, err := s.Platform.PlanRaw(ctx, what); err != nil {
-			errs[what] = err.Error()
-		} else {
-			out[what] = raw
-		}
-	}
-	if len(errs) == 0 {
-		delete(out, "errors")
-	}
-	writeJSON(w, http.StatusOK, out)
-}
-
-// requests 返回请求级明细与累计聚合。
+// requests 返回 Code 通道请求级明细与累计聚合。
 //
-// 池的台账只有聚合数字，排障时无法定位单次请求；这里回答
-// 「这次调用用了哪个号、换了几次号、为什么失败」。
+// 请求日志回答「这次调用用了哪个 Code 池账号、用了多久、失败原因是什么」；
+// 账号取选号槽记录的实际绑定账号（account_id / account_label）。
 func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin 密钥不正确"})
@@ -558,50 +173,23 @@ func (s *Server) requests(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// channelOverview 三种调用方式（本质是三个池）的实时概览。
-//
-//	v1   /v1/*             号池：stkp- / 3ae_ / 服务密钥
-//	code /code、/code/v1/* Code 池：设备授权 → 租约 → SAT，耗 SOPHTEAM_CODE 额度
-//	sat  /sat/v1/*         SAT 直连：实验通道，默认关闭
-//
-// 会话池（Web 登录态）不直接参与推理调用，只服务福利 / 增长 / 只读管理面。
+// channelOverview 当前只有 Code 池一条通道（/code、/code/v1/*）。
 func (s *Server) channelOverview() []map[string]any {
-	ks := pool.Stats{}
-	if s.Pool != nil {
-		ks = s.Pool.Stats()
-	}
 	code := map[string]any{
-		"id": "code", "name": "Code 池 · SAT", "route": "/code、/code/v1/*",
+		"id": "code", "name": "Code 池 · SAT", "route": "/code/v1/*",
 		"proto": "SophCode 引擎 / OpenAI 兼容前门", "billing": "SOPHTEAM_CODE 额度（credits）",
-		"desc":      "设备授权 → 租约 → SAT；与服务密钥是两套凭证，互不通用",
-		"logged_in": false,
+		"desc": "设备授权 → 租约 → SAT；多账号轮询，失败冷却换号", "logged_in": false,
 	}
-	if s.SAT != nil {
+	if s.CodePool != nil {
+		st := s.CodePool.Stats()
+		code["accounts"] = st["total"]
+		code["enabled"] = st["enabled"]
+		code["logged_in"] = st["logged_in"]
+		code["cooling"] = st["cooling"]
+		code["requests"] = st["requests"]
+	} else if s.SAT != nil {
 		st := s.SAT.Status()
 		code["logged_in"] = st["logged_in"]
-		if v, ok := st["access_token_expired"]; ok {
-			code["access_token_expired"] = v
-		}
-		if v, ok := st["access_token_expires_at"]; ok {
-			code["access_token_expires_at"] = v
-		}
-		if v, ok := st["sat"]; ok {
-			code["sat"] = v
-		}
 	}
-	return []map[string]any{
-		{
-			"id": "v1", "name": "号池 · API Key", "route": "/v1/*",
-			"proto":    "OpenAI Chat / Anthropic Messages / Responses",
-			"billing":  "stkp- 订阅额度 · 3ae_/服务密钥 按量余额",
-			"desc":     "密钥池按状态机调度，401/402/403/5xx 分类型处置",
-			"accounts": ks.Accounts, "healthy": ks.Healthy, "cooling": ks.Cooling, "disabled": ks.Disabled,
-		},
-		code,
-		{
-			"id": "sat", "name": "SAT 直连", "route": "/sat/v1/*",
-			"proto": "实验通道（默认关闭，返回 501）", "billing": "SOPHTEAM_CODE 额度",
-			"desc": "SAT 不是网关 Bearer，中继凭证未开通；仅在 SOPHTEAM_SAT_RELAY_PROXY=true 时启用",
-		},
-	}
+	return []map[string]any{code}
 }

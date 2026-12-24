@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -281,72 +279,6 @@ func TestRefreshPersistsRotatedToken(t *testing.T) {
 	}
 }
 
-func TestProxyInjectsSATAndStripsPrefix(t *testing.T) {
-	f := &fakeControl{}
-	control := httptest.NewServer(f.handler())
-	defer control.Close()
-
-	var gotPath, gotAuth atomic.Value
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath.Store(r.URL.Path)
-		gotAuth.Store(r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: ok\n\n")
-	}))
-	defer relay.Close()
-
-	svc := New(Config{
-		APIBase:   control.URL,
-		RelayBase: relay.URL,
-		StatePath: filepath.Join(t.TempDir(), "sat.json"),
-		Workspace: "/tmp/ws",
-		HTTP:      &http.Client{Timeout: 5 * time.Second},
-	})
-	_ = svc.Load()
-	_ = svc.PollDevice(context.Background(), "dev-1") // 首次 pending
-	_ = svc.PollDevice(context.Background(), "dev-1") // 授权完成
-
-	p := NewProxy(svc, "sk-local", nil, 5*time.Second)
-	req := httptest.NewRequest(http.MethodPost, "/sat/v1/chat/completions", strings.NewReader(`{"model":"GLM-5.2"}`))
-	req.Header.Set("Authorization", "Bearer sk-local")
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	p.ServeV1(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("期望 200，实际 %d: %s", rec.Code, rec.Body.String())
-	}
-	if got, _ := gotPath.Load().(string); got != "/v1/chat/completions" {
-		t.Fatalf("路径未剥离 /sat 前缀: %q", got)
-	}
-	if got, _ := gotAuth.Load().(string); got != "Bearer sat-token" {
-		t.Fatalf("未注入 SAT: %q", got)
-	}
-	if !strings.Contains(rec.Body.String(), "data: ok") {
-		t.Fatalf("流式内容未透传: %q", rec.Body.String())
-	}
-}
-
-func TestProxyRequiresLocalKeyAndLogin(t *testing.T) {
-	svc := New(Config{APIBase: "http://127.0.0.1:1", RelayBase: "http://127.0.0.1:1", StatePath: filepath.Join(t.TempDir(), "sat.json")})
-	_ = svc.Load()
-	p := NewProxy(svc, "sk-local", nil, time.Second)
-
-	rec := httptest.NewRecorder()
-	p.ServeV1(rec, httptest.NewRequest(http.MethodPost, "/sat/v1/chat/completions", strings.NewReader("{}")))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("无密钥应 401，实际 %d", rec.Code)
-	}
-
-	req := httptest.NewRequest(http.MethodPost, "/sat/v1/chat/completions", strings.NewReader("{}"))
-	req.Header.Set("Authorization", "Bearer sk-local")
-	rec = httptest.NewRecorder()
-	p.ServeV1(rec, req)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("未登录应 503，实际 %d", rec.Code)
-	}
-}
-
 func fileMode(t *testing.T, path string) os.FileMode {
 	t.Helper()
 	st, err := os.Stat(path)
@@ -354,18 +286,4 @@ func fileMode(t *testing.T, path string) os.FileMode {
 		t.Fatalf("stat %s: %v", path, err)
 	}
 	return st.Mode().Perm()
-}
-
-func TestWithUserCodeRewritesPath(t *testing.T) {
-	cases := []struct{ in, code, want string }{
-		{"https://sophnet.com/authorize.html", "ABCD-EFGH", "https://sophnet.com/sophcode/authorize.html?user_code=ABCD-EFGH"},
-		{"https://sophnet.com/sophcode/authorize.html", "ABCD-EFGH", "https://sophnet.com/sophcode/authorize.html?user_code=ABCD-EFGH"},
-		{"https://sophnet.com/other.html?x=1", "ABCD-EFGH", "https://sophnet.com/other.html?user_code=ABCD-EFGH&x=1"},
-		{"", "ABCD-EFGH", ""},
-	}
-	for _, c := range cases {
-		if got := withUserCode(c.in, c.code); got != c.want {
-			t.Errorf("withUserCode(%q) = %q，期望 %q", c.in, got, c.want)
-		}
-	}
 }

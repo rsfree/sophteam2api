@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/rsfree/sophteam2api/internal/code"
+	"github.com/rsfree/sophteam2api/internal/codepool"
+	"github.com/rsfree/sophteam2api/internal/errstats"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 )
 
@@ -28,6 +30,7 @@ func (s *Server) registerCode(mux *http.ServeMux, p string) {
 	mux.HandleFunc("POST "+p+"/code/run", s.codeRun)
 	mux.HandleFunc("GET "+p+"/code/status", s.codeStatus)
 	mux.HandleFunc("GET "+p+"/code/models", s.codeModels)
+	mux.HandleFunc("GET "+p+"/code/error_stats", s.codeErrorStats)
 }
 
 func (s *Server) codeGuard(w http.ResponseWriter, r *http.Request) bool {
@@ -46,10 +49,11 @@ func (s *Server) codeStatus(w http.ResponseWriter, r *http.Request) {
 	if !s.codeGuard(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"code": s.Code.Status(),
-		"sat":  s.SAT.Status(),
-	})
+	out := map[string]any{"code": s.Code.Status()}
+	if s.SAT != nil {
+		out["sat"] = s.SAT.Status()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) codeModels(w http.ResponseWriter, r *http.Request) {
@@ -76,17 +80,28 @@ func (s *Server) codeRun(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	rec := reqlog.Entry{At: start, Channel: reqlog.ChannelCode, Path: r.URL.Path, Model: req.Model, Status: http.StatusOK, Stream: true}
+	// 选号槽：Stream 取 SAT 时轮询选中账号并 pin 住，收尾写入请求日志。
+	streamCtx, pickSlot := codepool.WithPickSlot(r.Context())
 	defer func() {
+		if ref := pickSlot.Get(); ref.ID != "" {
+			rec.AccountID, rec.AccountLabel = ref.ID, ref.Label
+		}
 		if s.ReqLog == nil {
 			return
 		}
 		rec.LatencyMS = time.Since(start).Milliseconds()
 		s.ReqLog.Add(rec)
 	}()
-	events, errs, err := s.Code.Stream(r.Context(), req)
+	events, errs, err := s.Code.Stream(streamCtx, req)
 	if err != nil {
 		rec.Status = http.StatusBadRequest
 		rec.Error = err.Error()
+		if s.ErrStats != nil {
+			if src, kind, msg := classifyCodeErr(err); src != "" {
+				s.ErrStats.Record(errstats.Event{Source: src, Kind: kind, Model: req.Model, Message: msg})
+			}
+			s.ErrStats.RecordClient(errstats.ClientEvent{Status: http.StatusBadRequest, Form: errstats.FormHTTP, Model: req.Model, Message: err.Error()})
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

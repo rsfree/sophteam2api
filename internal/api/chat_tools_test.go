@@ -471,7 +471,7 @@ func TestPrepareToolTurnReturnsBackfillWithoutPrompt(t *testing.T) {
 func TestEngineUnavailableMapsTo503(t *testing.T) {
 	for _, msg := range []string{"引擎不可用: stat failed", "未配置引擎路径"} {
 		rec := httptest.NewRecorder()
-		(&Server{}).chatMapEngineError(rec, errors.New(msg))
+		(&Server{}).chatMapEngineError(rec, httptest.NewRequest("POST", "/", nil), "m", errors.New(msg))
 		if rec.Code != 503 {
 			t.Fatalf("%q 应映射 503，实际 %d", msg, rec.Code)
 		}

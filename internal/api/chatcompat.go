@@ -268,7 +268,6 @@ func writePublicError(w http.ResponseWriter, status int, typ, code, message stri
 // RegisterChatCompat 挂载 OpenAI 兼容前门。
 func RegisterChatCompat(mux *http.ServeMux, s *Server) {
 	mux.HandleFunc("POST /code/v1/chat/completions", s.chatCompletions)
-	mux.HandleFunc("POST /chat/completions", s.chatCompletions)
 	mux.HandleFunc("GET /code/v1/models", s.chatModels)
 	mux.HandleFunc("GET /code/v1/policy", s.chatPolicyInfo)
 }
@@ -379,11 +378,17 @@ func (c *creditTap) wrap(in <-chan []byte) <-chan []byte {
 	return out
 }
 
+// errBodyCaptureLimit 是 statusWriter 捕获 HTTP 错误响应体的上限：只在错误分布
+// 解析 error 信封（固定四键）时用，不落盘、不展示正文之外的内容。
+const errBodyCaptureLimit = 8 << 10
+
 // statusWriter 记录实际写出的状态码，供请求日志落账；同时透传 Flusher（流式路径依赖它）。
+// 状态码 ≥400 时顺带捕获（≤8KB）响应体，供错误分布解析「客户端可见错误」。
 type statusWriter struct {
 	http.ResponseWriter
 	status    int
 	streamErr bool
+	errBody   []byte
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -396,6 +401,10 @@ func (w *statusWriter) WriteHeader(code int) {
 func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
+	}
+	if w.status >= http.StatusBadRequest && len(w.errBody) < errBodyCaptureLimit {
+		n := min(len(b), errBodyCaptureLimit-len(w.errBody))
+		w.errBody = append(w.errBody, b[:n]...)
 	}
 	n, err := w.ResponseWriter.Write(b)
 	if err != nil {
@@ -417,10 +426,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	sw := &statusWriter{ResponseWriter: w}
 	w = sw
+	// 错误追踪槽：本请求最近一次失败尝试的上游原始形态（客户端可见错误附带这一列）。
+	r, _ = withCodeErrTrace(r)
 	rec := reqlog.Entry{At: start, Channel: reqlog.ChannelCode, Path: r.URL.Path}
+	var ts *toolSession
+	var turn *chatSessionTurn
 	defer func() {
 		// 未授权请求不算一次「调用」，与 /v1 口径一致不入账。
-		if s.ReqLog == nil || sw.status == 0 || sw.status == http.StatusUnauthorized {
+		if sw.status == 0 || sw.status == http.StatusUnauthorized {
 			return
 		}
 		rec.Status = sw.status
@@ -428,10 +441,26 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rec.Status, rec.Error = http.StatusBadGateway, "stream_interrupted"
 		}
 		rec.LatencyMS = time.Since(start).Milliseconds()
+		// Code 池错误分布：客户端可见错误（HTTP 错误体，固定四键信封）。
+		var errCode string
+		if s.ErrStats != nil && rec.Status >= http.StatusBadRequest {
+			errCode = s.recordClientHTTP(r, sw, rec.Model)
+		}
 		if rec.Status >= 400 && rec.Error == "" {
 			rec.Error = fmt.Sprintf("http %d", rec.Status)
+			if errCode != "" {
+				rec.Error += " · " + errCode
+			}
 		}
-		s.ReqLog.Add(rec)
+		// 本轮请求实际绑定的 Code 池账号（会话选号槽）。
+		if rec.AccountID == "" && turn != nil {
+			if ref := chatTurnAccount(turn); ref.ID != "" {
+				rec.AccountID, rec.AccountLabel = ref.ID, ref.Label
+			}
+		}
+		if s.ReqLog != nil {
+			s.ReqLog.Add(rec)
+		}
 	}()
 	if !s.authorizedCode(r) {
 		writePublicError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", msgAuth)
@@ -468,7 +497,6 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner := sha256.Sum256([]byte(callerToken(r)))
-	var ts *toolSession
 	if len(backfill) > 0 {
 		ts = toolsPool.lockBatch(backfill, owner)
 		if ts == nil {
@@ -476,6 +504,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer ts.mu.Unlock()
+		setRecAccount(&rec, ts.sess)
 	}
 
 	workdir, ok := s.chatWorkDir(r, ts)
@@ -572,10 +601,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		base := runReq
 		sess, err := s.Code.RunSession(context.Background(), runReq)
 		if err != nil {
-			s.chatMapEngineError(w, err)
+			s.chatMapEngineError(w, r, displayModel, err)
 			return
 		}
 		ts = &toolSession{sess: sess, owner: owner, alias: model, display: displayModel, workdir: workdir, base: base}
+		setRecAccount(&rec, sess)
 		ts.mu.Lock()
 		defer ts.mu.Unlock()
 		s.driveToolSession(w, r, req, ts, &rec)
@@ -589,12 +619,12 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	chatHashes := chatSessionHashes(owner, model, workdir, runReq, req.Messages)
 	cs, events, errs, err := s.openChatSession(r.Context(), chatPool, owner, model, workdir, runReq, req.Messages, chatHashes)
 	if err != nil {
-		s.chatMapEngineError(w, err)
+		s.chatMapEngineError(w, r, displayModel, err)
 		return
 	}
-	turn := &chatSessionTurn{cs: cs, hashes: chatHashes, req: runReq}
+	turn = &chatSessionTurn{cs: cs, hashes: chatHashes, req: runReq}
 	if hasThinkingParams(runReq) {
-		events, errs = s.sessionThinkingFallback(r.Context(), chatPool, owner, model, workdir, req.Messages, turn, events, errs)
+		events, errs = s.sessionThinkingFallback(r.Context(), r, chatPool, owner, model, workdir, displayModel, req.Messages, turn, events, errs)
 	}
 	var csRawCredits float64
 	var csReply string
@@ -627,13 +657,16 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		out.Engine.Credits = cur.creditDelta(csRawCredits)
 	}
 	out.Engine.record(&rec)
+	if out.Failure != nil {
+		s.noteCodeAttempt(r, displayModel, engineEventToErrEvent(*out.Failure, displayModel))
+	}
 	if err != nil {
-		s.chatMapEngineError(w, err)
+		s.chatMapEngineError(w, r, displayModel, err)
 		return
 	}
 	if out.NoiseUnusable && len(out.ToolCalls) == 0 {
 		log.Printf("[chat] model=%s minimax_noise_dropped", displayModel)
-		s.chatMapEngineError(w, errNoise)
+		s.chatMapEngineError(w, r, displayModel, errNoise)
 		return
 	}
 	limits := parseOutputLimits(&req)
@@ -699,6 +732,8 @@ type completionResult struct {
 	ToolCalls   []toolCall
 	ToolResults []toolResult
 	Engine      engineMeta
+	// Failure 是错误终态的原始事实（error_code / errors[]），供错误分布记录。
+	Failure *engineEventCompact
 	// NoiseUnusable 表示整段正文是 MiniMax 工具调用泄漏、清洗后无可用内容。
 	NoiseUnusable bool
 }
@@ -798,6 +833,9 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 			return true
 		}
 		errorSent = true
+		if pe, ok := v.(publicError); ok {
+			s.recordClientSSE(r, displayModel, pe)
+		}
 		return send(v)
 	}
 	sendUpstreamError := func() bool {
@@ -848,8 +886,11 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 		case line, ok := <-events:
 			if !ok {
 				err := <-errs
-				if !finished && (!pushText("", true) || !sendUpstreamError()) {
-					return
+				if !finished {
+					s.noteStreamEnd(r, displayModel, err)
+					if !pushText("", true) || !sendUpstreamError() {
+						return
+					}
 				}
 				complete = sendDone() && !errorSent && err == nil
 				return
@@ -916,6 +957,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 					}
 				case "refused":
 					meta = ev.meta()
+					s.noteCodeAttempt(r, displayModel, engineEventToErrEvent(ev, displayModel))
 					if !pushText("", true) || !sendError(publicError{Error: publicErrorBody{
 						Message: msgFilter, Type: "invalid_request_error", Param: nil, Code: "content_filter",
 					}}) {
@@ -928,6 +970,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 				case "error":
 					finished = true
 					meta = ev.meta()
+					s.noteCodeAttempt(r, displayModel, engineEventToErrEvent(ev, displayModel))
 					if !pushText("", true) || !sendUpstreamError() {
 						return
 					}
@@ -939,6 +982,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, displayModel
 					}
 					if hadNoise && sent == 0 && toolIdx == 0 {
 						log.Printf("[chat] model=%s minimax_noise_dropped stream", displayModel)
+						s.noteCodeAttempt(r, displayModel, noiseErrEvent(displayModel))
 						if !sendUpstreamError() {
 							return
 						}
@@ -993,9 +1037,13 @@ func collectCompletion(events <-chan []byte, errs <-chan error) (out completionR
 				})
 			case "refused":
 				out.Engine = ev.meta()
+				evc := ev
+				out.Failure = &evc
 				return out, errRefused
 			case "error":
 				out.Engine = ev.meta()
+				evc := ev
+				out.Failure = &evc
 				return out, errEngine
 			case "result":
 				finished = true
@@ -1022,7 +1070,10 @@ var (
 	errNoise       = fmt.Errorf("upstream tool-call noise")
 )
 
-func (s *Server) chatMapEngineError(w http.ResponseWriter, err error) {
+func (s *Server) chatMapEngineError(w http.ResponseWriter, r *http.Request, model string, err error) {
+	if s != nil {
+		s.noteCodeFailure(r, model, err)
+	}
 	switch {
 	case err == nil:
 		writePublicError(w, http.StatusBadGateway, "api_error", "upstream_error", msgUpstream)

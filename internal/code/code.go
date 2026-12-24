@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/codepool"
 	"github.com/rsfree/sophteam2api/internal/mcp"
 )
 
@@ -133,8 +134,11 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
+	// 选号槽随请求/会话存活：Stream 第一次取 SAT 时轮询选中账号，之后同一请求的
+	// fetch_service_account_token 续签沿用它（调用方也可传入自己的槽读取选中结果）。
+	pickCtx, _ := codepool.EnsurePickSlot(timeoutCtx)
 
-	if _, _, err := r.cfg.SAT.SATExpiring(timeoutCtx); err != nil {
+	if _, _, err := r.cfg.SAT.SATExpiring(pickCtx); err != nil {
 		cancel()
 		return nil, nil, fmt.Errorf("签发 SAT 失败: %w", err)
 	}
@@ -183,7 +187,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 		}
 	}
 
-	cmd := exec.CommandContext(timeoutCtx, r.cfg.EnginePath, args...)
+	cmd := exec.CommandContext(pickCtx, r.cfg.EnginePath, args...)
 	cmd.Dir = workDir
 	cmd.Env = engineEnv(payloadPath, os.Environ())
 
@@ -287,7 +291,7 @@ func (r *Runner) Stream(ctx context.Context, req Request) (<-chan []byte, <-chan
 		sc.Buffer(make([]byte, 0, 256<<10), 8<<20)
 		for sc.Scan() {
 			line := append([]byte(nil), sc.Bytes()...)
-			if reply, ok := r.answerControl(timeoutCtx, line); ok {
+			if reply, ok := r.answerControl(pickCtx, line); ok {
 				writeStdin(reply)
 				continue
 			}

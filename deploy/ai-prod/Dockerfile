@@ -27,8 +27,7 @@ RUN mkdir -p /app/data && chown -R 10001:10001 /app
 
 ENV TZ=Asia/Shanghai \
     SOPHTEAM_HOST=0.0.0.0 \
-    SOPHTEAM_PORT=8788 \
-    SOPHTEAM_STATE_FILE=/app/data/pool.json
+    SOPHTEAM_PORT=8788
 
 USER 10001:10001
 EXPOSE 8788

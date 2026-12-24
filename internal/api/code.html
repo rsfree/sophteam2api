@@ -36,12 +36,10 @@ font-family:ui-monospace,Menlo,monospace;flex-wrap:wrap}
 .tool .res{color:#9aa4b8;white-space:pre-wrap;word-break:break-all}
 .tool.bad{border-color:var(--bad)}
 .sys{color:var(--dim);font-size:12px;margin:0 0 10px}
-.foot{color:var(--dim);font-size:11px;margin-top:6px}
 .err{color:var(--bad);font-size:12px;margin-top:6px;white-space:pre-wrap}
 footer{border-top:1px solid var(--line);padding:12px 16px}
 .composer{max-width:880px;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
 textarea{flex:1;resize:none;min-height:44px;max-height:180px;line-height:1.5;padding:10px 12px}
-.auth{max-width:880px;margin:0 auto;background:#1b1f27;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 a{color:var(--accent)}
 </style>
 </head>
@@ -113,8 +111,7 @@ async function loadModels(){
     for (const m of d.data){
       const o = document.createElement('option');
       o.value = m.id;
-      o.textContent = m.id + (m._price_factor ? ' · ' + m._price_factor + '×' : '');
-      if (m._blocked_reason) o.textContent += '（超成本上限）';
+      o.textContent = m.id;
       if (m.id === 'auto') o.selected = true;
       sel.append(o);
     }
@@ -129,7 +126,7 @@ async function refresh(){
     const d = await r.json();
     const c = d.code || {};
     if (!c.engine_ready) setState(false,'引擎缺失');
-    else if (!c.logged_in) { setState(false,'未登录'); showAuth(); }
+    else if (!c.logged_in) { setState(false,'未登录（先在面板 /panel/ 的账号池添加 Code 账号）'); }
     else setState(true, '就绪');
     await loadPolicy();
     if (!$('#cwd').disabled && !$('#cwd').value && c.default_workdir) $('#cwd').value = c.default_workdir;
@@ -154,28 +151,6 @@ async function loadPolicy(){
     }
     if (p.permission) cwd.dataset.permission = p.permission;
   }catch(e){}
-}
-
-async function showAuth(){
-  if (document.querySelector('.auth')) return;
-  const box = el('div','auth');
-  box.innerHTML = '<div>尚未授权。点「开始授权」后在浏览器确认，完成即自动登录。</div>';
-  const b = el('button','primary','开始授权'); b.style.marginTop='8px';
-  box.append(b); $('#log').prepend(box);
-  b.onclick = async () => {
-    b.disabled = true;
-    const r = await fetch('/panel/api/sat/device', {method:'POST', headers: authHeader()});
-    const d = await r.json();
-    if (d.error){ box.innerHTML += '<div class="err">'+d.error+'</div>'; b.disabled=false; return; }
-    box.innerHTML = '<div>浏览器打开下面的链接并确认：</div><div style="margin:8px 0"><a target="_blank" href="'+d.verify_url+'">'+d.verify_url+'</a></div>'
-      + '<div class="meta">授权码 <code>'+d.user_code+'</code> · 有效期 '+Math.round(d.expires_in/60)+' 分钟</div>';
-    const t = setInterval(async () => {
-      const p = await fetch('/panel/api/sat/device/poll', {method:'POST', headers:{...authHeader(),'Content-Type':'application/json'}, body: JSON.stringify({device_code:d.device_code})});
-      const j = await p.json();
-      if (j.status === 'authorized'){ clearInterval(t); box.remove(); refresh().then(loadModels); }
-      else if (j.error){ clearInterval(t); box.innerHTML += '<div class="err">'+j.error+'</div>'; }
-    }, 3000);
-  };
 }
 
 function toolChip(name, args){

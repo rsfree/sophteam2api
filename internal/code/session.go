@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/codepool"
 	"github.com/rsfree/sophteam2api/internal/mcp"
 )
 
@@ -45,6 +46,17 @@ type Session struct {
 	outer  map[string]string // MCP JSON-RPC id → control_request 的 request_id
 	closed bool
 	done   chan struct{}
+	// pick 是选号槽：记录本会话绑定的 Code 池账号（创建时轮询选中并 pin 住，
+	// 该账号不可用时换下一个并更新）。请求日志 / 面板据此展示「用了哪个号」。
+	pick *codepool.PickSlot
+}
+
+// Pick 返回本会话的选号槽（供请求日志/面板读取当前绑定账号）；nil 安全。
+func (s *Session) Pick() *codepool.PickSlot {
+	if s == nil {
+		return nil
+	}
+	return s.pick
 }
 
 // RunSession 启动一次带 MCP 工具能力的会话。调用方负责 Close。
@@ -60,7 +72,8 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
-	if _, _, err := r.cfg.SAT.SATExpiring(timeoutCtx); err != nil {
+	pickCtx, pickSlot := codepool.EnsurePickSlot(timeoutCtx)
+	if _, _, err := r.cfg.SAT.SATExpiring(pickCtx); err != nil {
 		cancel()
 		return nil, fmt.Errorf("签发 SAT 失败: %w", err)
 	}
@@ -124,7 +137,7 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 		args = append(args, "--session-id", req.SessionID)
 	}
 
-	cmd := exec.CommandContext(timeoutCtx, r.cfg.EnginePath, args...)
+	cmd := exec.CommandContext(pickCtx, r.cfg.EnginePath, args...)
 	cmd.Dir = workDir
 	cmd.Env = engineEnv(payloadPath, os.Environ())
 
@@ -154,13 +167,14 @@ func (r *Runner) RunSession(ctx context.Context, req Request) (*Session, error) 
 
 	s := &Session{
 		runner:     r,
-		ctx:        timeoutCtx,
+		ctx:        pickCtx,
 		cancel:     cancel,
 		cmd:        cmd,
 		stdin:      stdin,
 		payloadDir: payloadDir,
 		outer:      map[string]string{},
 		done:       make(chan struct{}),
+		pick:       pickSlot,
 	}
 
 	// 注册工具：即便为空也建 server，避免调用方拿到 nil。

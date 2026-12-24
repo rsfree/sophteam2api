@@ -2,7 +2,7 @@
 #
 # 纪律：
 #   · 端口只绑回环 127.0.0.1:39430 —— ai-prod ufw 放行 39000-40000 整段，
-#     绑 0.0.0.0 等于把"用我的 stkp 密钥调模型"的入口裸到公网。
+#     绑 0.0.0.0 等于把"用池内 Code 账号调模型"的入口裸到公网。
 #   · 公网入口 = nginx + https://sophteam.1task.cn
 #   · 运维面 /admin 在 nginx 层 return 404；管号池走 SSH 隧道：
 #       ssh -L 8788:127.0.0.1:39430 jump → 本地开 http://127.0.0.1:8788/admin
@@ -21,7 +21,6 @@ services:
       # 公网暴露面由宿主的 127.0.0.1:39430 绑定控制，与此处不冲突。
       SOPHTEAM_HOST: "0.0.0.0"
       SOPHTEAM_PORT: "8788"
-      SOPHTEAM_STATE_FILE: /app/data/pool.json
       # qodercli 启动时要建 ~/.qoder；容器是 read_only，只有 tmpfs 可写。
       # 不设会在引擎启动时报 EROFS: read-only file system, mkdir '/home/app/.qoder'。
       HOME: /tmp

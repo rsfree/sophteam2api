@@ -39,6 +39,10 @@ type engineEventCompact struct {
 	// "The model service rejected this request."，实测出现在模型不支持
 	// --thinking disabled 时）。调用方据此去掉思考参数静默重试。
 	Rejected bool
+	// ErrorCode / Errors 是错误终态（result is_error）的原始错误事实：
+	// 引擎 error_code 与 errors[] 文案，供错误分布记录「上游原始错误」。
+	ErrorCode int
+	Errors    []string
 }
 
 // usageProbe 是 usage / message.usage 的共同形状。
@@ -203,6 +207,8 @@ func parseEngine(line []byte) []engineEventCompact {
 		return []engineEventCompact{{
 			Kind:            kind,
 			Rejected:        rejected,
+			ErrorCode:       probe.ErrorCode,
+			Errors:          probe.Errors,
 			Ratio:           probe.Usage.ContextRatio,
 			Credits:         probe.TotalCredits,
 			DurationMS:      probe.DurationMS,
