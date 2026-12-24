@@ -52,6 +52,8 @@ type config struct {
 	CodePoolKeepAliveLead time.Duration
 	// CodePoolCooldownExhausted 402 quota_exhausted 的冷却时长（默认 6h）
 	CodePoolCooldownExhausted time.Duration
+	// CodePoolCooldownMax 指数退避的冷却上限（默认 24h）
+	CodePoolCooldownMax time.Duration
 	// CodePoolMode / CodePoolBatch 选号调度策略：fill 紧着一个号刷 / rr 窗口内轮询；
 	// batch 为调度窗口大小（前 N 个可用号参与调度）。面板保存过的值优先。
 	CodePoolMode  string
@@ -144,6 +146,7 @@ func main() {
 	}
 	// 402 quota_exhausted 冷却时长（预付余额为 0 的号不是瞬时限流；默认 6h，避免每 10 分钟全池扫一遍）。
 	codePool.SetCooldownExhausted(cfg.CodePoolCooldownExhausted)
+	codePool.SetCooldownMax(cfg.CodePoolCooldownMax)
 	// Code 池后台保活：每 interval 检查一次，access_token 临近过期（≤lead）或已过期才用 refresh_token 续期。
 	if cfg.CodePoolKeepAlive > 0 {
 		codePool.StartKeepAlive(context.Background(), cfg.CodePoolKeepAlive, cfg.CodePoolKeepAliveLead)
@@ -248,6 +251,7 @@ func loadConfig() config {
 		CodePoolKeepAlive:         envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE", 30*time.Minute),
 		CodePoolKeepAliveLead:     envDuration("SOPHTEAM_CODEPOOL_KEEPALIVE_LEAD", 15*time.Minute),
 		CodePoolCooldownExhausted: envDuration("SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED", 6*time.Hour),
+		CodePoolCooldownMax:       envDuration("SOPHTEAM_CODEPOOL_COOLDOWN_MAX", 24*time.Hour),
 		CodePoolMode:              envOr("SOPHTEAM_CODEPOOL_MODE", codepool.ScheduleFill),
 		CodePoolBatch:             envInt("SOPHTEAM_CODEPOOL_BATCH", 1),
 

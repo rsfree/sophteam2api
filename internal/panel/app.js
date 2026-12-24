@@ -406,9 +406,10 @@ function syncScheduleUi(sch) {
   if (document.activeElement !== sel) sel.value = mode;
   if (document.activeElement !== inp) inp.value = batch;
   if (hint) {
-    hint.textContent = mode === 'rr'
+    hint.textContent = (mode === 'rr'
       ? '轮询：只在前 ' + batch + ' 个可用号里轮转'
-      : (batch > 1 ? '紧着刷：只打第 1 个可用号（批次 ' + batch + ' 下其余号仅保留既有会话）' : '紧着刷：第 1 个号 402 冷却后自动换下一个');
+      : (batch > 1 ? '紧着刷：只打第 1 个可用号（批次 ' + batch + ' 下其余号仅保留既有会话）' : '紧着刷：第 1 个号 402 冷却后自动换下一个'))
+      + ' · 干净号优先（连败号排后）';
   }
 }
 
@@ -435,7 +436,9 @@ function renderCodePoolRows() {
       <div class="id">${esc(a.id)}</div></td>
     <td>${a.logged_in ? '<span class="tag ok">已登录</span>' : '<span class="tag bad">未登录</span>'}</td>
     <td>${a.has_lease ? '<span class="tag ok">有</span>' : '<span class="tag mute">无</span>'}</td>
-    <td>${!a.enabled ? '<span class="tag mute">已禁用</span>' : (a.cooling ? '<span class="tag warn">冷却至 ' + esc(fmtTime(a.cooldown_until)) + '</span>' : '<span class="tag ok">可用</span>')}</td>
+    <td>${!a.enabled ? '<span class="tag mute">已禁用</span>' : (a.cooling
+      ? '<span class="tag warn" title="' + esc('连败 ' + (a.fail_streak || 1) + ' 次，上次错误：' + (a.last_error || '') + '（退避随连败次数指数增长，成功一次即清零）') + '">冷却至 ' + esc(fmtTime(a.cooldown_until)) + (a.fail_streak > 1 ? ' · 连败 ' + a.fail_streak : '') + '</span>'
+      : '<span class="tag ok" title="' + esc((a.fail_streak ? '曾连败 ' + a.fail_streak + ' 次，当前未冷却（连败号会排在干净号之后）' : '可用（干净号，调度优先）')) + '">可用</span>')}</td>
     <td style="font-size:12px">${quotaCell(a)}</td>
     <td style="font-size:12px">${prepaidCell(a)}</td>
     <td style="font-size:12px">${usageCell(a)}</td>

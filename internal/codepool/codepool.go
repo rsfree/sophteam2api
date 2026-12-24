@@ -17,8 +17,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -46,10 +48,16 @@ type Account struct {
 	Errors        int64
 	CooldownUntil time.Time
 	LastError     string
+	// FailStreak 连续取 SAT 失败次数（成功即清零）。调度用它排序：0 = 干净号
+	// （从未失败或已恢复）排最前，连败号（冷却到期后的死号）排到干净号之后，
+	// 避免死号一过冷却就插队到窗口最前被反复探测。同时用作指数退避的指数。
+	FailStreak int
 
 	svc Provider
 	// 仅非主账号持久化到索引
 	stateFile string
+	// okSavedAt 最近一次把 last_ok_at 落盘的时间（成功路径限流落盘，避免每个请求写索引）
+	okSavedAt time.Time
 	quota     Quota
 	quotaMu   sync.RWMutex
 }
@@ -96,10 +104,13 @@ type Pool struct {
 	// 反复重试必然继续 402。若冷却很短，轮询会在每次到期后把全池死号挨个试一遍
 	// （实测 102 个死号 ×0.3s ≈ 30s，首个请求/目录握手被拖到超时）。
 	cooldownExhausted time.Duration
-	// schedMode / schedBatch：选号调度。schedBatch 是调度窗口大小——只有池内顺序
+	// cooldownMax 指数退避的冷却上限（默认 24h）。
+	cooldownMax time.Duration
+	// schedMode / schedBatch：选号调度。schedBatch 是调度窗口大小——只有排序后
 	// 最靠前的 schedBatch 个可用账号参与调度（「开启」），其余账号休眠不接流量；
 	// 窗口内的号被耗尽（402 冷却）后，后面的号自动补进窗口。
-	// fill 模式下窗口内只打第 1 个（batch 无实际影响）；rr 模式下窗口内轮询。
+	// 排序见 rankLess（连败次数升序 → 池内顺序）。
+	// fill 模式下窗口内只打第 1 个；rr 模式下窗口内轮询。
 	schedMode  string
 	schedBatch int
 }
@@ -107,6 +118,17 @@ type Pool struct {
 // defaultCooldownExhausted 是 402 quota_exhausted 的默认冷却时长（可用
 // SetCooldownExhausted / SOPHTEAM_CODEPOOL_COOLDOWN_EXHAUSTED 覆盖）。
 const defaultCooldownExhausted = 6 * time.Hour
+
+// defaultCooldownMax 是指数退避的冷却上限（SOPHTEAM_CODEPOOL_COOLDOWN_MAX）。
+const defaultCooldownMax = 24 * time.Hour
+
+// 401 与其它错误的退避基数 / 上限。
+const (
+	cooldownBase401   = 60 * time.Second
+	cooldownMax401    = 15 * time.Minute
+	cooldownBaseOther = 30 * time.Second
+	cooldownMaxOther  = 10 * time.Minute
+)
 
 // Event Code 池动态（选号 / 成功 / 失败冷却 / 启停 / 增删），环形保留最近 200 条。
 type Event struct {
@@ -163,6 +185,7 @@ type View struct {
 	CooldownUntil string `json:"cooldown_until,omitempty"`
 	Cooling       bool   `json:"cooling"`
 	LastError     string `json:"last_error,omitempty"`
+	FailStreak    int    `json:"fail_streak,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	// InWindow 当前是否在调度窗口内（= 参与选号；窗口大小见 Schedule 的 batch）。
 	InWindow bool `json:"in_window,omitempty"`
@@ -195,6 +218,10 @@ type indexEntry struct {
 	// 已坐实 402 的死号挨个试一遍（冷却到期时间仍按墙钟判断）。
 	CooldownUntil string `json:"cooldown_until,omitempty"`
 	LastError     string `json:"last_error,omitempty"`
+	// FailStreak 连败次数（指数退避 + 调度排序，见 Account.FailStreak）。
+	FailStreak int `json:"fail_streak,omitempty"`
+	// LastOKAt 最近一次取 SAT 成功时间（重启后恢复「最近使用」列）。
+	LastOKAt string `json:"last_ok_at,omitempty"`
 }
 
 type indexDoc struct {
@@ -243,6 +270,55 @@ func (p *Pool) exhaustedCooldown() time.Duration {
 		return p.cooldownExhausted
 	}
 	return defaultCooldownExhausted
+}
+
+// SetCooldownMax 设置指数退避的冷却上限（<=0 时用默认 24h）。
+func (p *Pool) SetCooldownMax(d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if d <= 0 {
+		d = defaultCooldownMax
+	}
+	p.cooldownMax = d
+}
+
+func (p *Pool) cooldownCeiling() time.Duration {
+	if p.cooldownMax > 0 {
+		return p.cooldownMax
+	}
+	return defaultCooldownMax
+}
+
+// satBackoff 计算一次失败的冷却时长与分类：base * 2^(streak-1)，封顶 cap；
+// 再加 ±10% 抖动（避免同一批号同一时刻冷却到期、一起涌进窗口被同时探测）。
+// streak 为连败次数（本次失败之前已连续失败的次数 + 1）。
+func (p *Pool) satBackoff(err error, streak int) (d time.Duration, reason string) {
+	msg := strings.ToLower(err.Error())
+	var base, capD time.Duration
+	switch {
+	case strings.Contains(msg, "quota_exhausted") || strings.Contains(msg, "402"):
+		base, capD = p.exhaustedCooldown(), p.cooldownCeiling()
+		reason = "402 配额/额度耗尽（预付余额为 0，充值/赠金到账后点「清冷却」）"
+	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
+		base, capD = cooldownBase401, cooldownMax401
+		reason = "401 未授权"
+	default:
+		base, capD = cooldownBaseOther, cooldownMaxOther
+		reason = "默认"
+	}
+	if streak < 1 {
+		streak = 1
+	}
+	d = base
+	for i := 1; i < streak && d < capD; i++ {
+		d *= 2
+	}
+	if d > capD {
+		d = capD
+	}
+	// ±10% 抖动；streak=1 也抖，避免批量号同时进冷却同时到期。
+	d = time.Duration(float64(d) * (0.9 + 0.2*mrand.Float64()))
+	return d, reason
 }
 
 func normalizeScheduleMode(m string) string {
@@ -313,25 +389,35 @@ func (p *Pool) SetSchedule(mode string, batch int) error {
 	return nil
 }
 
-// schedWindowLocked 返回当前参与调度的账号窗口：按池内顺序取前 schedBatch 个可用账号
-// （跳过 tried）。窗口外的账号处于休眠——不接新流量，也不参与轮询。
+// schedWindowLocked 返回当前参与调度的账号窗口：可用账号（跳过 tried）按
+// rankLess 排序后取前 schedBatch 个。窗口外的账号处于休眠——不接新流量，也不轮询。
+//
+// 排序（rankLess）：连败次数升序 → 池内顺序。干净号（连败 0，含刚成功过的）永远排在
+// 连败号（冷却到期后的死号）前面：死号一过冷却不会插队到窗口最前被集体探测，
+// 只有干净号都用尽后才会轮到它们（每 6h/12h/24h 退避到期探一次）。
 // 调用方需持有 p.mu。
 func (p *Pool) schedWindowLocked(now time.Time, tried map[string]bool) []*Account {
 	batch := p.schedBatch
 	if batch < 1 {
 		batch = 1
 	}
-	out := make([]*Account, 0, batch)
+	cands := make([]*Account, 0, len(p.accounts))
 	for _, a := range p.accounts {
-		if len(out) >= batch {
-			break
-		}
 		if tried[a.ID] || !a.usableLocked(now) {
 			continue
 		}
-		out = append(out, a)
+		cands = append(cands, a)
 	}
-	return out
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].FailStreak != cands[j].FailStreak {
+			return cands[i].FailStreak < cands[j].FailStreak
+		}
+		return false // 同连败次数保持池内顺序（SliceStable）
+	})
+	if len(cands) > batch {
+		cands = cands[:batch]
+	}
+	return cands
 }
 
 func (p *Pool) indexPath() string { return filepath.Join(p.dir, "code-accounts.json") }
@@ -396,6 +482,13 @@ func (p *Pool) Load() error {
 			}
 		}
 		acct.LastError = e.LastError
+		acct.FailStreak = e.FailStreak
+		if e.LastOKAt != "" {
+			if t, err := time.Parse(time.RFC3339, e.LastOKAt); err == nil {
+				acct.LastUsedAt = t
+				acct.okSavedAt = t
+			}
+		}
 		p.accounts = append(p.accounts, acct)
 	}
 	// 面板保存过的调度策略覆盖启动 env 默认值。
@@ -428,10 +521,15 @@ func (p *Pool) saveLocked() error {
 		if !a.CooldownUntil.IsZero() && a.CooldownUntil.After(time.Now()) {
 			cd = a.CooldownUntil.Format(time.RFC3339)
 		}
+		okAt := ""
+		if !a.LastUsedAt.IsZero() {
+			okAt = a.LastUsedAt.Format(time.RFC3339)
+		}
 		doc.Accounts = append(doc.Accounts, indexEntry{
 			ID: a.ID, Label: a.Label, Enabled: a.Enabled,
 			CreatedAt: a.CreatedAt.Format(time.RFC3339), StateFile: a.stateFile, Quota: qp,
 			CooldownUntil: cd, LastError: a.LastError,
+			FailStreak: a.FailStreak, LastOKAt: okAt,
 		})
 	}
 	buf, err := json.MarshalIndent(doc, "", "  ")
@@ -577,7 +675,8 @@ func (p *Pool) ResetCooldown(id string) bool {
 		if a.ID == id {
 			a.CooldownUntil = time.Time{}
 			a.LastError = ""
-			p.record("info", "reset", a, "已清冷却与最近错误")
+			a.FailStreak = 0
+			p.record("info", "reset", a, "已清冷却与最近错误（连败计数归零）")
 			_ = p.saveLocked()
 			return true
 		}
@@ -592,13 +691,14 @@ func (p *Pool) ResetAllCooldowns() int {
 	defer p.mu.Unlock()
 	n := 0
 	for _, a := range p.accounts {
-		if !a.CooldownUntil.IsZero() || a.LastError != "" {
+		if !a.CooldownUntil.IsZero() || a.LastError != "" || a.FailStreak != 0 {
 			n++
 		}
 		a.CooldownUntil = time.Time{}
 		a.LastError = ""
+		a.FailStreak = 0
 	}
-	p.record("info", "reset", nil, fmt.Sprintf("已清全部冷却与最近错误（%d 个账号）", n))
+	p.record("info", "reset", nil, fmt.Sprintf("已清全部冷却与最近错误、连败计数归零（%d 个账号）", n))
 	_ = p.saveLocked()
 	return n
 }
@@ -632,7 +732,8 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 	v := View{
 		ID: a.ID, Label: a.Label, Enabled: a.Enabled, Primary: a.Primary,
 		Requests: a.Requests, Errors: a.Errors, LastError: a.LastError,
-		Cooling: now.Before(a.CooldownUntil),
+		FailStreak: a.FailStreak,
+		Cooling:    now.Before(a.CooldownUntil),
 	}
 	if !a.CreatedAt.IsZero() {
 		v.CreatedAt = a.CreatedAt.Format(time.RFC3339)
@@ -830,11 +931,15 @@ func (p *Pool) markResult(a *Account, err error) {
 	if err == nil {
 		a.Requests++
 		a.LastUsedAt = time.Now()
-		// 只有之前带错误 / 冷却时才需要落盘（清掉上次失败痕迹）；纯成功不必每次写索引。
-		cleared := a.LastError != "" || !a.CooldownUntil.IsZero()
+		// 成功即清零连败：账号恢复「干净」，调度排序回到最前。
+		// 只有之前带错误 / 冷却 / 连败时才需要落盘；纯成功不必每次写索引。
+		cleared := a.LastError != "" || !a.CooldownUntil.IsZero() || a.FailStreak != 0
 		a.LastError = ""
 		a.CooldownUntil = time.Time{}
-		if cleared {
+		a.FailStreak = 0
+		now := time.Now()
+		if cleared || a.okSavedAt.IsZero() || now.Sub(a.okSavedAt) >= 30*time.Second {
+			a.okSavedAt = now
 			_ = p.saveLocked()
 		}
 		p.record("info", "ok", a, fmt.Sprintf("取 SAT 成功（累计 %d 次）", a.Requests))
@@ -842,21 +947,21 @@ func (p *Pool) markResult(a *Account, err error) {
 	}
 	a.Errors++
 	a.LastError = err.Error()
-	msg := strings.ToLower(err.Error())
-	reason := "默认"
-	switch {
-	case strings.Contains(msg, "quota_exhausted") || strings.Contains(msg, "402"):
-		a.CooldownUntil = time.Now().Add(p.exhaustedCooldown())
-		reason = "402 配额/额度耗尽（预付余额为 0，冷却较久；充值/赠金到账后点「清冷却」）"
-	case strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized"):
-		a.CooldownUntil = time.Now().Add(60 * time.Second)
-		reason = "401 未授权"
-	default:
-		a.CooldownUntil = time.Now().Add(30 * time.Second)
+	now := time.Now()
+	if now.Before(a.CooldownUntil) {
+		// 并发请求同时撞上同一个坏号：已被前一个请求冷却。不重复累加连败
+		// （否则一次并发失败会把退避指数抬高），沿用既有冷却即可。
+		p.record("warn", "fail", a, fmt.Sprintf("取 SAT 失败（账号已在冷却中，不重复退避）：%v", err))
+		return
 	}
+	a.FailStreak++
+	d, reason := p.satBackoff(err, a.FailStreak)
+	a.CooldownUntil = now.Add(d)
 	_ = p.saveLocked()
-	p.record("error", "fail", a, fmt.Sprintf("取 SAT 失败（%s），冷却至 %s：%v", reason, a.CooldownUntil.Format("15:04:05"), err))
-	p.logf("[codepool] 账号 %s(%s) 失败，冷却至 %s: %v", a.Label, a.ID, a.CooldownUntil.Format("15:04:05"), err)
+	p.record("error", "fail", a, fmt.Sprintf("取 SAT 失败（%s · 连败 %d → 冷却 %s），冷却至 %s：%v",
+		reason, a.FailStreak, d.Round(time.Second), a.CooldownUntil.Format("15:04:05"), err))
+	p.logf("[codepool] 账号 %s(%s) 失败（连败 %d，冷却 %s），冷却至 %s: %v",
+		a.Label, a.ID, a.FailStreak, d.Round(time.Second), a.CooldownUntil.Format("15:04:05"), err)
 }
 
 // SAT 从池里取 SAT；失败自动换下一个账号。
@@ -915,7 +1020,11 @@ func (p *Pool) SATExpiring(ctx context.Context) (string, int64, error) {
 			}
 		}
 		if cand != nil {
-			p.record("info", "pick", cand, "选中该账号取 SAT")
+			msg := "选中该账号取 SAT"
+			if cand.FailStreak > 0 {
+				msg = fmt.Sprintf("选中该账号取 SAT（连败 %d，探活）", cand.FailStreak)
+			}
+			p.record("info", "pick", cand, msg)
 		}
 		p.mu.Unlock()
 		if cand == nil {

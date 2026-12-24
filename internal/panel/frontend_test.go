@@ -75,6 +75,8 @@ func TestPanelScriptWiring(t *testing.T) {
 		// 调度策略控件：同步 / 保存（PATCH /code/schedule）+ 窗口内账号「调度中」标签
 		"function syncScheduleUi(", "async function saveSchedule(", "api('/code/schedule'", "--",
 		"method: 'PATCH'", "调度中", "in_window", "cpMode", "cpBatch", "cpSchedHint",
+		// 连败/退避展示（冷却标签带「连败 N」+ title 说明）
+		"fail_streak", "连败 ", "退避随连败次数指数增长",
 		"e.account_label", "loadErrorStats();", "loadCodePool()",
 		"accounts: {", "errors:   {", "ttl: '错误分布'",
 		// 模型视图：加载 / 渲染 / 筛选排序 / 实测统计 / 点击复制
