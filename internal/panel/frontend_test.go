@@ -83,9 +83,11 @@ func TestPanelScriptWiring(t *testing.T) {
 		// 调度策略控件：同步 / 保存（PATCH /code/schedule）+ 窗口内账号「调度中」标签
 		"function syncScheduleUi(", "async function saveSchedule(", "api('/code/schedule'", "--",
 		"method: 'PATCH'", "调度中", "in_window", "cpMode", "cpBatch", "cpSchedHint",
-		// SophTeam Agent 通道（/agent/v1）
+		// SophTeam Agent 通道（/agent/v1）；服务端暂停（SOPHTEAM_AGENT_ENABLED=false）时
+		// healthz.agent.paused 会隐藏入口与视图，直接访问 #agent 回落账号池。
 		"async function loadAgent(", "function renderAgent(", "function openAgentAdd(", "agentAccountAction(",
 		"api('/agent/accounts'", "data-agact",
+		"function applyAgentPaused(", "h.agent && h.agent.paused", "if (v === 'agent' && agentPaused) v = 'accounts'",
 		// 连败/退避展示（冷却标签带「连败 N」+ title 说明）
 		"fail_streak", "连败 ", "退避随连败次数指数增长",
 		"预付余额少的先刷",
@@ -821,5 +823,70 @@ console.log('passed');`
 	cmd.Stdin = strings.NewReader(string(appJS))
 	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "passed" {
 		t.Fatalf("账号表分页/排序失败: %v\n%s", err, out)
+	}
+}
+
+// Agent 通道暂停（healthz.agent.paused）：面板隐藏侧栏入口与视图；
+// 暂停时直接访问 #agent 回落账号池（showView('agent') → accounts）。
+func TestAgentPausedHidesPanelView(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; skipping agent paused view check")
+	}
+	script := `const vm = require('vm'), assert = require('node:assert/strict');
+const src = require('fs').readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('let agentPaused = false;');
+const end = src.indexOf('function showView(v) {');
+if (start < 0 || end < 0) throw new Error('agentPaused block not found');
+const li = { hidden: false }, sec = { hidden: false };
+const document = {
+  querySelector(sel) { return sel === '.nav a[data-view="agent"]' ? { closest: () => li } : null; },
+  getElementById(id) { return id === 'view-agent' ? sec : null; },
+};
+const ctx = { document, $: id => document.getElementById(id) };
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '; globalThis.__ = {applyAgentPaused, setPaused(v){agentPaused=v}, paused(){return agentPaused}};', ctx);
+assert.equal(ctx.__.paused(), false);
+assert.equal(li.hidden, false);
+ctx.__.setPaused(true);
+ctx.__.applyAgentPaused();
+assert.equal(li.hidden, true, 'nav li should be hidden');
+assert.equal(sec.hidden, true, 'view-agent should be hidden');
+// showView：暂停时直接访问 #agent 回落 accounts。
+const s2 = src.indexOf('function showView(v) {');
+const e2 = src.indexOf('let pendingView = null;');
+if (s2 < 0 || e2 < 0) throw new Error('showView block not found');
+const els = { ttl: {}, subMeta: {}, btnAction: {} };
+let loaded = null, replaced = null;
+const ctx2 = {
+  document: { querySelectorAll: () => [] },
+  $: id => els[id] || (els[id] = {}),
+  VIEWS: { accounts: { ttl: '账号池', meta: 'm', action: 'a' }, agent: { ttl: 'Agent 通道', meta: 'm', action: 'a' } },
+  location: { hash: '#agent' },
+  history: { replaceState: (_a, _b, u) => { replaced = u; } },
+  clearTimeout: () => {}, logsTimer: null, cpTimer: null,
+  loadView: v => { loaded = v; },
+  agentPaused: true,
+};
+vm.createContext(ctx2);
+vm.runInContext(src.slice(s2, e2) + '; globalThis.showView = showView;', ctx2);
+ctx2.showView('agent');
+assert.equal(loaded, 'accounts', 'paused #agent should fall back to accounts, got ' + loaded);
+assert.equal(replaced, '#accounts');
+assert.equal(els.ttl.textContent, '账号池');
+console.log('passed');`
+	f, err := os.CreateTemp(t.TempDir(), "agent-paused-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	cmd := exec.Command(node, f.Name(), "app.js")
+	cmd.Dir = "."
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "passed" {
+		t.Fatalf("Agent 暂停隐藏视图测试失败: %v\n%s", err, out)
 	}
 }

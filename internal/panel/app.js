@@ -196,7 +196,20 @@ const VIEWS = {
   keys:     { ttl: 'API 密钥', meta: '下游调用密钥（sk-…）· 调 /code/v1 · 一把 key 用整条 Code 池', action: '新建密钥' },
 };
 
+// agentPaused 服务端暂停 Agent 通道（SOPHTEAM_AGENT_ENABLED=false，healthz.agent.paused）：
+// 隐藏导航与视图；直接访问 #agent 回落账号池。
+let agentPaused = false;
+
+// applyAgentPaused 按暂停状态隐藏 Agent 通道的侧栏入口与整个视图。
+function applyAgentPaused() {
+  const link = document.querySelector('.nav a[data-view="agent"]');
+  if (link) { const li = link.closest('li'); if (li) li.hidden = true; }
+  const sec = $('view-agent');
+  if (sec) sec.hidden = true;
+}
+
 function showView(v) {
+  if (v === 'agent' && agentPaused) v = 'accounts';
   if (!VIEWS[v]) v = 'accounts';
   view = v;
   document.querySelectorAll('.view').forEach(el => { el.hidden = el.id !== 'view-' + v; });
@@ -1431,6 +1444,8 @@ async function boot() {
       const fullVer = h.version || 'v-';
       $('navVer').textContent = String(fullVer).split('-')[0];
       $('navVer').title = fullVer;
+      // Agent 通道被服务端暂停（SOPHTEAM_AGENT_ENABLED=false）：隐藏入口与视图。
+      if (h.agent && h.agent.paused) { agentPaused = true; applyAgentPaused(); }
     }
   } catch (e) { /* 版本信息不是关键路径 */ }
   const v = location.hash.slice(1);

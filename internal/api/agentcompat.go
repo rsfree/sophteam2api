@@ -30,10 +30,18 @@ import (
 // （ADMIN_KEY / 面板 API 密钥 / 开关打开的 LOCAL_KEY）。回复不是流式的：
 // Agent 的回复消息在 run 结束后一次性出现，stream=true 时先发 role 再整段发 content。
 
+// msgAgentPaused Agent 通道已暂停（SOPHTEAM_AGENT_ENABLED=false）时对客户端公开的固定文案。
+const msgAgentPaused = "The agent channel is paused."
+
 // RegisterAgentCompat 挂载 /agent/v1 前门。
 func RegisterAgentCompat(mux *http.ServeMux, s *Server) {
 	mux.HandleFunc("POST /agent/v1/chat/completions", s.agentChatCompletions)
 	mux.HandleFunc("GET /agent/v1/models", s.agentModels)
+}
+
+// agentPaused 写「Agent 通道已暂停」的公开错误体（固定四键，不下发内部原因）。
+func agentPaused(w http.ResponseWriter) {
+	writePublicError(w, http.StatusServiceUnavailable, "server_error", "agent_paused", msgAgentPaused)
 }
 
 // registerAgent 挂载面板的 Agent 账号管理接口（p = 面板 API 前缀）。
@@ -67,7 +75,7 @@ func (s *Server) agentModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Agent == nil {
-		writePublicError(w, http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
+		agentPaused(w)
 		return
 	}
 	models := s.Agent.Models(r.Context())
@@ -110,7 +118,11 @@ func (s *Server) agentChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writePublicError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", msgAuth)
 		return
 	}
-	if s.Agent == nil || !s.Agent.Enabled() {
+	if s.Agent == nil {
+		fail(http.StatusServiceUnavailable, "server_error", "agent_paused", msgAgentPaused)
+		return
+	}
+	if !s.Agent.Enabled() {
 		fail(http.StatusServiceUnavailable, "server_error", "service_unavailable", msgUnavailable)
 		return
 	}
@@ -270,7 +282,7 @@ func (s *Server) agentPoolGuard(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if s.Agent == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Agent 通道未启用"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Agent 通道已暂停（SOPHTEAM_AGENT_ENABLED=false）"})
 		return false
 	}
 	return true

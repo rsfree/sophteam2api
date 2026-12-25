@@ -340,3 +340,59 @@ func TestBuildAgentPrompt(t *testing.T) {
 		t.Errorf("工具调用历史未投影:\n%s", got)
 	}
 }
+
+// Agent 通道暂停（SOPHTEAM_AGENT_ENABLED=false → Server.Agent 为 nil）：
+// /agent/v1/models 与 /agent/v1/chat/completions 都返回 503 + 固定四键错误体
+// （code=agent_paused，不下发内部原因）；面板 Agent 接口 503 并说明已暂停；
+// 鉴权顺序不变（无 key 仍 401，不泄露内部状态）。
+func TestAgentPausedWhenPoolNil(t *testing.T) {
+	s := &Server{AdminKey: "adm", ReqLog: reqlog.New(100)} // Agent 池未加载
+	mux := http.NewServeMux()
+	RegisterAgentCompat(mux, s)
+	s.registerAgent(mux, "/panel/api")
+
+	decode := func(rr *httptest.ResponseRecorder) (code, typ, msg string) {
+		var body struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Param   any    `json:"param"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatalf("响应不是 JSON: %s", rr.Body.String())
+		}
+		return body.Error.Code, body.Error.Type, body.Error.Message
+	}
+
+	// 无 key 仍 401（鉴权先于暂停判断）。
+	if rr := doAgentReq(t, mux, "GET", "/agent/v1/models", "", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("无 key 应 401，得到 %d", rr.Code)
+	}
+	if rr := doAgentReq(t, mux, "POST", "/agent/v1/chat/completions", "", `{}`); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("无 key chat 应 401，得到 %d", rr.Code)
+	}
+
+	rr := doAgentReq(t, mux, "GET", "/agent/v1/models", "adm", "")
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("暂停时 models 应 503，得到 %d: %s", rr.Code, rr.Body.String())
+	}
+	if code, typ, msg := decode(rr); code != "agent_paused" || typ != "server_error" || msg != msgAgentPaused {
+		t.Fatalf("models 暂停错误体不对：code=%q type=%q msg=%q", code, typ, msg)
+	}
+
+	rr = doAgentReq(t, mux, "POST", "/agent/v1/chat/completions", "adm", `{"model":"GLM-5.3","messages":[{"role":"user","content":"hi"}]}`)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("暂停时 chat 应 503，得到 %d: %s", rr.Code, rr.Body.String())
+	}
+	if code, _, _ := decode(rr); code != "agent_paused" {
+		t.Fatalf("chat 暂停错误码 = %q，期望 agent_paused", code)
+	}
+
+	// 面板接口：503 且提示已暂停（不是 404，前端/运维能区分「暂停」与「不存在」）。
+	rr = doAgentReq(t, mux, "GET", "/panel/api/agent/accounts", "adm", "")
+	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), "Agent 通道已暂停") {
+		t.Fatalf("面板 Agent 接口暂停时应 503 已暂停，得到 %d: %s", rr.Code, rr.Body.String())
+	}
+}

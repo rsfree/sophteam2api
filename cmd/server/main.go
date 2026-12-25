@@ -94,6 +94,11 @@ type config struct {
 	AgentBase    string
 	AgentModel   string
 	AgentTimeout time.Duration
+	// AgentEnabled Agent 通道总开关（SOPHTEAM_AGENT_ENABLED，默认 true）。
+	// false = 暂停：不建 Agent 池、不读 agent-accounts.json（不碰里面的 Web 会话 / 不轮换
+	// refreshToken）、/agent/v1 与面板 Agent 接口返回 503 agent_paused、面板隐藏 Agent 通道视图。
+	// 状态文件保持原样，改回 true 重启即恢复（恢复后若账号被禁用需在面板重新启用）。
+	AgentEnabled bool
 
 	// KeysFile 下游 API 密钥（面板「API 密钥」）存储文件；默认 data/keys.json。
 	KeysFile string
@@ -166,19 +171,24 @@ func main() {
 
 	// SophTeam Agent 池（/agent/v1 上游）：账号 = 官网 Web 会话，每个 Agent 是并发工作单元；
 	// 消耗账户信控额度（SOPHTEAM，¥100），与 Code 通道两套账。
-	agentPool := agent.NewPool(cfg.AgentState, agent.Config{
-		TeamBase:     cfg.AgentBase,
-		PlatformBase: cfg.PlatformBase,
-		HTTP:         &http.Client{Timeout: 45 * time.Second},
-		Logf:         log.Printf,
-	})
-	if err := agentPool.Load(); err != nil {
-		log.Printf("[agent] 载入账号状态失败: %v", err)
-	}
-	{
+	// 暂停（SOPHTEAM_AGENT_ENABLED=false）时不建池、不读状态文件：不碰 agent-accounts.json
+	// 里的 Web 会话（不轮换 refreshToken），/agent/v1 与面板 Agent 接口返回 503 agent_paused。
+	var agentPool *agent.Pool
+	if cfg.AgentEnabled {
+		agentPool = agent.NewPool(cfg.AgentState, agent.Config{
+			TeamBase:     cfg.AgentBase,
+			PlatformBase: cfg.PlatformBase,
+			HTTP:         &http.Client{Timeout: 45 * time.Second},
+			Logf:         log.Printf,
+		})
+		if err := agentPool.Load(); err != nil {
+			log.Printf("[agent] 载入账号状态失败: %v", err)
+		}
 		st := agentPool.Stats()
 		log.Printf("[agent] 账号 %d（启用 %d）· Agent %d（空闲 %d）· 状态文件 %s",
 			st["accounts"], st["enabled"], st["agents"], st["idle"], cfg.AgentState)
+	} else {
+		log.Printf("[agent] Agent 通道已暂停（SOPHTEAM_AGENT_ENABLED=false）：不加载账号，/agent/v1 返回 503 agent_paused")
 	}
 
 	// 编码代理：官方 SophCode 引擎 + 服务账号凭证（= Sophcode 页签同一条链路）。
@@ -231,7 +241,7 @@ func main() {
 			"ok":            true,
 			"version":       version,
 			"codepool":      codePool.Stats(),
-			"agent":         agentPool.Stats(),
+			"agent":         agentHealth(agentPool),
 			"chat_sessions": apiSrv.ChatSessionStats(),
 			"reqlog":        reqLog.Stats(),
 			"keys":          keyStore.Stats(),
@@ -260,9 +270,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	agentNote := "Agent 已暂停"
+	if agentPool != nil {
+		agentNote = "Agent 账号 " + strconv.Itoa(agentPool.Stats()["accounts"].(int))
+	}
 	go func() {
-		log.Printf("sophteam2api 监听 http://%s（Code 池账号 %d · Agent 账号 %d）",
-			addr, codePool.Stats()["total"], agentPool.Stats()["accounts"])
+		log.Printf("sophteam2api 监听 http://%s（Code 池账号 %d · %s）",
+			addr, codePool.Stats()["total"], agentNote)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("HTTP 服务退出: %v", err)
 		}
@@ -274,6 +288,15 @@ func main() {
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
 	log.Printf("已退出")
+}
+
+// agentHealth 是 /healthz 的 agent 段：Agent 池已暂停（SOPHTEAM_AGENT_ENABLED=false）时
+// 只回 {"paused": true}（面板据此隐藏 Agent 通道视图），启用时回池统计。
+func agentHealth(p *agent.Pool) map[string]any {
+	if p == nil {
+		return map[string]any{"paused": true}
+	}
+	return p.Stats()
 }
 
 func loadConfig() config {
@@ -323,6 +346,8 @@ func loadConfig() config {
 		AgentBase:    envOr("SOPHTEAM_AGENT_BASE", agent.DefaultTeamBase),
 		AgentModel:   envOr("SOPHTEAM_AGENT_MODEL", "GLM-5.3"),
 		AgentTimeout: time.Duration(envInt("SOPHTEAM_AGENT_TIMEOUT", 300)) * time.Second,
+		// Agent 通道总开关：false = 暂停（不加载账号、/agent/v1 返回 503 agent_paused、面板隐藏视图）
+		AgentEnabled: envBool("SOPHTEAM_AGENT_ENABLED", true),
 
 		KeysFile:      envOr("SOPHTEAM_KEYS_FILE", "data/keys.json"),
 		RedirectsFile: envOr("SOPHTEAM_REDIRECTS_FILE", "data/redirects.json"),

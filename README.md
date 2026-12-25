@@ -129,6 +129,11 @@ GET  /agent/v1/models              模型目录（13 个：巅峰/卓越/专业/
 POST /agent/v1/chat/completions    OpenAI 兼容（stream / 非流式 / max_tokens / stop）
 ```
 
+- **暂停开关**：`SOPHTEAM_AGENT_ENABLED=false` 时整条通道暂停——不建 Agent 池、不读
+  `agent-accounts.json`（不轮换其中 Web 会话的 refreshToken）；`/agent/v1/*` 返回 503
+  `{"error":{"message":"The agent channel is paused.","type":"server_error","code":"agent_paused","param":null}}`；
+  面板 Agent 接口 503「Agent 通道已暂停」、面板隐藏「Agent 通道」视图、`/healthz` 的 `agent` 为
+  `{"paused": true}`。状态文件保持原样，改回 `true` 重启即恢复（被禁用的账号需在面板重新启用）。
 - **账号**：官网 Web 会话（`authorized-token` cookie 里的 `accessToken` + `refreshToken`），
   在面板「Agent 通道 → 添加账号」或 `POST /panel/api/agent/accounts {"label","cookie"}` 添加；
   账号需已在 Sophteam 网页打开过（名下有和本人私聊的 Agent，通常是 5 个：指挥官/Qwen/Kimi/GLM/DeepSeek）。
@@ -330,6 +335,7 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_AGENT_BASE` | `https://sophteam.sophnet.com` | 团队域基址（Agent 目录 / 发送消息 / 运行状态） |
 | `SOPHTEAM_AGENT_MODEL` | `GLM-5.3` | `/agent/v1` 请求省略 `model`（或写 `auto`）时的默认模型 |
 | `SOPHTEAM_AGENT_TIMEOUT` | `300` | 单次 Agent 对话超时（秒，等待回复） |
+| `SOPHTEAM_AGENT_ENABLED` | `true` | Agent 通道总开关；`false` = 暂停（不加载 Agent 池、`/agent/v1` 返回 503 `agent_paused`、面板隐藏 Agent 视图；`agent-accounts.json` 保留） |
 | `SOPHTEAM_REDIRECTS_FILE` | `data/redirects.json` | 面板「模型重定向」规则文件（0600）；保存即生效 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_PLATFORM_BASE` | `https://www.sophnet.com` | 平台业务域（设备授权 / 额度快照） |
