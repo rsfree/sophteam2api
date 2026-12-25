@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/agent"
 	"github.com/rsfree/sophteam2api/internal/api"
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
@@ -83,6 +84,13 @@ type config struct {
 	// /code/v1 多轮会话复用（prompt cache）池参数：空闲 TTL 秒数 / 会话数上限。
 	ChatSessionTTL time.Duration
 	ChatSessionMax int
+
+	// SophTeam Agent 通道（/agent/v1）：账号池状态文件（Web 会话 + Agent 列表）、
+	// 团队域基址、默认模型、单次对话超时。
+	AgentState   string
+	AgentBase    string
+	AgentModel   string
+	AgentTimeout time.Duration
 
 	// KeysFile 下游 API 密钥（面板「API 密钥」）存储文件；默认 data/keys.json。
 	KeysFile string
@@ -153,6 +161,23 @@ func main() {
 		log.Printf("[codepool] 保活已启动 interval=%s lead=%s", cfg.CodePoolKeepAlive, cfg.CodePoolKeepAliveLead)
 	}
 
+	// SophTeam Agent 池（/agent/v1 上游）：账号 = 官网 Web 会话，每个 Agent 是并发工作单元；
+	// 消耗账户信控额度（SOPHTEAM，¥100），与 Code 通道两套账。
+	agentPool := agent.NewPool(cfg.AgentState, agent.Config{
+		TeamBase:     cfg.AgentBase,
+		PlatformBase: cfg.PlatformBase,
+		HTTP:         &http.Client{Timeout: 45 * time.Second},
+		Logf:         log.Printf,
+	})
+	if err := agentPool.Load(); err != nil {
+		log.Printf("[agent] 载入账号状态失败: %v", err)
+	}
+	{
+		st := agentPool.Stats()
+		log.Printf("[agent] 账号 %d（启用 %d）· Agent %d（空闲 %d）· 状态文件 %s",
+			st["accounts"], st["enabled"], st["agents"], st["idle"], cfg.AgentState)
+	}
+
 	// 编码代理：官方 SophCode 引擎 + 服务账号凭证（= Sophcode 页签同一条链路）。
 	codeRunner := code.New(code.Config{
 		EnginePath:        cfg.CodeEngine,
@@ -178,6 +203,9 @@ func main() {
 		CodePool:          codePool,
 		Code:              codeRunner,
 		Onboard:           onboard.NewClient(cfg.PlatformBase, &http.Client{Timeout: 45 * time.Second}),
+		Agent:             agentPool,
+		AgentDefaultModel: cfg.AgentModel,
+		AgentTimeout:      cfg.AgentTimeout,
 		ReqLog:            reqLog,
 		ErrStats:          errStats,
 		Keys:              keyStore,
@@ -200,6 +228,7 @@ func main() {
 			"ok":            true,
 			"version":       version,
 			"codepool":      codePool.Stats(),
+			"agent":         agentPool.Stats(),
 			"chat_sessions": apiSrv.ChatSessionStats(),
 			"reqlog":        reqLog.Stats(),
 			"keys":          keyStore.Stats(),
@@ -209,6 +238,7 @@ func main() {
 	})
 	apiSrv.Register(mux)
 	api.RegisterChatCompat(mux, apiSrv)
+	api.RegisterAgentCompat(mux, apiSrv)
 
 	addr := cfg.Host + ":" + strconv.Itoa(cfg.Port)
 	srv := &http.Server{
@@ -221,7 +251,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("sophteam2api 监听 http://%s（Code 池账号 %d）", addr, codePool.Stats()["total"])
+		log.Printf("sophteam2api 监听 http://%s（Code 池账号 %d · Agent 账号 %d）",
+			addr, codePool.Stats()["total"], agentPool.Stats()["accounts"])
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("HTTP 服务退出: %v", err)
 		}
@@ -276,6 +307,11 @@ func loadConfig() config {
 		ChatRPM:           envInt("SOPHTEAM_CHAT_RPM", 0),
 		ChatSessionTTL:    time.Duration(envInt("SOPHTEAM_CHAT_SESSION_TTL", 600)) * time.Second,
 		ChatSessionMax:    envInt("SOPHTEAM_CHAT_SESSION_MAX", 32),
+
+		AgentState:   envOr("SOPHTEAM_AGENT_STATE", filepath.Join(filepath.Dir(envOr("SOPHTEAM_SAT_STATE", "data/sat.json")), "agent-accounts.json")),
+		AgentBase:    envOr("SOPHTEAM_AGENT_BASE", agent.DefaultTeamBase),
+		AgentModel:   envOr("SOPHTEAM_AGENT_MODEL", "GLM-5.3"),
+		AgentTimeout: time.Duration(envInt("SOPHTEAM_AGENT_TIMEOUT", 300)) * time.Second,
 
 		KeysFile:      envOr("SOPHTEAM_KEYS_FILE", "data/keys.json"),
 		RedirectsFile: envOr("SOPHTEAM_REDIRECTS_FILE", "data/redirects.json"),
@@ -358,7 +394,7 @@ func logRequest(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		if strings.HasPrefix(r.URL.Path, "/code/v1/") {
+		if strings.HasPrefix(r.URL.Path, "/code/v1/") || strings.HasPrefix(r.URL.Path, "/agent/v1/") {
 			log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 		}
 	})

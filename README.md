@@ -4,6 +4,7 @@
 **多账号 Code 池**（设备授权 → 租约 → SAT 凭证）。
 
 - 推理入口：`http://127.0.0.1:8788/code/v1/*`（OpenAI Chat Completions 协议；`/v1/*` 为等价别名）
+- SophTeam Agent 入口：`http://127.0.0.1:8788/agent/v1/*`（OpenAI 兼容；走团队域 Agent，**消耗账户信控额度 SOPHTEAM**，见 §2.3）
 - 网页客户端：`http://127.0.0.1:8788/code`
 - 管理面板：`http://127.0.0.1:8788/panel/`（`#accounts` 账号池 / `#models` 模型（含模型重定向） / `#logs` 请求日志 / `#errors` 错误分布 / `#keys` API 密钥）
 - 形态：单二进制，零第三方依赖（纯标准库）
@@ -116,6 +117,49 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 支持 `stream`、`tools`（客户端工具经内嵌 MCP 协商回填）、`max_tokens` / `stop`（网关侧裁剪）、
 `thinking` / `reasoning_effort`、`X-Sophteam-Workdir`（需配置 `SOPHTEAM_CHAT_WORKROOT`）。
 
+### 2.3 SophTeam Agent 通道（`/agent/v1`，信控额度）
+
+**为什么单独一条通道**：平台「新用户 ¥100 信控额度」（`creditLimitScope=SOPHTEAM`）只给
+**SophTeam Agent**（`sophteam.sophnet.com` 的 digital-employee）用——按量 key 报错
+「新用户额度仅限 SophTeam Agent 使用」，Code 通道取 SAT 的租约也只看预付（赠送+充值）。
+`/agent/v1` 把 SophTeam Agent 当上游，是这 ¥100 唯一能花出去的入口。
+
+```
+GET  /agent/v1/models              模型目录（13 个：巅峰/卓越/专业/高效/GLM-5.3/Qwen3.8-Max/…）
+POST /agent/v1/chat/completions    OpenAI 兼容（stream / 非流式 / max_tokens / stop）
+```
+
+- **账号**：官网 Web 会话（`authorized-token` cookie 里的 `accessToken` + `refreshToken`），
+  在面板「Agent 通道 → 添加账号」或 `POST /panel/api/agent/accounts {"label","cookie"}` 添加；
+  账号需已在 Sophteam 网页打开过（名下有和本人私聊的 Agent，通常是 5 个：指挥官/Qwen/Kimi/GLM/DeepSeek）。
+  access token 约 2h 过期：临近过期或上游 401 时自动用 `refreshToken` 刷新并**立刻落盘**
+  （refreshToken 一次性轮换，旧值随即失效）。
+- **一次请求**：`model` 解析到模型 id → 选一个空闲 Agent（优先当前模型就是目标模型的）→
+  若模型不同则 `PATCH …/agents/{id}/profile {default_model, version}` 切模型（带乐观锁，冲突自动重取版本重试）
+  → `POST …/messages/send {ch_id, text, muid}` 发到该 Agent 的私聊频道 → 轮询
+  `GET /api/sophteam/v1/runs/{run_id}` 到终态 → 取 `output.message_id` 的频道消息正文作为回复。
+- **并发**：每个 Agent 同一时刻只处理一个请求（占位 busy），池内账号 × Agent 即并发度；
+  全忙时请求排队等待（最多等到 `SOPHTEAM_AGENT_TIMEOUT`，默认 300s）。
+- **消息折算**：单条 user 消息原样发送；多条 / 含 system 等折成带 `[system]/[user]/[assistant]`
+  角色标记的对话记录（见 `buildAgentPrompt`）。Agent 不返回 token 用量，`usage` 按字符估算。
+- **非流式本质**：Agent 回复在 run 结束后才出现（不是逐 token 流）；`stream=true` 时输出
+  role 帧 → 整段 content 帧 → finish 帧 → `[DONE]`。
+- **鉴权**：与 `/code/v1` 同一套（ADMIN_KEY / 面板 API 密钥 / 开关打开的 LOCAL_KEY）。
+- **默认模型**：`model` 省略或写 `auto` 时用 `SOPHTEAM_AGENT_MODEL`（默认 `GLM-5.3`）。
+- **状态落盘**：`data/agent-accounts.json`（`SOPHTEAM_AGENT_STATE`，0600；含 token 与 Agent 列表缓存）。
+
+```bash
+# 面板添加账号（cookie 为官网登录后的 authorized-token 原文，整段或 JSON 均可）
+curl -s -X POST https://sophteam.1task.cn/panel/api/agent/accounts \
+  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
+  -d '{"label":"19261740496","cookie":"<authorized-token cookie>"}'
+
+# 调用（model 写显示名即可）
+curl -s https://sophteam.1task.cn/agent/v1/chat/completions \
+  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
+  -d '{"model":"GLM-5.3","messages":[{"role":"user","content":"只回复两个字：收到"}]}'
+```
+
 ## 3. 端点
 
 | 方法 | 路径 | 说明 |
@@ -144,18 +188,25 @@ curl -s -X PUT https://sophteam.1task.cn/panel/api/redirects \
 | PATCH \| DELETE | `/panel/api/keys/{id}` | 启停（`{"enabled":bool}`）/ 删除（立即失效） |
 | GET \| PUT | `/panel/api/redirects` | 模型重定向规则列表（含候选目标 `models`）/ 整体替换（校验后落盘，保存即生效） |
 | POST | `/panel/api/stkp` | stkp 套餐密钥导出（按 Web 会话 reveal，仅管理面，见 §7） |
+| **GET** | **`/agent/v1/models`** | **SophTeam Agent 模型目录（OpenAI list 形态；`owned_by=sophteam-agent`）** |
+| **POST** | **`/agent/v1/chat/completions`** | **SophTeam Agent 前门（OpenAI 兼容；消耗信控额度，见 §2.3）** |
+| GET | `/panel/api/agent/accounts` | Agent 账号列表（脱敏）+ 统计 + 模型目录 + 默认模型 |
+| POST | `/panel/api/agent/accounts` | 添加 Agent 账号：`{label, cookie}`（authorized-token cookie）或 `{label, access_token, refresh_token}` |
+| PATCH \| DELETE | `/panel/api/agent/accounts/{id}` | 启停（`{"enabled":bool}`）/ 删除 |
+| POST | `/panel/api/agent/accounts/{id}/refresh` | 清错误并重新发现 Agent（频道 / 模型缓存） |
 
 管理接口要求 `SOPHTEAM_ADMIN_KEY`（`Authorization: Bearer` 或 `x-api-key`）。`/admin/*` 是旧路径
 别名，公网入口层 `return 404`，只供 SSH 隧道内使用。面板页面本身不放密钥，401 时弹出密钥框。
 
 ## 4. 面板
 
-五个视图（侧栏）：
+六个视图（侧栏）：
 
 | 视图 | 锚点 | 内容 |
 |---|---|---|
 | **账号池** | `#accounts` | Code 池统计（含可用号数和预付合计，旧快照按赠金近似时标注个数）；**调度控件**「调度」（`紧着刷 fill` / `轮询 rr`）+「批次」（batch 窗口大小，1–9999）改完即保存（PATCH `/panel/api/code/schedule`）；当前调度窗口内的账号名称旁带绿色「先刷 N」标签；冷却标签显示「冷却至 … · 连败 N」（连败>1 时），悬停看上次错误与退避说明；账号表（名称/已登录/租约/状态/额度/**预付余额**/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除），**列头点击排序**（三态循环：升序 → 降序 → 池内顺序；可排序列：名称、已登录、状态、额度、预付余额、请求/错误、最近使用、到期；旧快照未知的预付余额始终排最后；排序偏好存 localStorage）；**底部分页条**（每页 20/50/100/全部，首页·上一页·下一页·末页，显示「第 a–b 个 / 共 N 个 · 第 x / y 页」；数据每 10 秒刷新不跳页）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态。**预付余额** = 充值余额 + 赠送余额（快照里由可用余额扣掉信控额度得出），租约准入只看这一项：`0` 显示红色「¥0 无预付」（取 SAT 恒 402），旧快照无该字段显示「未知」，点「补额度」刷新后出现 |
 | **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手。同页下方「**模型重定向**」：左边客户端调用名 → 右边引擎模型名（带目录 datalist 下拉），`+ 添加一行` / 删除行 / `保存重定向`（回车即保存），保存后下一个请求即按新映射改写（见 §2.2） |
+| **Agent 通道** | `#agent` | SophTeam Agent 池（`/agent/v1`）：统计卡（账号 / 启用 / Agent / 空闲 / 忙碌 / 请求 / 错误）；账号表（名称 / 会话状态与到期 / 名下 Agent 及当前模型与忙闲 / 请求-错误 / 最近使用 / 操作：禁用·刷新·删除）；右上「添加账号」粘贴 authorized-token cookie；下方「可用模型」按目录列出显示名与倍率（`/agent/v1/models` 同源） |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
 | **API 密钥**（「配置」分组） | `#keys` | 下游调用密钥表（名称 / 掩码 `sk-••••尾号` / 状态 / 请求次数 / 最近使用 / 创建 / 备注 / 操作：禁用·启用·删除）；右上「新建密钥」弹出明文一次（带复制）；统计 4 卡；底部提示环境 `LOCAL_KEY` 的可用状态 |
@@ -275,6 +326,10 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_ADMIN_KEY` | 空 | 管理面与 `/code/v1` 推理鉴权（必须随机值；面板公网可达） |
 | `SOPHTEAM_LOCAL_KEY` | 空 | 本地调用密钥；仅当 `SOPHTEAM_CODE_ALLOW_LOCAL_KEY=true` 时可用于 `/code/v1`，不能用于管理面 |
 | `SOPHTEAM_KEYS_FILE` | `data/keys.json` | 面板「API 密钥」存储文件（只存 sha256，0600）；已启用密钥可调 `/code/v1` |
+| `SOPHTEAM_AGENT_STATE` | `data/agent-accounts.json` | SophTeam Agent 账号池状态（Web 会话 token + Agent 列表缓存，0600） |
+| `SOPHTEAM_AGENT_BASE` | `https://sophteam.sophnet.com` | 团队域基址（Agent 目录 / 发送消息 / 运行状态） |
+| `SOPHTEAM_AGENT_MODEL` | `GLM-5.3` | `/agent/v1` 请求省略 `model`（或写 `auto`）时的默认模型 |
+| `SOPHTEAM_AGENT_TIMEOUT` | `300` | 单次 Agent 对话超时（秒，等待回复） |
 | `SOPHTEAM_REDIRECTS_FILE` | `data/redirects.json` | 面板「模型重定向」规则文件（0600）；保存即生效 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_PLATFORM_BASE` | `https://www.sophnet.com` | 平台业务域（设备授权 / 额度快照） |

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rsfree/sophteam2api/internal/agent"
 	"github.com/rsfree/sophteam2api/internal/clientkeys"
 	"github.com/rsfree/sophteam2api/internal/code"
 	"github.com/rsfree/sophteam2api/internal/codepool"
@@ -43,6 +44,13 @@ type Server struct {
 	chatSessPool   *chatSessionPool
 	// CodePool 多账号 Code 池（/code 与 /code/v1 的 SAT 来源）。
 	CodePool *codepool.Pool
+	// Agent SophTeam Agent 账号池（/agent/v1 的上游：Web 会话 → 团队域 Agent）。
+	// 消耗账户信控额度（creditLimitScope=SOPHTEAM），与 Code 通道两套账。
+	Agent *agent.Pool
+	// AgentDefaultModel 请求未写 model（或写 auto）时用的默认模型名；空 = GLM-5.3。
+	AgentDefaultModel string
+	// AgentTimeout 单次 Agent 对话的超时（等待回复）；<=0 用 300s。
+	AgentTimeout time.Duration
 	// ErrStats Code 通道错误分布聚合器（面板「错误分布」的数据源）；nil = 不记录。
 	ErrStats *errstats.Recorder
 	// Keys 面板「API 密钥」里新建的下游调用密钥（data/keys.json，只存 sha256）；
@@ -88,6 +96,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerStkp(mux, p)
 		s.registerKeys(mux, p)
 		s.registerRedirects(mux, p)
+		s.registerAgent(mux, p)
 	}
 }
 

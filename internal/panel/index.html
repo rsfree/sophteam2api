@@ -293,6 +293,9 @@ table.acc.err-pairs td { vertical-align: top; }
       <li class="nav-i"><a href="#models" data-view="models">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.4" y="2.6" width="4.4" height="4.4" rx="1"/><rect x="9.2" y="2.6" width="4.4" height="4.4" rx="1"/><rect x="2.4" y="9.4" width="4.4" height="4.4" rx="1"/><rect x="9.2" y="9.4" width="4.4" height="4.4" rx="1"/></svg>
         模型</a></li>
+      <li class="nav-i"><a href="#agent" data-view="agent">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="10" height="8" rx="2"/><path d="M8 2.2V5M5.6 9h.1M10.3 9h.1"/></svg>
+        Agent 通道</a></li>
       <li class="nav-h">观测</li>
       <li class="nav-i"><a href="#logs" data-view="logs">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 3.4h11.2M2.4 6.5h11.2M2.4 9.6h7.2M2.4 12.7h5"/></svg>
@@ -434,6 +437,32 @@ table.acc.err-pairs td { vertical-align: top; }
     </section>
 
     <!-- ── API 密钥（下游调用密钥 sk-…，用于调 /code/v1） ────────────── -->
+    <!-- ── SophTeam Agent（/agent/v1：Web 会话 → 团队域 Agent，信控额度） ── -->
+    <section class="view" id="view-agent" hidden>
+      <div class="stats" id="agStats"></div>
+      <div class="box">
+        <header>
+          <h3>SophTeam Agent 账号 <span class="hint">/agent/v1 · 每个 Agent 一个并发位 · 消耗账户信控额度（SOPHTEAM，新用户 ¥100）</span></h3>
+          <div class="grow"></div>
+          <button class="xs" id="agReload">刷新</button>
+          <button class="xs primary" id="agNew">添加账号</button>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc" id="agTable">
+            <thead><tr>
+              <th class="mark" aria-hidden="true"></th>
+              <th>账号</th><th>会话</th><th>Agent（模型 · 状态）</th><th>请求 / 错误</th><th>最近使用</th><th class="c-acts">操作</th>
+            </tr></thead>
+            <tbody id="agRows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="box">
+        <header><h3>可用模型 <span class="hint">GET /agent/v1/models · 请求里 model 写显示名（或模型 id）；与当前 Agent 模型不同时自动切换</span><div class="grow"></div><span class="note" id="agModelsNote"></span></h3></header>
+        <div class="pad tight" id="agModels"></div>
+      </div>
+    </section>
+
     <section class="view" id="view-keys" hidden>
       <div class="stats" id="ckStats"></div>
       <div class="box">

@@ -33,6 +33,8 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		// 调度控件：mode（fill 紧着刷 / rr 轮询）+ batch（调度窗口大小）
 		`id="cpMode"`, `id="cpBatch"`, `id="cpSchedHint"`, `value="fill"`, `value="rr"`,
 		`紧着刷 fill`, `轮询 rr`, `>调度`, `>批次`,
+		// SophTeam Agent 通道视图（/agent/v1）
+		`data-view="agent"`, `id="view-agent"`, `id="agStats"`, `id="agRows"`, `id="agModels"`, `id="agNew"`, `id="agReload"`,
 		`可用余额 = 充值 + 赠送 + 信控 − 欠费`,
 		// 模型视图（参考 xhx2api #models）：筛选条 + 表格列
 		`id="mdFilter"`, `id="mdQ"`, `id="mdCap"`, `id="mdSort"`, `id="mdCount"`, `id="mdReset"`,
@@ -81,6 +83,9 @@ func TestPanelScriptWiring(t *testing.T) {
 		// 调度策略控件：同步 / 保存（PATCH /code/schedule）+ 窗口内账号「调度中」标签
 		"function syncScheduleUi(", "async function saveSchedule(", "api('/code/schedule'", "--",
 		"method: 'PATCH'", "调度中", "in_window", "cpMode", "cpBatch", "cpSchedHint",
+		// SophTeam Agent 通道（/agent/v1）
+		"async function loadAgent(", "function renderAgent(", "function openAgentAdd(", "agentAccountAction(",
+		"api('/agent/accounts'", "data-agact",
 		// 连败/退避展示（冷却标签带「连败 N」+ title 说明）
 		"fail_streak", "连败 ", "退避随连败次数指数增长",
 		"预付余额少的先刷",

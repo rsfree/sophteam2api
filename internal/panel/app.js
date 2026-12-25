@@ -190,6 +190,7 @@ async function api(path, opts = {}) {
 const VIEWS = {
   accounts: { ttl: '账号池', meta: 'Code 池 · 多账号 SAT 凭证 · /code/v1 轮询选号，失败自动冷却换号', action: '添加账号' },
   models:   { ttl: '模型', meta: '引擎目录 · 倍率 · 窗口 · 实测', action: '刷新' },
+  agent:    { ttl: 'Agent 通道', meta: 'SophTeam Agent · /agent/v1 · 信控额度（SOPHTEAM）· Web 会话 → 团队域 Agent', action: '刷新' },
   logs:     { ttl: '请求日志', meta: 'Code 通道请求明细 · 每次请求用了哪个账号', action: '刷新' },
   errors:   { ttl: '错误分布', meta: '上游原始错误 → 客户端看到的错误', action: '刷新' },
   keys:     { ttl: 'API 密钥', meta: '下游调用密钥（sk-…）· 调 /code/v1 · 一把 key 用整条 Code 池', action: '新建密钥' },
@@ -218,6 +219,7 @@ async function loadView(v, force) {
   try {
     if (v === 'accounts') await loadCodePool();
     else if (v === 'models') await loadModelsView(false);
+    else if (v === 'agent') await loadAgent();
     else if (v === 'logs') await loadLogs();
     else if (v === 'errors') await loadErrorStats();
     else if (v === 'keys') await loadKeys();
@@ -1201,9 +1203,100 @@ async function loadErrorStats() {
 }
 
 /* ── 顶栏动作与事件绑定 ───────────────────────────────────────────── */
+/* ── SophTeam Agent 通道（/agent/v1）────────────────────────────────
+   数据源 /panel/api/agent/accounts：每账号 = 官网 Web 会话（服务端存 token，不回显），
+   每个 Agent 一个并发位；请求按模型匹配选 Agent，必要时自动切换默认模型。
+   计费走账户信控额度（creditLimitScope=SOPHTEAM）+ 赠送余额，与 Code 通道两套账。 */
+let agData = null;
+
+async function loadAgent(showToast) {
+  agData = await api('/agent/accounts', { quiet: true });
+  renderAgent();
+  if (showToast) toast('已刷新', 'ok');
+}
+
+function renderAgent() {
+  const st = (agData && agData.stats) || {};
+  $('agStats').innerHTML = [
+    ['账号', fmt(st.accounts)], ['启用', fmt(st.enabled)],
+    ['Agent', fmt(st.agents)], ['空闲', fmt(st.idle), st.idle ? 'good' : 'warn'],
+    ['忙碌', fmt(st.busy)],
+    ['请求', fmt(st.requests)], ['错误', fmt(st.errors), st.errors ? 'bad' : ''],
+  ].map(([k, v, cls]) =>
+    `<div class="stat ${cls || ''}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+  const accs = (agData && agData.accounts) || [];
+  $('agRows').innerHTML = accs.map(a => {
+    const agents = (a.agents || []).map(w =>
+      `<div style="margin:1px 0">${esc(w.name || w.agent_id)} ` +
+      `<span class="tag mute" title="当前默认模型 id">${esc(w.model || '-')}</span> ` +
+      (w.busy ? '<span class="tag warn">忙碌</span>' : '<span class="tag ok">空闲</span>') + '</div>').join('') ||
+      '<span class="sub">无 Agent</span>';
+    return `<tr class="${a.enabled ? '' : 'off'}">
+      <td class="mark"><i></i></td>
+      <td class="who"><div class="nm">${esc(a.label || a.id)}</div><div class="id">${esc(a.id)}</div></td>
+      <td>${a.enabled ? '<span class="tag ok">启用</span>' : '<span class="tag mute">已禁用</span>'}
+        <div class="sub" style="font-size:11px">到期 ${esc(a.expires_at ? fmtTime(a.expires_at) : '-')}</div></td>
+      <td style="font-size:12px">${agents}${a.last_error ? `<div class="sub" style="color:var(--bad);font-size:11px" title="${esc(a.last_error)}">${esc(a.last_error).slice(0, 80)}</div>` : ''}</td>
+      <td class="num">${fmt(a.requests)} / <span style="color:${a.errors ? 'var(--bad)' : 'inherit'}">${fmt(a.errors)}</span></td>
+      <td class="sub" style="font-size:11.5px">${a.last_used_at ? esc(fmtTime(a.last_used_at)) : '-'}</td>
+      <td class="c-acts"><div class="acts">
+        <button data-agact="toggle" data-id="${esc(a.id)}" data-on="${a.enabled ? '0' : '1'}">${a.enabled ? '禁用' : '启用'}</button>
+        <button data-agact="refresh" data-id="${esc(a.id)}">刷新</button>
+        <button class="danger" data-agact="del" data-id="${esc(a.id)}">删除</button>
+      </div></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="7"><div class="empty"><div class="big">还没有 Agent 账号</div>点右上「添加账号」粘贴官网 authorized-token cookie（该账号需先在 Sophteam 打开过，名下才有 Agent）</div></td></tr>';
+  $('agRows').querySelectorAll('[data-agact]').forEach(b => {
+    b.onclick = () => agentAccountAction(b.dataset.agact, b.dataset.id, b.dataset.on === '1');
+  });
+  const ms = (agData && agData.models) || [];
+  $('agModelsNote').textContent = '默认模型 ' + ((agData && agData.default_model) || 'GLM-5.3') + ' · ' + ms.length + ' 个';
+  $('agModels').innerHTML = ms.map(m =>
+    `<span class="chip static" title="${esc(m.id)} · 倍率 ×${esc(m.price_factor)}"><b>${esc(m.name)}</b> <span class="sub">×${esc(m.price_factor)}</span></span>`).join(' ') || '<span class="sub">—</span>';
+}
+
+async function agentAccountAction(act, id, on) {
+  try {
+    if (act === 'toggle') {
+      await api('/agent/accounts/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled: on }) });
+    } else if (act === 'refresh') {
+      await api('/agent/accounts/' + encodeURIComponent(id) + '/refresh', { method: 'POST' });
+      toast('已刷新账号', 'ok');
+    } else if (act === 'del') {
+      if (!confirm('从 Agent 池删除该账号？')) return;
+      await api('/agent/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
+    }
+    await loadAgent();
+  } catch (e) { if (e.status !== 401) toast(e.message || '操作失败', 'err'); }
+}
+
+function openAgentAdd() {
+  openDlg('添加 Agent 账号', '粘贴官网 Web 会话（authorized-token cookie，整段或 JSON 均可）。要求该账号已在 Sophteam 打开过（名下至少有一个和你有私聊的 Agent）。',
+    '<label class="fld"><span class="lb">名称</span><input id="agLabel" placeholder="例如 19261740496"></label>' +
+    '<label class="fld"><span class="lb">authorized-token cookie</span><textarea id="agCookie" rows="4" placeholder="authorized-token=%7B%22accessToken%22… 或 {&quot;accessToken&quot;:…}"></textarea></label>' +
+    '<div class="state" id="agState"></div>',
+    '<div class="grow"></div><button data-close>取消</button><button class="primary" id="agGo">添加</button>');
+  const say = (cls, t) => { const el = $('agState'); if (!el) return; el.className = 'state' + (cls ? ' ' + cls : ''); el.textContent = t || ''; };
+  $('agGo').onclick = async () => {
+    const cookie = ($('agCookie').value || '').trim();
+    if (!cookie) { say('err', '先粘贴 cookie'); return; }
+    $('agGo').disabled = true; say('', '校验会话并发现 Agent…');
+    try {
+      const r = await api('/agent/accounts', { method: 'POST', body: JSON.stringify({ label: ($('agLabel').value || '').trim(), cookie: cookie }), timeoutMs: 90000 });
+      const n = ((r.account && r.account.agents) || []).length;
+      say('ok', '已添加：' + ((r.account && r.account.label) || '') + '（' + n + ' 个 Agent）');
+      await loadAgent();
+      setTimeout(closeDlg, 900);
+    } catch (e) {
+      if (e.status !== 401) say('err', e.message || '添加失败');
+    } finally { if ($('agGo')) $('agGo').disabled = false; }
+  };
+}
+
 function topAction() {
   if (view === 'accounts') openAddCodeAccount();
   else if (view === 'models') loadModelsView(true);
+  else if (view === 'agent') loadAgent(true).catch(e => { if (e.status !== 401) toast(e.message || '加载失败', 'err'); });
   else if (view === 'logs') loadLogs();
   else if (view === 'errors') loadErrorStats();
   else if (view === 'keys') openCreateKey();
@@ -1245,6 +1338,8 @@ function bind() {
   };
   $('ckNew').onclick = openCreateKey;
   $('ckRefresh').onclick = () => loadKeys().catch(() => {});
+  $('agReload').onclick = () => loadAgent(true).catch(e => { if (e.status !== 401) toast(e.message || '加载失败', 'err'); });
+  $('agNew').onclick = openAgentAdd;
   $('mdReload').onclick = () => loadModelsView(true);
   $('rdAdd').onclick = addRedirectRow;
   $('rdSave').onclick = saveRedirects;

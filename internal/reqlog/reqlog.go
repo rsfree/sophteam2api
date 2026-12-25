@@ -19,7 +19,9 @@ import (
 const (
 	ChannelV1   = "v1"
 	ChannelCode = "code"
-	ChannelSAT  = "sat"
+	// ChannelAgent /agent/v1/* —— SophTeam Agent（Web 会话 → 团队域 Agent，信控额度）。
+	ChannelAgent = "agent"
+	ChannelSAT   = "sat"
 )
 
 // Entry 单次上游调用的明细。
