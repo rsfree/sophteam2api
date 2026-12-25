@@ -64,6 +64,30 @@ type Account struct {
 	quota   Quota
 	quotaMu sync.RWMutex
 	usage   *usageSnapshot // 仅驻留内存，随账号删除或重新授权失效
+	// web 官网 Web 会话（authorized-token 里的 accessToken / refreshToken），只用于额度快照
+	// 的自动刷新（面板「额度 / 预付余额」列），与 Code 通道取 SAT 的 code 凭证是两套。
+	// 由 p.mu 保护（读写都在持锁路径内）。
+	web WebSession
+}
+
+// WebSession 是账号的官网 Web 会话（authorized-token cookie 里的 accessToken / refreshToken）。
+// 它与 Code 通道取 SAT 用的 code 凭证（code-<id>.json 里的 access_token / refresh_token）是两套：
+// 这里仅用于查额度快照（面板「额度 / 预付余额」列的来源），与 SAT 鉴权无关。
+//
+// refreshToken 一次性轮换：刷新成功后旧值立即失效，调用方拿到新值必须马上写回
+// （SetWebSession 会落盘 code-accounts.json）。
+type WebSession struct {
+	AccessToken  string `json:"access_token,omitempty"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	// ExpiresAt access token 过期时间（RFC3339；authorized-token cookie 里 expires 是毫秒时间戳）。
+	ExpiresAt string `json:"expires_at,omitempty"`
+	// UpdatedAt 最近一次成功刷新 / 手动写入的时间（自动刷新按它算间隔）。
+	UpdatedAt string `json:"updated_at,omitempty"`
+	// Error / ErrorAt 最近一次刷新或查额度失败（成功即清空）。
+	Error   string `json:"error,omitempty"`
+	ErrorAt string `json:"error_at,omitempty"`
+	// Disabled refreshToken 已被上游拒绝（401/403），不再自动重试；重新粘贴 Web 会话后清除。
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 // Quota 来自 Web 会话的额度快照。/me 调用次数单独缓存在内存中。
@@ -237,6 +261,11 @@ type View struct {
 	QuotaError    string   `json:"quota_error,omitempty"`
 	UsageAt       string   `json:"usage_at,omitempty"`
 	UserID        string   `json:"user_id,omitempty"`
+	// 官网 Web 会话（额度快照自动刷新）：WebRefresh = 已存可用的 refreshToken；
+	// WebAt = 最近一次成功刷新；WebError = 最近失败原因（空 = 正常）。
+	WebRefresh bool   `json:"web_refresh,omitempty"`
+	WebAt      string `json:"web_at,omitempty"`
+	WebError   string `json:"web_error,omitempty"`
 }
 
 type indexEntry struct {
@@ -258,6 +287,8 @@ type indexEntry struct {
 	// 正常成功路径按 countSaveInterval 节流落盘，见 Account.savedAt）。
 	Requests int64 `json:"requests,omitempty"`
 	Errors   int64 `json:"errors,omitempty"`
+	// Web 官网 Web 会话（accessToken + refreshToken，用于自动刷新额度快照；0600 索引文件落盘）。
+	Web *WebSession `json:"web,omitempty"`
 }
 
 type indexDoc struct {
@@ -581,6 +612,9 @@ func (p *Pool) Load() error {
 						a.savedAt = t
 					}
 				}
+				if e.Web != nil {
+					a.web = *e.Web
+				}
 			}
 			continue
 		}
@@ -617,6 +651,9 @@ func (p *Pool) Load() error {
 				acct.savedAt = t
 			}
 		}
+		if e.Web != nil {
+			acct.web = *e.Web
+		}
 		p.accounts = append(p.accounts, acct)
 	}
 	// 面板保存过的调度策略覆盖启动 env 默认值。
@@ -650,12 +687,17 @@ func (p *Pool) saveLocked() error {
 		if !a.LastUsedAt.IsZero() {
 			okAt = a.LastUsedAt.Format(time.RFC3339)
 		}
+		var wp *WebSession
+		if a.web.AccessToken != "" || a.web.RefreshToken != "" || a.web.Error != "" {
+			wv := a.web
+			wp = &wv
+		}
 		doc.Accounts = append(doc.Accounts, indexEntry{
 			ID: a.ID, Label: a.Label, Enabled: a.Enabled,
 			CreatedAt: a.CreatedAt.Format(time.RFC3339), StateFile: a.stateFile, Quota: qp,
 			CooldownUntil: cd, LastError: a.LastError,
 			FailStreak: a.FailStreak, LastOKAt: okAt,
-			Requests: a.Requests, Errors: a.Errors,
+			Requests: a.Requests, Errors: a.Errors, Web: wp,
 		})
 	}
 	buf, err := json.MarshalIndent(doc, "", "  ")
@@ -896,6 +938,11 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 			v.UserID = up.UserID()
 		}
 	}
+	if a.web.RefreshToken != "" && !a.web.Disabled {
+		v.WebRefresh = true
+		v.WebAt = a.web.UpdatedAt
+	}
+	v.WebError = a.web.Error
 	if a.svc != nil {
 		st := a.svc.Status()
 		v.LoggedIn = a.svc.LoggedIn()
@@ -910,6 +957,81 @@ func (p *Pool) viewOf(a *Account, now time.Time) View {
 		}
 	}
 	return v
+}
+
+// WebSession 返回账号当前的官网 Web 会话（副本）。ok=false 表示账号不存在。
+func (p *Pool) WebSession(id string) (WebSession, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.ID == id {
+			return a.web, true
+		}
+	}
+	return WebSession{}, false
+}
+
+// SetWebSession 写入账号的官网 Web 会话并落盘。refreshToken 一次性轮换，
+// 刷新拿到新值后必须立刻调用（持久化到 code-accounts.json，0600 权限）。
+func (p *Pool) SetWebSession(id string, ws WebSession) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.ID == id {
+			a.web = ws
+			_ = p.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
+// SetWebSessionError 记录最近一次自动刷新失败；disabled=true 表示 refreshToken 已被
+// 上游拒绝（401/403），不再参与自动刷新（重新粘贴 Web 会话后清除）。
+func (p *Pool) SetWebSessionError(id, msg string, disabled bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a.ID == id {
+			a.web.Error = msg
+			a.web.ErrorAt = time.Now().Format(time.RFC3339)
+			if disabled {
+				a.web.Disabled = true
+			}
+			_ = p.saveLocked()
+			return true
+		}
+	}
+	return false
+}
+
+// WebRefreshTarget 待自动刷新额度快照的账号（调度窗口内，有可用 refreshToken）。
+type WebRefreshTarget struct {
+	ID    string
+	Label string
+}
+
+// WebRefreshTargets 返回本轮该自动刷新额度快照的账号：调度窗口内（= 会接流量的号）、
+// 存了 Web 会话 refreshToken 且未被标记失效，并且距上次成功刷新 ≥ minAge
+// （UpdatedAt 为空视作需要刷新）。窗口外的号不接流量、余额不变，等入窗后的下一轮自动补上。
+func (p *Pool) WebRefreshTargets(minAge time.Duration, now time.Time) []WebRefreshTarget {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	win := p.schedWindowLocked(now, nil)
+	var out []WebRefreshTarget
+	for _, w := range win {
+		a := w.Account
+		if a.web.RefreshToken == "" || a.web.Disabled {
+			continue
+		}
+		if minAge > 0 && a.web.UpdatedAt != "" {
+			if t, err := time.Parse(time.RFC3339, a.web.UpdatedAt); err == nil && now.Sub(t) < minAge {
+				continue
+			}
+		}
+		out = append(out, WebRefreshTarget{ID: a.ID, Label: a.Label})
+	}
+	return out
 }
 
 // List 仅读本地状态与最近一次用量快照，绝不触发 /me 或续期。

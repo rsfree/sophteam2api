@@ -360,7 +360,7 @@ table.acc.err-pairs td { vertical-align: top; }
               <th data-cpsort="logged" title="点击排序：已登录（未登录优先）">已登录</th>
               <th>租约</th>
               <th data-cpsort="state" title="点击排序：状态（可用 → 冷却 → 未登录 → 禁用）">状态</th>
-              <th data-cpsort="balance" title="快照（点「补额度」刷新）：可用余额 = 充值 + 赠送 + 信控 − 欠费。信控不能用于 Code 通道，能刷的看右侧「预付余额」。点击按余额排序">额度</th>
+              <th data-cpsort="balance" title="快照：可用余额 = 充值 + 赠送 + 信控 − 欠费。信控不能用于 Code 通道，能刷的看右侧「预付余额」。快照通过 Web 会话查询；粘贴含 refreshToken 的整段 authorized-token 后，调度窗口内的账号由后台定时自动刷新（每行下方标注）。点击按余额排序">额度</th>
               <th data-cpsort="prepaid" title="预付余额 = 充值余额 + 赠送余额（可用余额扣掉信控）。租约准入只看这一项：0 则取 SAT 恒 402。点击排序（少 → 多，同调度「先刷」顺序；未知排最后）">预付余额</th>
               <th title="code 凭证 /me 的调用次数限额（非 token / 非金额），不决定能否取 SAT">用量(今日/本月)</th>
               <th data-cpsort="requests" title="成功取 SAT（Code 凭证）/ 失败的累计次数。同一对话里引擎会多次续签（control_request），缓存命中也计一次，所以这个数远大于对话请求数（真实对话量看「请求日志」）。随索引落盘，重启保留；成功计数最多延迟 30 秒落盘。点击按取号数排序（大 → 小）">取号 / 错误</th>

@@ -68,6 +68,9 @@ type Server struct {
 	// （首字母小写，仅限包内；静态表见 thinking.go）。
 	thinkingRejectMu sync.Mutex
 	thinkingRejects  map[string]bool
+	// webRefreshMu 串行化官网 Web 会话的 refreshToken 轮换（一次性轮换，并发刷新会互相作废）：
+	// 后台自动刷新与手动「补额度 / 批量补额度」共用这把锁。
+	webRefreshMu sync.Mutex
 }
 
 // 面板路径。与 workbuddy2api 对齐：页面在 /panel/，接口在 /panel/api/*。

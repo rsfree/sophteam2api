@@ -509,11 +509,23 @@ const legacy = { quota_credits: 2400, remain_credits: 2400, plan_code: 'REWARD',
 const none = {};
 const fresh = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, quota_at: new Date(Date.now() - 30 * 60000).toISOString() };
 const stale = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, quota_at: new Date(Date.now() - 3 * 3600 * 1000).toISOString() };
+// Web 会话自动刷新：
+const auto = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, web_refresh: true, in_window: true,
+  quota_at: new Date(Date.now() - 10 * 60000).toISOString() };
+const autoErr = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, web_refresh: true, in_window: true,
+  web_error: 'onboard: 上游返回 401', quota_at: new Date(Date.now() - 3 * 3600 * 1000).toISOString() };
+const dormant = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, web_refresh: true, in_window: false,
+  quota_at: new Date(Date.now() - 5 * 3600 * 1000).toISOString() };
+// Web 会话已失效（refreshToken 被上游 401/403 拒绝，自动刷新已停用）：
+const deadWeb = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, web_error: 'onboard: 上游返回 401',
+  quota_at: new Date(Date.now() - 5 * 3600 * 1000).toISOString() };
 process.stdout.write(JSON.stringify({
   yQuota: c.quotaCell(y8zI), yPre: c.prepaidCell(y8zI),
   dQuota: c.quotaCell(dead), dPre: c.prepaidCell(dead),
   lPre: c.prepaidCell(legacy), nPre: c.prepaidCell(none),
   fQuota: c.quotaCell(fresh), sQuota: c.quotaCell(stale), fPre: c.prepaidCell(fresh),
+  aQuota: c.quotaCell(auto), aPre: c.prepaidCell(auto),
+  eQuota: c.quotaCell(autoErr), d2Quota: c.quotaCell(dormant), wQuota: c.quotaCell(deadWeb),
 }));`
 	f, err := os.CreateTemp(t.TempDir(), "accounts-prepaid-*.cjs")
 	if err != nil {
@@ -530,15 +542,20 @@ process.stdout.write(JSON.stringify({
 		t.Fatalf("node render failed: %v\n%s", err, out)
 	}
 	var got struct {
-		YQuota string `json:"yQuota"`
-		YPre   string `json:"yPre"`
-		DQuota string `json:"dQuota"`
-		DPre   string `json:"dPre"`
-		LPre   string `json:"lPre"`
-		NPre   string `json:"nPre"`
-		FQuota string `json:"fQuota"`
-		SQuota string `json:"sQuota"`
-		FPre   string `json:"fPre"`
+		YQuota  string `json:"yQuota"`
+		YPre    string `json:"yPre"`
+		DQuota  string `json:"dQuota"`
+		DPre    string `json:"dPre"`
+		LPre    string `json:"lPre"`
+		NPre    string `json:"nPre"`
+		FQuota  string `json:"fQuota"`
+		SQuota  string `json:"sQuota"`
+		FPre    string `json:"fPre"`
+		AQuota  string `json:"aQuota"`
+		APre    string `json:"aPre"`
+		EQuota  string `json:"eQuota"`
+		D2Quota string `json:"d2Quota"`
+		WQuota  string `json:"wQuota"`
 	}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("unmarshal: %v\n%s", err, out)
@@ -573,6 +590,25 @@ process.stdout.write(JSON.stringify({
 	// 快照过期（3 小时前）：警戒色 + 「不自动更新」，避免误以为余额没扣。
 	if !strings.Contains(got.SQuota, "快照 3.0 小时前") || !strings.Contains(got.SQuota, "不自动更新") || !strings.Contains(got.SQuota, "--warn") {
 		t.Errorf("过期快照应醒目提示不自动更新：%s", got.SQuota)
+	}
+	// 有 Web 会话 refreshToken 且在调度窗口内：显示「自动刷新」，不标黄、不写「不自动更新」。
+	if !strings.Contains(got.AQuota, "自动刷新 · 快照 10 分钟前") || strings.Contains(got.AQuota, "不自动更新") || strings.Contains(got.AQuota, "--warn") {
+		t.Errorf("窗口内已启用自动刷新的账号应显示「自动刷新」：%s", got.AQuota)
+	}
+	if !strings.Contains(got.APre, "后台定时自动刷新") {
+		t.Errorf("自动刷新账号的预付金额 title 应说明自动刷新：%s", got.APre)
+	}
+	// 自动刷新失败：标黄显示失败 + title 带失败原因。
+	if !strings.Contains(got.EQuota, "自动刷新失败") || !strings.Contains(got.EQuota, "--warn") || !strings.Contains(got.EQuota, "401") {
+		t.Errorf("自动刷新失败应醒目显示并带原因：%s", got.EQuota)
+	}
+	// 有 refreshToken 但不在窗口（休眠）：显示「入窗后自动刷新」，不标黄。
+	if !strings.Contains(got.D2Quota, "入窗后自动刷新") || strings.Contains(got.D2Quota, "--warn") || strings.Contains(got.D2Quota, "不自动更新") {
+		t.Errorf("休眠账号应显示「入窗后自动刷新」且不标黄：%s", got.D2Quota)
+	}
+	// refreshToken 已被上游拒绝（Web 会话失效、自动刷新停用）：标黄显示失效 + 原因。
+	if !strings.Contains(got.WQuota, "Web 会话失效") || !strings.Contains(got.WQuota, "--warn") || !strings.Contains(got.WQuota, "401") {
+		t.Errorf("失效 Web 会话应醒目显示并带原因：%s", got.WQuota)
 	}
 }
 

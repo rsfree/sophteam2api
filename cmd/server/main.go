@@ -59,6 +59,9 @@ type config struct {
 	// batch 为调度窗口大小（前 N 个可用号参与调度）。面板保存过的值优先。
 	CodePoolMode  string
 	CodePoolBatch int
+	// WebRefresh Web 会话保活 + 额度快照自动刷新间隔（0 关闭）：只用调度窗口内
+	// 存了 refreshToken 的账号，refreshToken 换新并顺带查一次余额。
+	WebRefresh time.Duration
 
 	// SophCode 编码代理
 	CodeEngine     string
@@ -240,6 +243,13 @@ func main() {
 	api.RegisterChatCompat(mux, apiSrv)
 	api.RegisterAgentCompat(mux, apiSrv)
 
+	// 官网 Web 会话保活 + 额度快照自动刷新：只刷调度窗口内、存了 refreshToken 的账号
+	// （refreshToken 一次性轮换 → 立即落盘 → 查一次余额写快照）。0 关闭。
+	if cfg.WebRefresh > 0 {
+		apiSrv.StartWebQuotaRefresh(context.Background(), cfg.WebRefresh)
+		log.Printf("[webrefresh] Web 会话自动刷新已启动 interval=%s（仅调度窗口内有 refreshToken 的账号）", cfg.WebRefresh)
+	}
+
 	addr := cfg.Host + ":" + strconv.Itoa(cfg.Port)
 	srv := &http.Server{
 		Addr:              addr,
@@ -285,6 +295,7 @@ func loadConfig() config {
 		CodePoolCooldownMax:       envDuration("SOPHTEAM_CODEPOOL_COOLDOWN_MAX", 24*time.Hour),
 		CodePoolMode:              envOr("SOPHTEAM_CODEPOOL_MODE", codepool.ScheduleFill),
 		CodePoolBatch:             envInt("SOPHTEAM_CODEPOOL_BATCH", 1),
+		WebRefresh:                envDuration("SOPHTEAM_WEB_REFRESH", 30*time.Minute),
 
 		CodeEngine:     envOr("SOPHTEAM_CODE_ENGINE", "/Applications/Sophteam.app/Contents/Resources/engine/sophcode-engine"),
 		CodeWorkDir:    envOr("SOPHTEAM_CODE_WORKDIR", cwdOr("/tmp")),

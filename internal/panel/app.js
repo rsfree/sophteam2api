@@ -663,10 +663,38 @@ function quotaCell(a) {
   const age = a.quota_at ? snapAge(a.quota_at) : null;
   let at = '';
   if (age) {
-    const tip = '额度是 Web 会话快照（' + fmtTime(a.quota_at) + '，' + age.txt + '），不随请求自动更新' +
-      (age.stale ? '，已过期' : '') + '；点「补额度」或顶部「批量补额度」刷新';
-    at = '<div class="sub" style="font-size:11px' + (age.stale ? ';color:var(--warn)' : '') + '" title="' + esc(tip) + '">快照 ' +
-      esc(age.txt) + (age.stale ? ' · 不自动更新' : '') + '</div>';
+    // auto：存了 Web 会话 refreshToken 且在调度窗口内（后台定时刷新余额）；
+    // dormant：存了 refreshToken 但不在窗口内（休眠号，入窗后才会自动刷新）。
+    const auto = !!(a.web_refresh && a.in_window);
+    const dormant = !!(a.web_refresh && !a.in_window);
+    let txt, bad = false, tip;
+    if (auto && a.web_error) {
+      bad = true;
+      txt = '快照 ' + age.txt + ' · 自动刷新失败';
+      tip = '已存 Web 会话 refreshToken（后台定时自动刷新余额）；最近一次失败：' + a.web_error +
+        '。点「补额度」粘贴含 refreshToken 的整段 authorized-token 可重试/恢复';
+    } else if (auto && age.stale) {
+      bad = true;
+      txt = '快照 ' + age.txt + ' · 自动刷新未生效';
+      tip = '已存 Web 会话 refreshToken（后台定时自动刷新余额），但快照已超过 2 小时未更新：检查后台日志或重新粘贴会话';
+    } else if (auto) {
+      txt = '自动刷新 · 快照 ' + age.txt;
+      tip = '已存 Web 会话 refreshToken：后台定时用 refreshToken 换新并查一次余额，自动更新快照（' + fmtTime(a.quota_at) + '）';
+    } else if (dormant) {
+      txt = '快照 ' + age.txt + ' · 入窗后自动刷新';
+      tip = '已存 Web 会话 refreshToken；账号不在调度窗口（休眠不接流量），进入窗口后后台会自动刷新余额。快照时间 ' + fmtTime(a.quota_at);
+    } else if (a.web_error) {
+      bad = true;
+      txt = '快照 ' + age.txt + ' · Web 会话失效';
+      tip = 'Web 会话自动刷新已停用：' + a.web_error + '。点「补额度」粘贴含 refreshToken 的整段 authorized-token 可重新启用';
+    } else {
+      bad = age.stale;
+      txt = '快照 ' + age.txt + (bad ? ' · 不自动更新' : '');
+      tip = '额度是 Web 会话快照（' + fmtTime(a.quota_at) + '，' + age.txt + '），不随请求自动更新' + (bad ? '，已过期' : '') +
+        '；粘贴含 refreshToken 的整段 authorized-token 可启用后台自动刷新；点「补额度」或顶部「批量补额度」刷新';
+    }
+    at = '<div class="sub" style="font-size:11px' + (bad ? ';color:var(--warn)' : '') + '" title="' + esc(tip) + '">' +
+      esc(txt) + '</div>';
   }
   return parts.join('<br>') + at;
 }
@@ -701,7 +729,8 @@ function prepaidCell(a) {
   const gift = Number(a.gift) || 0;
   const recharge = Math.max(v - gift, 0);
   const age = a.quota_at ? snapAge(a.quota_at) : null;
-  const tip = age ? ' title="' + esc('快照于 ' + fmtTime(a.quota_at) + '（' + age.txt + '，不自动更新）；点「补额度」刷新') + '"' : '';
+  const auto = !!(a.web_refresh && a.in_window);
+  const tip = age ? ' title="' + esc('快照于 ' + fmtTime(a.quota_at) + '（' + age.txt + '）' + (auto ? '，后台定时自动刷新' : '，不自动更新') + '；点「补额度」可立即刷新') + '"' : '';
   return '<b' + tip + '>¥' + money(v) + '</b><div class="sub" style="font-size:11px">充值 ' + money(recharge) + ' + 赠金 ' + money(gift) + '</div>';
 }
 
@@ -740,16 +769,11 @@ async function codePoolAction(act, id, on) {
     } else if (act === 'reset') {
       await api('/code/accounts/' + encodeURIComponent(id) + '/reset', { method: 'POST' });
     } else if (act === 'quota') {
-      const tok = prompt('粘贴该账号的 Web 会话 access_token（或整段 cookie）以刷新额度：');
-      if (!tok) return;
-      let raw = tok.trim();
-      if (raw.includes('authorized-token=')) {
-        const m = raw.match(/authorized-token=([^;]+)/);
-        if (m) { try { raw = decodeURIComponent(m[1]); } catch (_) {} }
-      }
-      if (raw.startsWith('{')) { try { const d = JSON.parse(raw); raw = d.accessToken || d.access_token || d.token || raw; } catch (_) {} }
-      await api('/code/accounts/' + encodeURIComponent(id) + '/quota', { method: 'POST', body: JSON.stringify({ access_token: raw }) });
-      toast('额度已刷新', 'ok');
+      const raw = prompt('粘贴该账号的 Web 会话（整段 authorized-token cookie / JSON，或 access_token）以刷新额度：\n含 refreshToken 的整段会话会被保存，之后后台定时自动刷新余额。');
+      if (!raw) return;
+      // 原文交给服务端解析（parseWebAuth）：整段 cookie / JSON 才能带出 refreshToken。
+      const r = await api('/code/accounts/' + encodeURIComponent(id) + '/quota', { method: 'POST', body: JSON.stringify({ access_token: raw.trim() }) });
+      toast(r && r.web_refresh ? '额度已刷新 · 已保存 Web 会话（后台自动刷新已启用）' : '额度已刷新（只含 access_token，未启用自动刷新）', 'ok');
     } else if (act === 'del') {
       if (!confirm('从 Code 池删除该账号？')) return;
       await api('/code/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
@@ -761,7 +785,7 @@ async function codePoolAction(act, id, on) {
 }
 
 function openQuotaSync() {
-  openDlg('批量补额度', '每行粘贴一个账号的 Web 会话（整段 cookie / authorized-token JSON / access_token 均可），按会话里的 userId 自动匹配 Code 池账号并刷新额度快照（可用余额 / 预付 / 信控）。最多 50 行。',
+  openDlg('批量补额度', '每行粘贴一个账号的 Web 会话（整段 cookie / authorized-token JSON / access_token 均可），按会话里的 userId 自动匹配 Code 池账号并刷新额度快照（可用余额 / 预付 / 信控）。整段 JSON 里的 refreshToken 会被保存：之后后台定时保活并自动刷新该账号余额（窗口内）。最多 50 行。',
     '<label class="fld"><span class="lb">Web 会话（每行一个）</span><textarea id="cpBatch" rows="6" placeholder="authorized-token=…&#10;authorized-token=…"></textarea></label>' +
     '<div class="state" id="cpBatchState"></div>',
     '<div class="grow"></div><button data-close>取消</button><button class="primary" id="cpBatchGo">开始补额度</button>');
@@ -773,7 +797,7 @@ function openQuotaSync() {
     try {
       const r = await api('/code/accounts/quota-sync', { method: 'POST', body: JSON.stringify({ text }), timeoutMs: 120000 });
       const rows = (r.results || []).map(x => (x.ok ? '✓ ' : '✗ ') + (x.label || x.user_id || '?') +
-        (x.ok ? ('  可用余额 ¥' + money(x.balance) + (x.gift ? '（赠金 ¥' + money(x.gift) + '）' : '')) : ('  ' + (x.error || ''))));
+        (x.ok ? ('  可用余额 ¥' + money(x.balance) + (x.gift ? '（赠金 ¥' + money(x.gift) + '）' : '') + (x.web_saved ? '  [已存 refreshToken，后台自动刷新]' : '')) : ('  ' + (x.error || ''))));
       st.className = 'state ' + (r.updated ? 'ok' : 'err');
       st.style.whiteSpace = 'pre-wrap';
       st.textContent = '成功 ' + r.updated + ' / ' + r.total + '\n' + rows.join('\n');
@@ -785,28 +809,20 @@ function openQuotaSync() {
 }
 
 function openAddCodeAccount() {
-  openDlg('添加账号', '粘贴该账号的 Web 会话（access_token，或整段 cookie / authorized-token JSON）→ 服务端自动走设备授权换 code 凭证并加入 Code 池（不覆盖主账号 SAT）。',
+  openDlg('添加账号', '粘贴该账号的 Web 会话（整段 authorized-token cookie / JSON，或 access_token）→ 服务端自动走设备授权换 code 凭证并加入 Code 池（不覆盖主账号 SAT）。整段 JSON 里的 refreshToken 会被保存，之后后台定时保活并自动刷新余额快照。',
     '<label class="fld"><span class="lb">名称</span><input id="cpLabel" placeholder="例如 用户5314"></label>' +
-    '<label class="fld"><span class="lb">Web 会话 / cookie</span><textarea id="cpToken" rows="3" placeholder="eyJ…  或  authorized-token={…} 整段 cookie"></textarea></label>' +
+    '<label class="fld"><span class="lb">Web 会话 / cookie</span><textarea id="cpToken" rows="3" placeholder="authorized-token={…} 整段 cookie（含 refreshToken 才能自动刷新余额）"></textarea></label>' +
     '<div class="state" id="cpState"></div>',
     '<div class="grow"></div><button data-close>取消</button><button class="primary" id="cpGo">生成并入池</button>');
   const say = (cls, t) => { const el = $('cpState'); if (!el) return; el.className = 'state' + (cls ? ' ' + cls : ''); el.textContent = t || ''; };
   $('cpGo').onclick = async () => {
-    let raw = ($('cpToken').value || '').trim();
+    const raw = ($('cpToken').value || '').trim();
     if (!raw) { say('err', '先粘贴会话'); return; }
-    // 允许直接贴整段 cookie / authorized-token JSON：自动抠出 accessToken
-    if (raw.includes('authorized-token=')) {
-      const m = raw.match(/authorized-token=([^;]+)/);
-      if (m) { try { raw = decodeURIComponent(m[1]); } catch (_) {} }
-    }
-    let token = raw;
-    if (raw.startsWith('{')) {
-      try { const d = JSON.parse(raw); token = d.accessToken || d.access_token || d.token || raw; } catch (_) {}
-    }
+    // 原文交给服务端解析（parseWebAuth）：整段 cookie / JSON 才能带出 refreshToken。
     $('cpGo').disabled = true; say('', '申请设备码 → 会话确认 → 兑换凭证…');
     try {
-      const r = await api('/code/accounts', { method: 'POST', body: JSON.stringify({ access_token: token, label: ($('cpLabel').value || '').trim() }), timeoutMs: 90000 });
-      say('ok', '已入池：' + ((r.account && r.account.label) || '') + '（' + ((r.account && r.account.id) || '') + '）');
+      const r = await api('/code/accounts', { method: 'POST', body: JSON.stringify({ access_token: raw, label: ($('cpLabel').value || '').trim() }), timeoutMs: 90000 });
+      say('ok', '已入池：' + ((r.account && r.account.label) || '') + '（' + ((r.account && r.account.id) || '') + '）' + (r.web_refresh ? ' · 已保存 refreshToken，后台自动刷新余额' : ' · 只含 access_token，未启用自动刷新'));
       await loadCodePool(true);
       setTimeout(closeDlg, 900);
     } catch (e) {

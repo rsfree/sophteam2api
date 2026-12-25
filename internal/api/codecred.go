@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -115,7 +116,8 @@ func (s *Server) codeAccountAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
-	tok := strings.TrimSpace(req.AccessToken)
+	auth := parseWebAuth(req.AccessToken)
+	tok := auth.AccessToken
 	if tok == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺 access_token：先登录官网，把 Web 会话粘进来"})
 		return
@@ -152,13 +154,18 @@ func (s *Server) codeAccountAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": aerr.Error()})
 		return
 	}
+	// 保存含 refreshToken 的 Web 会话：后台定时刷新（一次性轮换）并自动更新额度快照。
+	// 只贴 access_token（无 refreshToken）时存不了保活凭证。
+	if auth.RefreshToken != "" {
+		s.saveWebAuth(view.ID, auth)
+	}
 	// 顺手用同一条 Web 会话查一份额度快照（REWARD credits / 余额）写到账号上；
 	// 失败不影响入池——面板后续会显示实时用量（code 凭证 /me），额度快照只用于展示剩余。
 	if q, qerr := s.quotaFromWebSession(ctx, tok); qerr == nil {
 		s.CodePool.SetQuota(view.ID, q)
 	}
-	log.Printf("[code-pool] 新增账号 %s label=%s", view.ID, view.Label)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": view})
+	log.Printf("[code-pool] 新增账号 %s label=%s web_refresh=%v", view.ID, view.Label, auth.RefreshToken != "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": view, "web_refresh": auth.RefreshToken != ""})
 }
 
 func (s *Server) codeAccountPatch(w http.ResponseWriter, r *http.Request) {
@@ -327,33 +334,133 @@ func jwtUserID(token string) string {
 	return strings.TrimSpace(claims.UserID.String())
 }
 
-// cleanSessionToken 容忍整段 cookie / authorized-token JSON / Bearer 前缀，抠出 access_token。
-func cleanSessionToken(raw string) string {
+// webAuth 是粘贴文本里解析出来的官网 Web 会话（authorized-token cookie / JSON / 纯 access token）。
+type webAuth struct {
+	AccessToken  string
+	RefreshToken string
+	Expires      time.Time
+}
+
+// parseWebAuth 容忍整段 cookie（含 authorized-token=…）、authorized-token JSON、
+// 纯 access token / Bearer 前缀。refreshToken 只有 JSON 形态才带得出来（cookie 值本身是
+// JSON 或其 URL 编码）：只贴 access_token 无法自动保活。
+func parseWebAuth(raw string) webAuth {
 	v := strings.TrimSpace(raw)
 	if v == "" {
-		return ""
+		return webAuth{}
 	}
 	if i := strings.Index(v, "authorized-token="); i >= 0 {
 		rest := v[i+len("authorized-token="):]
 		if j := strings.Index(rest, ";"); j >= 0 {
 			rest = rest[:j]
 		}
-		if un, err := url.QueryUnescape(strings.TrimSpace(rest)); err == nil {
+		rest = strings.TrimSpace(rest)
+		if un, err := url.QueryUnescape(rest); err == nil && un != "" {
 			v = un
+		} else {
+			v = rest
 		}
 	}
+	v = strings.TrimSpace(v)
 	if strings.HasPrefix(v, "{") {
 		var d map[string]any
 		if json.Unmarshal([]byte(v), &d) == nil {
+			var out webAuth
 			for _, k := range []string{"accessToken", "access_token", "token"} {
 				if sv, ok := d[k].(string); ok && sv != "" {
-					return sv
+					out.AccessToken = strings.TrimSpace(sv)
+					break
 				}
+			}
+			for _, k := range []string{"refreshToken", "refresh_token"} {
+				if sv, ok := d[k].(string); ok && sv != "" {
+					out.RefreshToken = strings.TrimSpace(sv)
+					break
+				}
+			}
+			for _, k := range []string{"expires", "expiresAt", "accessTokenExpires"} {
+				if t := parseFlexTime(d[k]); !t.IsZero() {
+					out.Expires = t
+					break
+				}
+			}
+			if out.AccessToken != "" {
+				return out
 			}
 		}
 	}
-	v = strings.TrimSpace(strings.TrimPrefix(v, "Bearer "))
-	return v
+	return webAuth{AccessToken: strings.TrimSpace(strings.TrimPrefix(v, "Bearer "))}
+}
+
+// parseFlexTime 解析 cookie 里的 expires（毫秒 / 秒时间戳）或时间字符串。
+func parseFlexTime(v any) time.Time {
+	switch x := v.(type) {
+	case float64:
+		return unixAuto(int64(x))
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return unixAuto(n)
+		}
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return time.Time{}
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return unixAuto(n)
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func unixAuto(n int64) time.Time {
+	if n <= 0 {
+		return time.Time{}
+	}
+	if n < 1e11 { // 秒
+		return time.Unix(n, 0)
+	}
+	return time.UnixMilli(n)
+}
+
+// cleanSessionToken 容忍整段 cookie / authorized-token JSON / Bearer 前缀，抠出 access_token。
+func cleanSessionToken(raw string) string {
+	return parseWebAuth(raw).AccessToken
+}
+
+// saveWebAuth 把解析出的 Web 会话写入账号（供后台自动刷新余额与保活）。只贴 access_token
+// （没有 refreshToken）时不覆盖原有 refreshToken；成功写入会刷新 UpdatedAt，
+// 避免后台紧接着又自动刷一次。返回 true 表示写入成功。
+func (s *Server) saveWebAuth(id string, auth webAuth) bool {
+	if s.CodePool == nil || (auth.AccessToken == "" && auth.RefreshToken == "") {
+		return false
+	}
+	s.webRefreshMu.Lock()
+	defer s.webRefreshMu.Unlock()
+	old, ok := s.CodePool.WebSession(id)
+	if !ok {
+		return false
+	}
+	ws := old
+	if auth.AccessToken != "" {
+		ws.AccessToken = auth.AccessToken
+	}
+	if auth.RefreshToken != "" {
+		ws.RefreshToken = auth.RefreshToken
+	}
+	if !auth.Expires.IsZero() {
+		ws.ExpiresAt = auth.Expires.Format(time.RFC3339)
+	}
+	ws.UpdatedAt = time.Now().Format(time.RFC3339)
+	ws.Error = ""
+	ws.ErrorAt = ""
+	ws.Disabled = false
+	return s.CodePool.SetWebSession(id, ws)
 }
 
 // quotaFromWebSession 用 Web 会话查账号的额度快照（组织 → REWARD credits + 余额）。
@@ -406,7 +513,8 @@ func (s *Server) codeAccountQuota(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
-	tok := strings.TrimSpace(req.AccessToken)
+	auth := parseWebAuth(req.AccessToken)
+	tok := auth.AccessToken
 	if tok == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺 access_token（该账号的 Web 会话）"})
 		return
@@ -423,7 +531,10 @@ func (s *Server) codeAccountQuota(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quota": q})
+	// 顺手保存含 refreshToken 的 Web 会话：之后后台定时轮换保活并自动刷新额度快照。
+	s.saveWebAuth(id, auth)
+	ws, _ := s.CodePool.WebSession(id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quota": q, "web_refresh": ws.RefreshToken != "" && !ws.Disabled})
 }
 
 // codeAccountQuotaSync 批量补额度：每行一段 cookie / access_token，按 JWT userId 自动匹配池内账号。
@@ -464,11 +575,14 @@ func (s *Server) codeAccountQuotaSync(w http.ResponseWriter, r *http.Request) {
 		Error     string  `json:"error,omitempty"`
 		Remain    float64 `json:"remain_credits,omitempty"`
 		Balance   float64 `json:"balance,omitempty"`
+		// WebSaved 该行会话带了 refreshToken 并已保存（后台会自动刷新余额）。
+		WebSaved bool `json:"web_saved,omitempty"`
 	}
 	results := make([]result, 0, len(lines))
 	updated := 0
 	for _, line := range lines {
-		tok := cleanSessionToken(line)
+		auth := parseWebAuth(line)
+		tok := auth.AccessToken
 		uid := jwtUserID(tok)
 		res := result{UserID: uid}
 		if tok == "" || uid == "" {
@@ -492,6 +606,9 @@ func (s *Server) codeAccountQuotaSync(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		s.CodePool.SetQuota(id, q)
+		if s.saveWebAuth(id, auth) && auth.RefreshToken != "" {
+			res.WebSaved = true
+		}
 		res.AccountID, res.OK, res.Remain, res.Balance = id, true, q.RemainCredits, q.Balance
 		updated++
 		results = append(results, res)
