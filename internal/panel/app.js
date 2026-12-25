@@ -660,7 +660,30 @@ function quotaCell(a) {
   if (!parts.length) {
     return a.quota_at ? '<span class="sub">-</span>' : '<span class="tag warn">待补额度</span>';
   }
-  return parts.join('<br>') + (a.quota_at ? '<div class="sub" style="font-size:11px">快照 ' + esc(fmtTime(a.quota_at)) + '</div>' : '');
+  const age = a.quota_at ? snapAge(a.quota_at) : null;
+  let at = '';
+  if (age) {
+    const tip = '额度是 Web 会话快照（' + fmtTime(a.quota_at) + '，' + age.txt + '），不随请求自动更新' +
+      (age.stale ? '，已过期' : '') + '；点「补额度」或顶部「批量补额度」刷新';
+    at = '<div class="sub" style="font-size:11px' + (age.stale ? ';color:var(--warn)' : '') + '" title="' + esc(tip) + '">快照 ' +
+      esc(age.txt) + (age.stale ? ' · 不自动更新' : '') + '</div>';
+  }
+  return parts.join('<br>') + at;
+}
+
+// snapAge 把快照时间换算成相对时长并标记是否过期（≥2h）。
+// 余额来自 Web 会话快照（只有「补额度」或 402 才更新），不会随请求自动变化；
+// 快照过期时必须让人一眼看出数字是旧的，否则会误以为「刷了几万次还没扣费」。
+function snapAge(at) {
+  const t = Date.parse(at || '');
+  if (!t || isNaN(t)) return null;
+  const mins = Math.max(0, Math.floor((Date.now() - t) / 60000));
+  let txt;
+  if (mins < 1) txt = '刚刚';
+  else if (mins < 60) txt = mins + ' 分钟前';
+  else if (mins < 48 * 60) txt = (mins / 60).toFixed(1) + ' 小时前';
+  else txt = Math.floor(mins / 1440) + ' 天前';
+  return { txt: txt, stale: mins >= 120 };
 }
 
 // prepaidCell：预付余额 = 充值余额 + 赠送余额（可用余额扣掉信控）。
@@ -677,7 +700,9 @@ function prepaidCell(a) {
   }
   const gift = Number(a.gift) || 0;
   const recharge = Math.max(v - gift, 0);
-  return '<b>¥' + money(v) + '</b><div class="sub" style="font-size:11px">充值 ' + money(recharge) + ' + 赠金 ' + money(gift) + '</div>';
+  const age = a.quota_at ? snapAge(a.quota_at) : null;
+  const tip = age ? ' title="' + esc('快照于 ' + fmtTime(a.quota_at) + '（' + age.txt + '，不自动更新）；点「补额度」刷新') + '"' : '';
+  return '<b' + tip + '>¥' + money(v) + '</b><div class="sub" style="font-size:11px">充值 ' + money(recharge) + ' + 赠金 ' + money(gift) + '</div>';
 }
 
 function usageCell(a) {

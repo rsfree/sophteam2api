@@ -507,10 +507,13 @@ const y8zI = { quota_credits: 2800, remain_credits: 2799, plan_code: 'REWARD', b
 const dead = { quota_credits: 2600, remain_credits: 2600, plan_code: 'REWARD', balance: 99.38, gift: 0, prepaid: 0, credit_limit: 100, quota_at: '2026-12-14T20:22:25+08:00' };
 const legacy = { quota_credits: 2400, remain_credits: 2400, plan_code: 'REWARD', balance: 99.38, quota_at: '2026-12-14T20:22:25+08:00' };
 const none = {};
+const fresh = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, quota_at: new Date(Date.now() - 30 * 60000).toISOString() };
+const stale = { balance: 100, gift: 5, prepaid: 5, credit_limit: 100, quota_at: new Date(Date.now() - 3 * 3600 * 1000).toISOString() };
 process.stdout.write(JSON.stringify({
   yQuota: c.quotaCell(y8zI), yPre: c.prepaidCell(y8zI),
   dQuota: c.quotaCell(dead), dPre: c.prepaidCell(dead),
   lPre: c.prepaidCell(legacy), nPre: c.prepaidCell(none),
+  fQuota: c.quotaCell(fresh), sQuota: c.quotaCell(stale), fPre: c.prepaidCell(fresh),
 }));`
 	f, err := os.CreateTemp(t.TempDir(), "accounts-prepaid-*.cjs")
 	if err != nil {
@@ -533,6 +536,9 @@ process.stdout.write(JSON.stringify({
 		DPre   string `json:"dPre"`
 		LPre   string `json:"lPre"`
 		NPre   string `json:"nPre"`
+		FQuota string `json:"fQuota"`
+		SQuota string `json:"sQuota"`
+		FPre   string `json:"fPre"`
 	}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("unmarshal: %v\n%s", err, out)
@@ -545,8 +551,8 @@ process.stdout.write(JSON.stringify({
 	if strings.Contains(got.YQuota, "credits") || strings.Contains(got.YQuota, "REWARD") || strings.Contains(got.DQuota, "credits") {
 		t.Errorf("额度列不应展示 Token Plan credits：y=%s d=%s", got.YQuota, got.DQuota)
 	}
-	if !strings.Contains(got.YPre, "<b>¥5.49</b>") || !strings.Contains(got.YPre, "充值 0.00 + 赠金 5.49") {
-		t.Errorf("预付余额列应展示金额与充值/赠金拆分：%s", got.YPre)
+	if !strings.Contains(got.YPre, "<b title=\"") || !strings.Contains(got.YPre, ">¥5.49</b>") || !strings.Contains(got.YPre, "充值 0.00 + 赠金 5.49") {
+		t.Errorf("预付余额列应展示金额与充值/赠金拆分（金额带快照提示）：%s", got.YPre)
 	}
 	if !strings.Contains(got.DQuota, "可用余额 ¥99.38") {
 		t.Errorf("额度列应展示可用余额：%s", got.DQuota)
@@ -559,6 +565,14 @@ process.stdout.write(JSON.stringify({
 	}
 	if !strings.Contains(got.NPre, ">-<") && !strings.Contains(got.NPre, ">-</span>") {
 		t.Errorf("无快照应显示 -：%s", got.NPre)
+	}
+	// 快照新鲜（30 分钟前）：显示相对时长，不标「不自动更新」。
+	if !strings.Contains(got.FQuota, "快照 30 分钟前") || strings.Contains(got.FQuota, "不自动更新") {
+		t.Errorf("新鲜快照应显示相对时长且不警示：%s", got.FQuota)
+	}
+	// 快照过期（3 小时前）：警戒色 + 「不自动更新」，避免误以为余额没扣。
+	if !strings.Contains(got.SQuota, "快照 3.0 小时前") || !strings.Contains(got.SQuota, "不自动更新") || !strings.Contains(got.SQuota, "--warn") {
+		t.Errorf("过期快照应醒目提示不自动更新：%s", got.SQuota)
 	}
 }
 
