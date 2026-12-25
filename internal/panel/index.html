@@ -264,6 +264,19 @@ table.acc.err-pairs td { vertical-align: top; }
 .err-attempts[open] > summary::before { transform: rotate(90deg); }
 .err-attempts > summary .hint { font-size: 11.5px; font-weight: 400; color: var(--ink-3); }
 
+/* ── 福利中心：任务行 ─────────────────────────────────────────────── */
+.taskrow {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(100px, 180px) 48px 92px;
+  gap: 12px; align-items: center; padding: 11px 14px; border-bottom: 1px solid var(--line-soft);
+}
+.taskrow:last-child { border-bottom: none; }
+.taskrow .name { font-weight: 550; }
+.taskrow .meta { color: var(--ink-3); font-size: 11.5px; margin-top: 2px; }
+.bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); border-radius: 2px; transition: width .35s; }
+.bar i.ok { background: var(--ok); } .bar i.warn { background: var(--warn); } .bar i.bad { background: var(--bad); }
+@media (max-width: 720px) { .taskrow { grid-template-columns: minmax(0, 1fr) auto; } .taskrow .num, .taskrow .bar { display: none; } }
+
 /* ── Toast ───────────────────────────────────────────────────────── */
 #toasts { position: fixed; right: 20px; bottom: 20px; z-index: 90; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
 .tst {
@@ -293,6 +306,9 @@ table.acc.err-pairs td { vertical-align: top; }
       <li class="nav-i"><a href="#models" data-view="models">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.4" y="2.6" width="4.4" height="4.4" rx="1"/><rect x="9.2" y="2.6" width="4.4" height="4.4" rx="1"/><rect x="2.4" y="9.4" width="4.4" height="4.4" rx="1"/><rect x="9.2" y="9.4" width="4.4" height="4.4" rx="1"/></svg>
         模型</a></li>
+      <li class="nav-i"><a href="#welfare" data-view="welfare">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13.6S2.4 10.4 2.4 6.4a3 3 0 0 1 5.6-1.5A3 3 0 0 1 13.6 6.4c0 4-5.6 7.2-5.6 7.2z"/></svg>
+        福利中心</a></li>
       <li class="nav-i"><a href="#agent" data-view="agent">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="10" height="8" rx="2"/><path d="M8 2.2V5M5.6 9h.1M10.3 9h.1"/></svg>
         Agent 通道</a></li>
@@ -433,6 +449,30 @@ table.acc.err-pairs td { vertical-align: top; }
           重定向名会出现在 /code/v1/models（与 /v1/models）供客户端发现；目标必须是引擎目录里的模型名或别名；单跳，不支持链式（右边不能再是另一条规则的左边）。按回车可直接保存。<span id="rdModelsErr"></span>
         </div>
         <datalist id="rdModelList"></datalist>
+      </div>
+    </section>
+
+    <!-- ── 福利中心（签到 + 领奖 + 提现到余额；每日自动） ─────────────── -->
+    <section class="view" id="view-welfare" hidden>
+      <div class="stats" id="wfStats"></div>
+      <div class="box" id="wfSessionBox">
+        <header>
+          <h3>会话凭证 <span class="hint">官网 Web 会话（authorized-token cookie）· 服务端落盘 data/welfare.json · refreshToken 轮换后自动回写</span></h3>
+          <div class="grow"></div>
+          <span class="note" id="wfSessionNote">-</span>
+          <button class="xs" id="wfBtnSession">填入凭证</button>
+        </header>
+      </div>
+      <div class="box">
+        <header>
+          <h3>每日任务 <span class="hint" id="wfQuotaHint"></span></h3>
+          <div class="grow"></div>
+          <button class="xs" id="wfBtnCheckIn">签到</button>
+          <button class="xs" id="wfBtnClaimAll">领取全部</button>
+          <button class="xs" id="wfBtnWithdraw" title="把福利 token 全部提现到组织余额（500,000 tokens = ¥1，不可逆）">提现到余额</button>
+          <button class="xs primary" id="wfBtnDaily">一键日常</button>
+        </header>
+        <div id="wfTasks"></div>
       </div>
     </section>
 

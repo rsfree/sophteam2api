@@ -21,6 +21,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/sat"
+	"github.com/rsfree/sophteam2api/internal/welfare"
 )
 
 // Server 管理面。
@@ -59,6 +60,9 @@ type Server struct {
 	// Redirects 面板「模型重定向」规则（data/redirects.json）：客户端模型名 →
 	// 引擎目录里的模型名，作用于 /code/v1 推理与 /code/v1/models 发现。nil = 未启用。
 	Redirects *modelredirect.Store
+	// Welfare 福利中心（签到 + 领奖 + 提现到余额）：官网 Web 会话 JWT（data/welfare.json）；
+	// nil = 未启用（管理接口 503）。
+	Welfare *welfare.Service
 	// CodeAllowLocalKey 允许 /code/v1 同时接受环境里的 LOCAL_KEY（默认 false）。
 	// 面板新建的 API 密钥不受此开关影响，始终可用于 /code/v1。
 	CodeAllowLocalKey bool
@@ -100,6 +104,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		s.registerKeys(mux, p)
 		s.registerRedirects(mux, p)
 		s.registerAgent(mux, p)
+		s.registerWelfare(mux, p)
 	}
 }
 

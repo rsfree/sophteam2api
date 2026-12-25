@@ -33,6 +33,10 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		// 调度控件：mode（fill 紧着刷 / rr 轮询）+ batch（调度窗口大小）
 		`id="cpMode"`, `id="cpBatch"`, `id="cpSchedHint"`, `value="fill"`, `value="rr"`,
 		`紧着刷 fill`, `轮询 rr`, `>调度`, `>批次`,
+		// 福利中心（最小范围恢复：签到 + 领奖 + 提现到余额）
+		`data-view="welfare"`, `href="#welfare"`, `id="view-welfare"`, `id="wfStats"`, `id="wfSessionNote"`,
+		`id="wfBtnSession"`, `id="wfTasks"`, `id="wfBtnCheckIn"`, `id="wfBtnClaimAll"`, `id="wfBtnWithdraw"`, `id="wfBtnDaily"`,
+		`taskrow`,
 		// SophTeam Agent 通道视图（/agent/v1）
 		`data-view="agent"`, `id="view-agent"`, `id="agStats"`, `id="agRows"`, `id="agModels"`, `id="agNew"`, `id="agReload"`,
 		`可用余额 = 充值 + 赠送 + 信控 − 欠费`,
@@ -60,10 +64,12 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		}
 	}
 	for _, gone := range []string{
-		`id="view-welfare"`, `id="view-sessions"`, `id="view-billing"`,
+		`id="view-sessions"`, `id="view-billing"`,
 		`id="view-plan"`, `id="view-codes"`, `id="view-sat"`, `id="view-code"`,
-		`data-view="welfare"`, `data-view="sessions"`, `data-view="billing"`,
+		`data-view="sessions"`, `data-view="billing"`,
 		`data-view="plan"`, `data-view="codes"`, `data-view="sat"`, `data-view="code"`,
+		// 福利中心只恢复「签到 + 领奖 + 提现」：交互时长任务与邀请视图不再有。
+		`id="wfBtnInteractStart"`, `id="wfInviteStats"`, `id="wfBtnBind"`, `data-interact`,
 	} {
 		if strings.Contains(html, gone) {
 			t.Errorf("index.html 不应再包含旧视图 %s", gone)
@@ -83,6 +89,13 @@ func TestPanelScriptWiring(t *testing.T) {
 		// 调度策略控件：同步 / 保存（PATCH /code/schedule）+ 窗口内账号「调度中」标签
 		"function syncScheduleUi(", "async function saveSchedule(", "api('/code/schedule'", "--",
 		"method: 'PATCH'", "调度中", "in_window", "cpMode", "cpBatch", "cpSchedHint",
+		// 福利中心（签到 + 领奖 + 提现到余额）：加载 / 渲染 / 四项操作 / 填入凭证
+		"async function loadWelfare(", "function renderWelfare(", "function renderWelfareEmpty(",
+		"async function wfCheckIn(", "async function wfClaimAll(", "async function wfClaim(",
+		"async function wfWithdraw(", "async function wfDaily(", "function openWelfareSession(",
+		"api('/welfare'", "api('/welfare/checkin'", "api('/welfare/claim'", "api('/welfare/withdraw'",
+		"api('/welfare/daily'", "api('/welfare/session'", "welfare:  {", "ttl: '福利中心'",
+		"wfBtnWithdraw", "提现到余额", "data-claim",
 		// SophTeam Agent 通道（/agent/v1）；服务端暂停（SOPHTEAM_AGENT_ENABLED=false）时
 		// healthz.agent.paused 会隐藏入口与视图，直接访问 #agent 回落账号池。
 		"async function loadAgent(", "function renderAgent(", "function openAgentAdd(", "agentAccountAction(",
@@ -122,8 +135,10 @@ func TestPanelScriptWiring(t *testing.T) {
 		}
 	}
 	for _, gone := range []string{
-		"/welfare", "/sessions", "/growth", "/billing", "/plan",
+		"/sessions", "/growth", "/billing", "/plan",
 		"/onboard", "/sat/", "/code/credential", "genCodeCred",
+		// 福利中心未恢复的部分（交互时长任务 / 邀请）：前端不应残留调用
+		"/welfare/interact", "/welfare/invite", "wfInteract(", "loadInvite(", "wfBind(",
 	} {
 		if strings.Contains(js, gone) {
 			t.Errorf("app.js 不应再调用已删除接口 %s", gone)
@@ -864,7 +879,7 @@ const ctx2 = {
   VIEWS: { accounts: { ttl: '账号池', meta: 'm', action: 'a' }, agent: { ttl: 'Agent 通道', meta: 'm', action: 'a' } },
   location: { hash: '#agent' },
   history: { replaceState: (_a, _b, u) => { replaced = u; } },
-  clearTimeout: () => {}, logsTimer: null, cpTimer: null,
+  clearTimeout: () => {}, logsTimer: null, cpTimer: null, welfareTimer: null,
   loadView: v => { loaded = v; },
   agentPaused: true,
 };

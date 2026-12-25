@@ -29,6 +29,7 @@ import (
 	"github.com/rsfree/sophteam2api/internal/onboard"
 	"github.com/rsfree/sophteam2api/internal/reqlog"
 	"github.com/rsfree/sophteam2api/internal/sat"
+	"github.com/rsfree/sophteam2api/internal/welfare"
 )
 
 // version 由构建时注入：-ldflags "-X main.version=vX.Y.Z"
@@ -105,6 +106,18 @@ type config struct {
 	// RedirectsFile 模型重定向规则（面板「模型重定向」）存储文件；默认 data/redirects.json。
 	RedirectsFile string
 	ReqLogSize    int
+
+	// 福利中心（最小范围：签到 + 领奖 + 提现到余额）。SOPHTEAM_WELFARE_AUTO 同时控制
+	// 自动签到与自动领奖；SOPHTEAM_WELFARE_WITHDRAW 控制自动提现（余额>0 时全部提现到组织余额）。
+	WelfareState    string
+	WelfareAuto     bool
+	WelfareHour     int
+	WelfareClaimMin int
+	WelfareWithdraw bool
+	// SessionToken / RefreshToken 旧的静态 Web 会话（.env SOPHTEAM_SESSION_TOKEN / REFRESH_TOKEN）：
+	// 只在 welfare.json 里没有任何会话时兜底，绝不覆盖状态文件里轮换后的有效会话。
+	SessionToken string
+	RefreshToken string
 }
 
 func main() {
@@ -191,6 +204,32 @@ func main() {
 		log.Printf("[agent] Agent 通道已暂停（SOPHTEAM_AGENT_ENABLED=false）：不加载账号，/agent/v1 返回 503 agent_paused")
 	}
 
+	// 福利中心（签到 + 领奖 + 提现到余额）：官网 Web 会话 JWT（data/welfare.json，0600；
+	// refreshToken 一次性轮换，刷新即写回）。调度见 welfare.RunScheduler。
+	welfareSvc := welfare.New(welfare.Config{
+		Base:          cfg.PlatformBase,
+		HTTP:          &http.Client{Timeout: 30 * time.Second},
+		AutoCheckIn:   cfg.WelfareAuto,
+		CheckInHour:   cfg.WelfareHour,
+		AutoClaim:     cfg.WelfareAuto,
+		ClaimInterval: time.Duration(cfg.WelfareClaimMin) * time.Minute,
+		AutoWithdraw:  cfg.WelfareWithdraw,
+		Logf:          log.Printf,
+	}, cfg.WelfareState)
+	if err := welfareSvc.Load(); err != nil {
+		log.Printf("[welfare] 读取状态失败: %v", err)
+	}
+	if !welfareSvc.HasSession() && (cfg.SessionToken != "" || cfg.RefreshToken != "") {
+		// 只有状态文件里没会话时才用 .env 的静态会话兜底（旧 token 多半已随轮换失效）。
+		welfareSvc.Client().SetTokens(cfg.SessionToken, cfg.RefreshToken, time.Time{})
+	}
+	{
+		ws := welfareSvc.WebSession()
+		log.Printf("[welfare] 会话=%v（access=%v refresh=%v）· 自动签到=%v（%02d:00）自动领取=%v（每 %dm）自动提现=%v · 状态文件 %s",
+			welfareSvc.HasSession(), ws.HasAccess, ws.HasRefresh, cfg.WelfareAuto, cfg.WelfareHour,
+			cfg.WelfareAuto, cfg.WelfareClaimMin, cfg.WelfareWithdraw, cfg.WelfareState)
+	}
+
 	// 编码代理：官方 SophCode 引擎 + 服务账号凭证（= Sophcode 页签同一条链路）。
 	codeRunner := code.New(code.Config{
 		EnginePath:        cfg.CodeEngine,
@@ -223,6 +262,7 @@ func main() {
 		ErrStats:          errStats,
 		Keys:              keyStore,
 		Redirects:         redirectStore,
+		Welfare:           welfareSvc,
 		CodeAllowLocalKey: cfg.CodeAllowLocalKey,
 		Chat: api.ChatPolicy{
 			WorkRoot:   cfg.ChatWorkRoot,
@@ -269,6 +309,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// 福利中心调度：到点自动签到 → 领奖 → 提现到余额（每分钟检查一次，见 welfare.RunScheduler）。
+	go welfareSvc.RunScheduler(ctx)
 
 	agentNote := "Agent 已暂停"
 	if agentPool != nil {
@@ -352,6 +395,15 @@ func loadConfig() config {
 		KeysFile:      envOr("SOPHTEAM_KEYS_FILE", "data/keys.json"),
 		RedirectsFile: envOr("SOPHTEAM_REDIRECTS_FILE", "data/redirects.json"),
 		ReqLogSize:    envInt("SOPHTEAM_REQLOG_SIZE", 2000),
+
+		// 福利中心（签到 + 领奖 + 提现到余额）：默认自动；状态文件默认 data/welfare.json。
+		WelfareState:    envOr("SOPHTEAM_WELFARE_STATE", filepath.Join(filepath.Dir(envOr("SOPHTEAM_SAT_STATE", "data/sat.json")), "welfare.json")),
+		WelfareAuto:     envBool("SOPHTEAM_WELFARE_AUTO", true),
+		WelfareHour:     envInt("SOPHTEAM_WELFARE_CHECKIN_HOUR", 9),
+		WelfareClaimMin: envInt("SOPHTEAM_WELFARE_CLAIM_MINUTES", 30),
+		WelfareWithdraw: envBool("SOPHTEAM_WELFARE_WITHDRAW", true),
+		SessionToken:    envOr("SOPHTEAM_SESSION_TOKEN", ""),
+		RefreshToken:    envOr("SOPHTEAM_REFRESH_TOKEN", ""),
 	}
 	// 推理中继默认跟随主上游（SAT 中继地址）；可用 SOPHTEAM_SAT_RELAY_BASE 覆盖。
 	c.SATRelay = strings.TrimRight(envOr("SOPHTEAM_SAT_RELAY_BASE", "https://www.sophnet.com/api/open-apis"), "/")

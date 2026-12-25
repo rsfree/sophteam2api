@@ -165,6 +165,28 @@ curl -s https://sophteam.1task.cn/agent/v1/chat/completions \
   -d '{"model":"GLM-5.3","messages":[{"role":"user","content":"只回复两个字：收到"}]}'
 ```
 
+### 2.4 福利中心（签到 + 领奖 + 提现到余额；2026-12-25 最小范围恢复）
+
+官网 `https://www.sophnet.com/organization/welfare` 的活动（用**官网 Web 会话 JWT** 鉴权，与
+Code 池的 SAT / Agent 是两套凭证）。只恢复三项能力：**每日签到、领取任务奖励、提现到余额**；
+旧版的「bot 交互时长任务」与「邀请」不再恢复（见 §10）。
+
+- **会话**：`data/welfare.json`（`SOPHTEAM_WELFARE_STATE`，0600）存 Web 会话（accessToken +
+  refreshToken + expires）。`refreshToken` 一次性轮换，刷新后立即写回；401 自动刷新重试。
+  面板「福利中心 → 填入凭证」粘贴整段 `authorized-token` cookie（含 `authorized-token=`）或 JSON
+  即可（服务端用一次只读快照校验，失败不覆盖原会话）。`.env` 里的 `SOPHTEAM_SESSION_TOKEN` /
+  `SOPHTEAM_REFRESH_TOKEN` 仅在状态文件无会话时兜底，不覆盖轮换后的会话。
+- **自动调度**（`welfare.RunScheduler`，每分钟检查）：每天 `SOPHTEAM_WELFARE_CHECKIN_HOUR`
+  （默认 9 点，本地时区）后执行「签到 → 领取全部可领奖励 → 余额 > 0 则全部提现」；之后每
+  `SOPHTEAM_WELFARE_CLAIM_MINUTES`（默认 30 分钟）检查一次领取与提现。签到失败 / 提现失败按
+  1,2,4,8,16,32 分钟退避重试，只有全部成功才推进 `last_daily_date`（当天不漏签）。
+- **提现口径**：`POST /api/sys/checkin/token/withdraw` body `{}` = **全部提现**，500,000 tokens = ¥1
+  （服务端回 `tokensPerCny`），进**组织余额**（抵扣欠费 / 增加预付余额），**不可逆**。余额为 0 时
+  不调用上游提现接口（先读一次快照判断）。
+- **与 Code 池 / Agent 的 refreshToken 冲突**：同一份登录 cookie 的 refreshToken 一次性轮换，
+  不能同时给两个模块用（谁先刷谁把对方作废）。福利中心用独立的 `data/welfare.json` 会话
+  （当前是旧福利账号 userId 217041，余额约 ¥0.x 量级）；窗口号 / Agent 账号的会话不要混用。
+
 ## 3. 端点
 
 | 方法 | 路径 | 说明 |
@@ -199,6 +221,12 @@ curl -s https://sophteam.1task.cn/agent/v1/chat/completions \
 | POST | `/panel/api/agent/accounts` | 添加 Agent 账号：`{label, cookie}`（authorized-token cookie）或 `{label, access_token, refresh_token}` |
 | PATCH \| DELETE | `/panel/api/agent/accounts/{id}` | 启停（`{"enabled":bool}`）/ 删除 |
 | POST | `/panel/api/agent/accounts/{id}/refresh` | 清错误并重新发现 Agent（频道 / 模型缓存） |
+| GET | `/panel/api/welfare` | 福利中心状态：Web 会话（脱敏）+ 上游快照（签到/任务/token 余额）+ 调度状态（见 §2.4） |
+| POST | `/panel/api/welfare/checkin` | 手动签到（今日已签到视为幂等成功） |
+| POST | `/panel/api/welfare/claim` | 领取任务奖励 `{task_key?}`（省略 = 领取全部可领项） |
+| POST | `/panel/api/welfare/withdraw` | 把福利 token 全部提现到组织余额（余额 0 不调上游）；重提规则见 §2.4 |
+| POST | `/panel/api/welfare/daily` | 一键日常：签到 + 领奖 + 提现到余额 |
+| POST | `/panel/api/welfare/session` | 填入 / 更新福利 Web 会话 `{cookie}` 或 `{access_token, refresh_token}`（只读快照校验后落盘） |
 
 管理接口要求 `SOPHTEAM_ADMIN_KEY`（`Authorization: Bearer` 或 `x-api-key`）。`/admin/*` 是旧路径
 别名，公网入口层 `return 404`，只供 SSH 隧道内使用。面板页面本身不放密钥，401 时弹出密钥框。
@@ -211,6 +239,7 @@ curl -s https://sophteam.1task.cn/agent/v1/chat/completions \
 |---|---|---|
 | **账号池** | `#accounts` | Code 池统计（含可用号数和预付合计，旧快照按赠金近似时标注个数）；**调度控件**「调度」（`紧着刷 fill` / `轮询 rr`）+「批次」（batch 窗口大小，1–9999）改完即保存（PATCH `/panel/api/code/schedule`）；当前调度窗口内的账号名称旁带绿色「先刷 N」标签；冷却标签显示「冷却至 … · 连败 N」（连败>1 时），悬停看上次错误与退避说明；账号表（名称/已登录/租约/状态/额度/**预付余额**/用量/请求-错误/最近使用/到期/操作：禁用·清冷却·补额度·删除），**列头点击排序**（三态循环：升序 → 降序 → 池内顺序；可排序列：名称、已登录、状态、额度、预付余额、请求/错误、最近使用、到期；旧快照未知的预付余额始终排最后；排序偏好存 localStorage）；**底部分页条**（每页 20/50/100/全部，首页·上一页·下一页·末页，显示「第 a–b 个 / 共 N 个 · 第 x / y 页」；数据每 10 秒刷新不跳页）；**右上「添加账号」**（贴 Web 会话 → 设备授权 → 入池）；「清全部冷却」「批量补额度」；最近动态。**预付余额** = 充值余额 + 赠送余额（快照里由可用余额扣掉信控额度得出），租约准入只看这一项：`0` 显示红色「¥0 无预付」（取 SAT 恒 402），旧快照无该字段显示「未知」，点「补额度」刷新后出现 |
 | **模型** | `#models` | 参考 xhx2api `#models`：模型目录表（模型 ID + 显示名 / 倍率（含原价划线）/ 标签（默认·1M 窗口·场景）/ 可用窗口 / 最大输入 / 最大输出 / 实测（请求日志中的中位耗时与失败数））；筛选条：搜索、特征（默认 / 支持 1M 窗口 / 低倍率 ≤0.5×）、排序（引擎默认 / 倍率 / 最大输入 / 最大输出 / 名称）、重置；点模型 ID 可复制；「从引擎刷新」重新做 initialize 握手。同页下方「**模型重定向**」：左边客户端调用名 → 右边引擎模型名（带目录 datalist 下拉），`+ 添加一行` / 删除行 / `保存重定向`（回车即保存），保存后下一个请求即按新映射改写（见 §2.2） |
+| **福利中心** | `#welfare` | 最小范围（签到 + 领奖 + 提现到余额）：统计卡（Token 余额/¥、连续签到、今日签到、今日可得、累计获得、累计提现）；会话凭证状态（含 refreshToken / access 尾号 / 到期）+「填入凭证」；每日任务列表（进度条 / 领取按钮；未完成的任务只展示不提供交互任务入口）；按钮「签到 / 领取全部 / 提现到余额（确认后全部提现，不可逆）/ 一键日常」；顶部提示自动调度状态（自动签到时间、检查领取间隔、自动提现开关、上次日常）|
 | **Agent 通道** | `#agent` | SophTeam Agent 池（`/agent/v1`）：统计卡（账号 / 启用 / Agent / 空闲 / 忙碌 / 请求 / 错误）；账号表（名称 / 会话状态与到期 / 名下 Agent 及当前模型与忙闲 / 请求-错误 / 最近使用 / 操作：禁用·刷新·删除）；右上「添加账号」粘贴 authorized-token cookie；下方「可用模型」按目录列出显示名与倍率（`/agent/v1/models` 同源） |
 | 请求日志 | `#logs` | 累计统计卡；请求明细表（时间/路径/模型/**账号**/状态/延迟/Token/缓存命中/credits/错误），每 5 秒自动刷新，支持只看失败与搜索 |
 | 错误分布 | `#errors` | 双列对照「上游原始错误 \| 客户端看到的错误」+ 下方折叠「上游尝试级明细」；窗口 1h/6h/24h（见 §6） |
@@ -336,6 +365,11 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 | `SOPHTEAM_AGENT_MODEL` | `GLM-5.3` | `/agent/v1` 请求省略 `model`（或写 `auto`）时的默认模型 |
 | `SOPHTEAM_AGENT_TIMEOUT` | `300` | 单次 Agent 对话超时（秒，等待回复） |
 | `SOPHTEAM_AGENT_ENABLED` | `true` | Agent 通道总开关；`false` = 暂停（不加载 Agent 池、`/agent/v1` 返回 503 `agent_paused`、面板隐藏 Agent 视图；`agent-accounts.json` 保留） |
+| `SOPHTEAM_WELFARE_STATE` | `data/welfare.json` | 福利中心 Web 会话状态（access/refresh token，0600；refreshToken 轮换后自动写回） |
+| `SOPHTEAM_WELFARE_AUTO` | `true` | 福利自动任务总开关（同时控制自动签到与自动领奖；`false` 只手动） |
+| `SOPHTEAM_WELFARE_CHECKIN_HOUR` | `9` | 每天自动签到的整点（本地时区） |
+| `SOPHTEAM_WELFARE_CLAIM_MINUTES` | `30` | 检查可领取奖励 / 自动提现的间隔（分钟） |
+| `SOPHTEAM_WELFARE_WITHDRAW` | `true` | 余额 > 0 时自动全部提现到组织余额（500,000 tokens = ¥1，不可逆）；`false` 只手动提现 |
 | `SOPHTEAM_REDIRECTS_FILE` | `data/redirects.json` | 面板「模型重定向」规则文件（0600）；保存即生效 |
 | `SOPHTEAM_HOST` / `SOPHTEAM_PORT` | `127.0.0.1` / `8788` | 监听地址 |
 | `SOPHTEAM_PLATFORM_BASE` | `https://www.sophnet.com` | 平台业务域（设备授权 / 额度快照） |
@@ -379,7 +413,7 @@ stkp 属于旧号池（`/v1`）的订阅密钥，本服务已不维护号池，�
 ## 10. 已移除的能力（历史）
 
 号池数据面 `/v1/*`（stkp / 3ae_ 多密钥状态机与 OpenAI / Anthropic / Responses 转发）、SAT 直连 `/sat/v1/*`、
-福利中心（签到 / 任务 / 交互 / 邀请）、Web 会话池与增长域、套餐、账单与用量、
+福利中心（签到 / 任务 / 交互 / 邀请；2026-12-25 已按最小范围恢复**签到 + 领奖 + 提现到余额**，见 §2.4；交互时长任务与邀请仍移除）、Web 会话池与增长域、套餐、账单与用量、
 一键接入 `/panel/api/onboard`、接码、SMTP。相关逆向与设计笔记仍留在 `recon/`、`docs/` 作为历史参考。
 
 > 注：旧版「调用密钥」曾随号池一起移除，现已作为面板「配置 → API 密钥」恢复（`#keys`，

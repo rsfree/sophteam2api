@@ -190,6 +190,7 @@ async function api(path, opts = {}) {
 const VIEWS = {
   accounts: { ttl: '账号池', meta: 'Code 池 · 多账号 SAT 凭证 · /code/v1 轮询选号，失败自动冷却换号', action: '添加账号' },
   models:   { ttl: '模型', meta: '引擎目录 · 倍率 · 窗口 · 实测', action: '刷新' },
+  welfare:  { ttl: '福利中心', meta: '每日签到 · 领奖 · 提现到余额（500,000 tokens = ¥1）· 每天自动', action: '一键日常' },
   agent:    { ttl: 'Agent 通道', meta: 'SophTeam Agent · /agent/v1 · 信控额度（SOPHTEAM）· Web 会话 → 团队域 Agent', action: '刷新' },
   logs:     { ttl: '请求日志', meta: 'Code 通道请求明细 · 每次请求用了哪个账号', action: '刷新' },
   errors:   { ttl: '错误分布', meta: '上游原始错误 → 客户端看到的错误', action: '刷新' },
@@ -221,6 +222,7 @@ function showView(v) {
   if (location.hash.slice(1) !== v) history.replaceState(null, '', '#' + v);
   clearTimeout(logsTimer); logsTimer = null;
   clearTimeout(cpTimer); cpTimer = null;
+  clearTimeout(welfareTimer); welfareTimer = null;
   loadView(v);
 }
 
@@ -232,6 +234,7 @@ async function loadView(v, force) {
   try {
     if (v === 'accounts') await loadCodePool();
     else if (v === 'models') await loadModelsView(false);
+    else if (v === 'welfare') await loadWelfare();
     else if (v === 'agent') await loadAgent();
     else if (v === 'logs') await loadLogs();
     else if (v === 'errors') await loadErrorStats();
@@ -1350,6 +1353,7 @@ function openAgentAdd() {
 function topAction() {
   if (view === 'accounts') openAddCodeAccount();
   else if (view === 'models') loadModelsView(true);
+  else if (view === 'welfare') wfDaily();
   else if (view === 'agent') loadAgent(true).catch(e => { if (e.status !== 401) toast(e.message || '加载失败', 'err'); });
   else if (view === 'logs') loadLogs();
   else if (view === 'errors') loadErrorStats();
@@ -1377,6 +1381,11 @@ function bind() {
   });
   $('cpNew').onclick = openAddCodeAccount;
   $('cpUsage').onclick = refreshCodeUsage;
+  $('wfBtnSession').onclick = openWelfareSession;
+  $('wfBtnCheckIn').onclick = wfCheckIn;
+  $('wfBtnClaimAll').onclick = wfClaimAll;
+  $('wfBtnWithdraw').onclick = wfWithdraw;
+  $('wfBtnDaily').onclick = wfDaily;
   cpBindSortHeaders();
   document.addEventListener('visibilitychange', codePoolVisibility);
   $('cpQuotaSync').onclick = openQuotaSync;
@@ -1431,6 +1440,175 @@ function bind() {
     const v = location.hash.slice(1);
     if (v && v !== view) showView(v);
   });
+}
+
+/* ── 福利中心（签到 + 领奖 + 提现到余额）─────────────────────────────
+   最小范围恢复：只做 签到 / 领奖 / 提现到余额；定时任务由服务端调度（每天 CheckInHour
+   自动签到 + 自动领奖 + 自动提现，配置见 sophteam.1taskapi .env SOPHTEAM_WELFARE_*）。
+   500,000 tokens = ¥1（提现进组织余额，不可逆）。 */
+let welfareData = null, welfareTimer = null;
+const WELFARE_TOKENS_PER_CNY = 500000;
+
+function wfCny(v) { return '¥' + ((Number(v) || 0) / WELFARE_TOKENS_PER_CNY).toFixed(2); }
+function wfMmss(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m + '分' + (s < 10 ? '0' : '') + s + '秒';
+}
+
+async function loadWelfare() {
+  try {
+    welfareData = await api('/welfare', { quiet: true });
+    renderWelfare();
+  } catch (e) {
+    welfareData = null;
+    if (e.status === 409) {
+      renderWelfareEmpty('未配置会话凭证', '点右上「填入凭证」粘贴官网 authorized-token cookie（整段，含 refreshToken 才会自动续期）。');
+    } else if (e.status === 502 || e.status === 401) {
+      renderWelfareEmpty('会话已失效或上游不可用', e.message || '');
+    } else {
+      renderWelfareEmpty('福利数据不可用', e.message || '');
+    }
+  }
+}
+
+function renderWelfareEmpty(title, desc) {
+  $('wfStats').innerHTML = '';
+  $('wfTasks').innerHTML = '<div class="empty"><div class="big">' + esc(title) + '</div>' + esc(desc) + '</div>';
+  $('wfQuotaHint').textContent = '';
+  $('wfSessionNote').textContent = '未配置';
+}
+
+function renderWelfare() {
+  const d = welfareData || {};
+  const s = d.snapshot || {}, sch = d.scheduler || {}, sess = d.session || {};
+  $('wfStats').innerHTML = [
+    ['Token 余额 ' + wfCny(s.balance), fmt(s.balance), ''],
+    ['连续签到', (s.continuous_days || 0) + ' 天', s.continuous_days >= 3 ? 'good' : ''],
+    ['今日签到', s.today_checked_in ? '已完成' : '未签到', s.today_checked_in ? 'good' : 'warn'],
+    ['今日可得', fmt((s.today_reward || 0) + (s.today_milestone || 0)), ''],
+    ['累计获得 ' + wfCny(s.total_earned), fmt(s.total_earned), ''],
+    ['累计提现 ' + wfCny(s.total_withdrawn), fmt(s.total_withdrawn), ''],
+  ].map(([k, v, cls]) =>
+    '<div class="stat ' + cls + '"><div class="v">' + esc(v) + '</div><div class="k">' + esc(k) + '</div></div>').join('');
+
+  $('wfQuotaHint').textContent =
+    (sch.auto_check_in ? ('自动签到 每天 ' + String(sch.check_in_hour).padStart(2, '0') + ':00') : '自动签到 关闭') +
+    ' · 每 ' + Math.round((sch.claim_interval_sec || 0) / 60) + ' 分钟检查领取' +
+    (sch.auto_withdraw ? ' · 自动提现到余额' : ' · 自动提现 关闭') +
+    (sch.last_daily_date ? ' · 上次日常 ' + sch.last_daily_date : '') +
+    (sch.withdrawn_cny ? ' · 本机累计提现 ¥' + Number(sch.withdrawn_cny).toFixed(2) : '');
+
+  const exp = sess.expires_at && sess.has_access ? fmtTime(sess.expires_at) : '';
+  $('wfSessionNote').textContent = sess.has_refresh
+    ? ('含 refreshToken · access 尾号 ' + (sess.access_tail || '????') + (exp ? ' · 到期 ' + exp : ''))
+    : (sess.has_access ? '仅 access token（无 refreshToken）' : '未配置');
+
+  const rows = (s.tasks || []).map(t => {
+    const pct = t.threshold > 0 ? Math.min(100, Math.round(t.progress * 100 / t.threshold)) : 0;
+    const mine = t.type === 'RECHARGE'
+      ? '¥' + (t.progress / 100) + ' / ¥' + (t.threshold / 100)
+      : wfMmss(t.progress) + ' / ' + wfMmss(t.threshold);
+    let btn;
+    if (t.rewarded) btn = '<button class="xs" disabled>已领取</button>';
+    else if (t.completed) btn = '<button class="xs primary" data-claim="' + esc(t.key) + '">领取</button>';
+    else btn = '<button class="xs" disabled title="本服务只恢复签到/领奖/提现；交互时长任务请到官网完成">未完成</button>';
+    const barCls = t.rewarded ? 'ok' : (t.completed ? '' : (pct > 0 ? 'warn' : ''));
+    return '<div class="taskrow">' +
+      '<div><div class="name">' + esc(t.name) + '</div><div class="meta">' + esc(mine) + ' · 奖励 ' + fmt(t.reward_tokens) + ' tokens</div></div>' +
+      '<div><div class="bar"><i class="' + barCls + '" style="width:' + pct + '%"></i></div></div>' +
+      '<div class="num sub">' + pct + '%</div>' +
+      '<div style="text-align:right">' + btn + '</div>' +
+      '</div>';
+  }).join('');
+  $('wfTasks').innerHTML = rows || '<div class="empty"><div class="big">暂无任务</div>上游未返回任务列表</div>';
+  $('wfTasks').querySelectorAll('[data-claim]').forEach(b => {
+    b.onclick = () => wfClaim(b.dataset.claim);
+  });
+}
+
+async function wfCheckIn() {
+  try {
+    const r = await api('/welfare/checkin', { method: 'POST', body: '{}', timeoutMs: 60000 });
+    const o = r.outcome || {};
+    toast(o.already ? '今日已签到' : ('签到成功 +' + fmt((o.result || {}).total_reward) + ' tokens'), 'ok');
+    await loadWelfare();
+  } catch (e) { if (e.status !== 401) toast(e.message || '签到失败', 'err'); }
+}
+
+async function wfClaimAll() {
+  try {
+    const r = await api('/welfare/claim', { method: 'POST', body: '{}', timeoutMs: 60000 });
+    const list = r.claimed || [];
+    const okN = list.filter(c => c.ok).length;
+    const gained = list.filter(c => c.ok).reduce((a, c) => a + (c.tokens || 0), 0);
+    toast(okN ? ('领取 ' + okN + ' 项，+' + fmt(gained) + ' tokens') : (list.length ? '没有领取成功（见任务状态）' : '没有可领取的奖励'), 'ok');
+    await loadWelfare();
+  } catch (e) { if (e.status !== 401) toast(e.message || '领取失败', 'err'); }
+}
+
+async function wfClaim(key) {
+  try {
+    const r = await api('/welfare/claim', { method: 'POST', body: JSON.stringify({ task_key: key }), timeoutMs: 60000 });
+    const c = (r.claimed || [])[0] || {};
+    toast(c.ok ? ('领取成功 +' + fmt(c.tokens) + ' tokens') : (c.message || '领取失败'), c.ok ? 'ok' : 'err');
+    await loadWelfare();
+  } catch (e) { if (e.status !== 401) toast(e.message || '领取失败', 'err'); }
+}
+
+async function wfWithdraw() {
+  const s = (welfareData && welfareData.snapshot) || {};
+  const bal = Number(s.balance) || 0;
+  if (bal <= 0) { toast('当前没有可提现的 Token 余额', 'warn'); return; }
+  if (!confirm('把全部 ' + fmt(bal) + ' tokens（' + wfCny(bal) + '）提现到组织余额？\n\n提现不可逆，直接抵扣欠费 / 增加预付余额。')) return;
+  try {
+    const r = await api('/welfare/withdraw', { method: 'POST', body: '{}', timeoutMs: 60000 });
+    const o = r.outcome || {};
+    if (o.ok && o.result) {
+      toast('已提现 ' + fmt(o.result.tokens_withdrawn) + ' tokens → ¥' + Number(o.result.cny_amount || 0).toFixed(4) + ' 到组织余额', 'ok');
+    } else {
+      toast('没有可提现余额', 'warn');
+    }
+    await loadWelfare();
+  } catch (e) { if (e.status !== 401) toast(e.message || '提现失败', 'err'); }
+}
+
+async function wfDaily() {
+  try {
+    const r = await api('/welfare/daily', { method: 'POST', body: '{}', timeoutMs: 120000 });
+    const o = r.outcome || {};
+    const gained = (o.claimed || []).filter(c => c.ok).reduce((a, c) => a + (c.tokens || 0), 0);
+    let msg = '日常完成：' + ((o.check_in || {}).already ? '今日已签到' : '已签到');
+    if (gained) msg += ' · 领取 +' + fmt(gained) + ' tokens';
+    if (o.withdraw && o.withdraw.ok && o.withdraw.result) msg += ' · 提现 ¥' + Number(o.withdraw.result.cny_amount || 0).toFixed(2);
+    const errs = o.errors || [];
+    toast(errs.length ? (msg + ' · ' + errs.join('; ')) : msg, errs.length ? 'warn' : 'ok');
+    await loadWelfare();
+  } catch (e) { if (e.status !== 401) toast(e.message || '一键日常失败', 'err'); }
+}
+
+function openWelfareSession() {
+  openDlg('福利中心 · 会话凭证', '粘贴官网登录后的 Web 会话（整段 authorized-token cookie 或 access_token 均可）。服务端会用一次只读快照校验，校验通过后落盘 data/welfare.json（0600）；refreshToken 一次性轮换，刷新后自动回写。',
+    '<label class="fld"><span class="lb">authorized-token cookie / access_token</span><textarea id="wfCookie" rows="4" placeholder="authorized-token=%7B%22accessToken%22…  或  {"accessToken":"…","refreshToken":"…"}"></textarea></label>' +
+    '<label class="fld"><span class="lb">refresh_token（可选，cookie 里没有时可单独填）</span><input id="wfRefresh" placeholder="单独填 refresh token" autocomplete="off"></label>' +
+    '<div class="sub">取法：Chrome DevTools → Application → Cookies → www.sophnet.com → authorized-token 的值。</div>' +
+    '<div class="state" id="wfSessState"></div>',
+    '<div class="grow"></div><button data-close>取消</button><button class="primary" id="wfSaveSession">保存并校验</button>');
+  $('wfSaveSession').onclick = async () => {
+    const st = $('wfSessState');
+    st.className = 'state'; st.textContent = '校验中…';
+    try {
+      await api('/welfare/session', {
+        method: 'POST', timeoutMs: 60000,
+        body: JSON.stringify({ cookie: ($('wfCookie').value || '').trim(), refresh_token: ($('wfRefresh').value || '').trim() }),
+      });
+      closeDlg();
+      toast('会话凭证已保存并通过校验', 'ok');
+      await loadWelfare();
+    } catch (e) {
+      if (e.status !== 401) { st.className = 'state err'; st.textContent = e.message || '校验失败'; }
+    }
+  };
 }
 
 /* ── 启动 ─────────────────────────────────────────────────────────── */
