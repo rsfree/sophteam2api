@@ -25,6 +25,11 @@ func TestPanelViewsOnlyCodePool(t *testing.T) {
 		`id="cpRows"`, `id="cpNew"`, `id="cpStats"`, `id="cpLog"`, `id="cpResetAll"`,
 		`>预付余额</th>`, // 预付余额（充值+赠送，可用余额扣掉信控）独立列
 		`预付余额正排`,     // 调度排序：干净号优先 → 预付余额正排（少的先刷）
+		// 账号表分页 + 列头排序（点列头三态循环：升序 → 降序 → 池内顺序）
+		`id="cpTable"`, `id="cpPager"`,
+		`data-cpsort="name"`, `data-cpsort="logged"`, `data-cpsort="state"`, `data-cpsort="balance"`,
+		`data-cpsort="prepaid"`, `data-cpsort="requests"`, `data-cpsort="last_used"`, `data-cpsort="expires"`,
+		`点击排序`, `class="acc-pager"`,
 		// 调度控件：mode（fill 紧着刷 / rr 轮询）+ batch（调度窗口大小）
 		`id="cpMode"`, `id="cpBatch"`, `id="cpSchedHint"`, `value="fill"`, `value="rr"`,
 		`紧着刷 fill`, `轮询 rr`, `>调度`, `>批次`,
@@ -79,6 +84,9 @@ func TestPanelScriptWiring(t *testing.T) {
 		// 连败/退避展示（冷却标签带「连败 N」+ title 说明）
 		"fail_streak", "连败 ", "退避随连败次数指数增长",
 		"预付余额少的先刷",
+		// 账号表排序 + 分页
+		"function cpSortAccounts(", "function cpSyncSortHeaders(", "function cpBindSortHeaders(",
+		"function renderCodePager(", "cpPageSize", "data-cppage", "st2api.cpSort", "st2api.cpPageSize",
 		"e.account_label", "loadErrorStats();", "loadCodePool()",
 		"accounts: {", "errors:   {", "ttl: '错误分布'",
 		// 模型视图：加载 / 渲染 / 筛选排序 / 实测统计 / 点击复制
@@ -649,5 +657,114 @@ const next = async ms => {
 	cmd.Stdin = strings.NewReader(string(appJS))
 	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "passed" {
 		t.Fatalf("账号页渲染或轮询失败: %v\n%s", err, out)
+	}
+}
+
+// 账号表分页与列头排序：默认每页 20 条、翻页/每页条数切换、点列头三态循环
+// （升序 → 降序 → 池内顺序）、未知预付排最后、排序/每页条数落 localStorage。
+func TestCodePoolPagingAndSort(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available; skipping paging/sort render check")
+	}
+	script := `const vm = require('vm'), assert = require('node:assert/strict');
+const src = require('fs').readFileSync(0, 'utf8');
+const store = {}, els = {};
+const el = id => els[id] ||= { id, innerHTML: '', textContent: '', value: '', disabled: false,
+  querySelectorAll: () => [], querySelector: () => null,
+  classList: { add() {}, toggle() {} }, addEventListener() {} };
+els.cpPager = { innerHTML: '', querySelectorAll: () => [],
+  querySelector(sel) { return sel === '#cpPageSize' ? (els.cpPager.sel ||= { value: '50', onchange: null }) : null; } };
+const ths = ['name', 'prepaid', 'requests'].map(k => ({
+  attrs: { 'data-cpsort': k }, onclick: null,
+  getAttribute(n) { return this.attrs[n] === undefined ? null : this.attrs[n]; },
+  setAttribute(n, v) { this.attrs[n] = String(v); },
+  removeAttribute(n) { delete this.attrs[n]; },
+}));
+els.cpTable = { querySelectorAll: sel => sel === 'th[data-cpsort]' ? ths : [] };
+const document = { hidden: false, activeElement: null, getElementById: id => el(id),
+  addEventListener() {}, querySelectorAll: () => [] };
+const ctx = vm.createContext({
+  document, addEventListener() {}, console, setTimeout, clearTimeout,
+  localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
+});
+vm.runInContext(src.slice(0, src.lastIndexOf('boot();')), ctx);
+// 26 个账号：默认 20 条/页 → 2 页；含未知 prepaid(旧快照)/冷却/禁用/未登录/0 预付各一个。
+const accounts = [];
+for (let i = 1; i <= 26; i++) {
+  accounts.push({ id: 'a' + String(i).padStart(2, '0'), label: 'user' + i, enabled: true, logged_in: true,
+    prepaid: i, requests: i * 10 });
+}
+Object.assign(accounts[3], { prepaid: null, quota_at: '2026-12-14T00:00:00+08:00', label: 'legacy-acct' });
+Object.assign(accounts[5], { cooling: true, label: 'cooling-acct' });
+Object.assign(accounts[7], { enabled: false, label: 'off-acct' });
+Object.assign(accounts[9], { logged_in: false, label: 'nologin-acct' });
+accounts[10].prepaid = 0;
+const data = { accounts, stats: { available: 1 }, events: [],
+  schedule: { mode: 'rr', batch: 2 } };
+ctx.__data = data; ctx.__els = els; ctx.__ths = ths; ctx.__store = store;
+vm.runInContext(` + "`" + `(function(){
+  const A = (c, msg) => { if (!c) throw new Error(msg); };
+  const els = __els, ths = __ths, store = __store;
+  cpData = __data;
+  cpSort = { key: '', dir: 1 }; cpPage = 1; cpPageSize = 20;
+  renderCodePool();
+  const rowCount = () => (els.cpRows.innerHTML.match(/<tr class=/g) || []).length;
+  // 1) 默认：池内顺序 + 第 1 页 20 条
+  A(rowCount() === 20, '第 1 页应有 20 行，实际 ' + rowCount());
+  A(els.cpPager.innerHTML.includes('第 1–20 个 / 共 26 个 · 第 1 / 2 页'), '分页信息: ' + els.cpPager.innerHTML);
+  A(els.cpRows.innerHTML.includes('off-acct') && !els.cpRows.innerHTML.includes('a21'), '第 1 页应含第 8 个账号 off-acct、不含第 21 个账号 a21');
+  // 2) 第 2 页 6 条
+  cpPage = 2; renderCodePoolRows();
+  A(rowCount() === 6, '第 2 页应有 6 行，实际 ' + rowCount());
+  A(els.cpRows.innerHTML.includes('a21') && els.cpRows.innerHTML.includes('a26'), '第 2 页应含 a21..a26');
+  A(els.cpPager.innerHTML.includes('第 21–26 个 / 共 26 个 · 第 2 / 2 页'), '第 2 页分页信息: ' + els.cpPager.innerHTML);
+  // 3) 页码越界自动夹回最后一页
+  cpPage = 99; renderCodePoolRows();
+  A(cpPage === 2, '越界页码应夹到 2，实际 ' + cpPage);
+  // 4) 排序：预付升序（少→多），未知 prepaid 排最后
+  cpSort = { key: 'prepaid', dir: 1 }; cpPage = 1; renderCodePoolRows();
+  let ord = cpSortAccounts();
+  A(ord[0].prepaid === 0 && ord[0].id === 'a11', '预付升序第一个应是 0 预付的 a11，实际 ' + ord[0].id + '/' + ord[0].prepaid);
+  A(ord[ord.length - 1].prepaid === null && ord[ord.length - 1].id === 'a04', '未知预付应排最后，实际 ' + ord[ord.length - 1].id);
+  A(ord[ord.length - 2].prepaid === 26, '未知之前应是最大预付 26');
+  // 预付降序：未知仍在最后
+  cpSort.dir = -1; ord = cpSortAccounts();
+  A(ord[0].prepaid === 26 && ord[ord.length - 1].prepaid === null, '预付降序：最大在前、未知仍在最后');
+  // 5) 请求数降序（默认方向）
+  cpSort = { key: 'requests', dir: -1 }; ord = cpSortAccounts();
+  A(ord[0].requests === 260 && ord[0].id === 'a26', '请求数降序第一个应是 a26');
+  // 6) 状态升序：可用在前、禁用最后
+  cpSort = { key: 'state', dir: 1 }; ord = cpSortAccounts();
+  A(ord[0].enabled && ord[0].logged_in && !ord[0].cooling, '状态升序第一个应为可用号');
+  A(ord[ord.length - 1].id === 'a08' && ord[ord.length - 1].enabled === false, '状态升序最后应为禁用号 a08');
+  // 7) 点列头三态循环：预付 升序 → 降序 → 池内顺序 → 升序；并写 localStorage
+  cpBindSortHeaders();
+  const th = ths[1];
+  th.onclick();
+  A(cpSort.key === 'prepaid' && cpSort.dir === 1 && cpPage === 1, '第一次点击应升序');
+  A(th.attrs['data-dir'] === '1', '升序箭头 data-dir=1');
+  A(store['st2api.cpSort'] === '{"key":"prepaid","dir":1}', '排序写入 localStorage: ' + store['st2api.cpSort']);
+  th.onclick();
+  A(cpSort.key === 'prepaid' && cpSort.dir === -1 && th.attrs['data-dir'] === '-1', '第二次点击应降序');
+  th.onclick();
+  A(cpSort.key === '' && cpSort.dir === 1 && th.attrs['data-dir'] === undefined, '第三次点击回池内顺序并清箭头');
+  th.onclick();
+  A(cpSort.key === 'prepaid' && cpSort.dir === 1, '第四次点击重新升序');
+  // 8) 每页条数切换：50 → 26 条全显示、回第 1 页、落 localStorage
+  cpPage = 2; cpSort = { key: '', dir: 1 };
+  els.cpPager.sel.onchange();
+  A(cpPageSize === 50 && cpPage === 1, '每页 50 应回第 1 页');
+  A(store['st2api.cpPageSize'] === '50', '每页条数写入 localStorage');
+  renderCodePoolRows();
+  A(rowCount() === 26, '每页 50 时 26 条应全显示，实际 ' + rowCount());
+  A(els.cpPager.innerHTML.includes('第 1–26 个 / 共 26 个 · 第 1 / 1 页'), '一页时分页信息: ' + els.cpPager.innerHTML);
+  return 'ok';
+})()` + "`" + `, ctx);
+console.log('passed');`
+	cmd := exec.Command(node, "-e", script)
+	cmd.Stdin = strings.NewReader(string(appJS))
+	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "passed" {
+		t.Fatalf("账号表分页/排序失败: %v\n%s", err, out)
 	}
 }

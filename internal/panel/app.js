@@ -481,8 +481,139 @@ async function saveSchedule() {
   } catch (e) { if (e.status !== 401) toast(e.message || '调度设置失败', 'err'); }
 }
 
+/* ── 账号表排序 + 分页（纯前端：列表每次轮询全量下发，这里负责排序与分页） ─────
+   - 点列头排序：升序 → 降序 → 回到池内顺序（三态循环），表头箭头指示方向（data-dir）。
+   - 未知值（旧快照 prepaid=null）无论升降序都排最后；同值按池内顺序（稳定）。
+   - 每页 20 / 50 / 100 / 全部；页码只在本次会话内保持（数据刷新不跳页），
+     排序与每页条数存 localStorage（下次打开仍生效）。 */
+const CP_PAGE_SIZES = [20, 50, 100, 0]; // 0 = 全部
+const LS_CP_SORT = 'st2api.cpSort', LS_CP_PAGE = 'st2api.cpPageSize';
+const cpSortKeys = {
+  name:      { dir: 1,  val: a => String(a.label || a.id || '').toLowerCase() },
+  logged:    { dir: 1,  val: a => (a.logged_in ? 1 : 0) },                        // 升序：未登录在前
+  state:     { dir: 1,  val: a => (!a.enabled ? 3 : a.cooling ? 1 : !a.logged_in ? 2 : 0) }, // 可用→冷却→未登录→禁用
+  balance:   { dir: 1,  val: a => Number(a.balance) || 0 },
+  prepaid:   { dir: 1,  val: a => (a.prepaid == null ? null : Number(a.prepaid) || 0) }, // 升序 = 少→多（同调度先刷）
+  requests:  { dir: -1, val: a => Number(a.requests) || 0 },
+  last_used: { dir: -1, val: a => (a.last_used_at ? Date.parse(a.last_used_at) || 0 : 0) },
+  expires:   { dir: 1,  val: a => (a.expires_at ? Date.parse(a.expires_at) || 0 : 0) },
+};
+let cpSort = { key: '', dir: 1 }; // key 为空 = 池内顺序（默认）
+let cpPage = 1;
+let cpPageSize = 20;
+
+(function cpLoadPrefs() {
+  try {
+    const o = JSON.parse(localStorage.getItem(LS_CP_SORT) || 'null');
+    if (o && typeof o.key === 'string' && Object.prototype.hasOwnProperty.call(cpSortKeys, o.key)) {
+      cpSort = { key: o.key, dir: o.dir === -1 ? -1 : 1 };
+    }
+  } catch (e) { /* 首次使用 / 测试环境无存储 */ }
+  try {
+    const n = Number(localStorage.getItem(LS_CP_PAGE));
+    if (CP_PAGE_SIZES.indexOf(n) >= 0) cpPageSize = n;
+  } catch (e) {}
+})();
+
+// cpSortAccounts 按当前排序偏好返回排好的账号（不改原数组）。
+function cpSortAccounts() {
+  const list = ((cpData && cpData.accounts) || []).slice();
+  const def = cpSortKeys[cpSort.key];
+  if (!def) return list;
+  const dir = cpSort.dir === -1 ? -1 : 1;
+  return list
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => {
+      const va = def.val(x.a), vb = def.val(y.a);
+      const ma = va == null, mb = vb == null;
+      if (ma !== mb) return ma ? 1 : -1;          // 未知值始终排最后
+      if (!ma) {
+        const c = (typeof va === 'number' && typeof vb === 'number')
+          ? va - vb
+          : String(va).localeCompare(String(vb), 'zh-CN', { numeric: true });
+        if (c) return c * dir;
+      }
+      return x.i - y.i;                            // 同值按池内顺序（稳定）
+    })
+    .map(o => o.a);
+}
+
+// cpSyncSortHeaders 把当前排序状态同步到表头箭头（data-dir / aria-sort）。
+function cpSyncSortHeaders() {
+  const tbl = $('cpTable');
+  if (!tbl) return;
+  tbl.querySelectorAll('th[data-cpsort]').forEach(th => {
+    if (cpSort.key !== th.getAttribute('data-cpsort')) {
+      th.removeAttribute('data-dir');
+      return;
+    }
+    th.setAttribute('data-dir', cpSort.dir === -1 ? '-1' : '1');
+  });
+}
+
+// cpBindSortHeaders 绑定列头点击：同一列循环 升序 → 降序 → 池内顺序。
+function cpBindSortHeaders() {
+  const tbl = $('cpTable');
+  if (!tbl) return;
+  tbl.querySelectorAll('th[data-cpsort]').forEach(th => {
+    th.onclick = () => {
+      const key = th.getAttribute('data-cpsort');
+      const def = cpSortKeys[key];
+      if (!def) return;
+      if (cpSort.key !== key) cpSort = { key: key, dir: def.dir };
+      else if (cpSort.dir === def.dir) cpSort.dir = -cpSort.dir;
+      else cpSort = { key: '', dir: 1 };
+      cpPage = 1;
+      try { localStorage.setItem(LS_CP_SORT, JSON.stringify(cpSort)); } catch (e) {}
+      renderCodePoolRows();
+    };
+  });
+}
+
+// renderCodePager 渲染底部分页条：范围 / 总页数 / 每页条数 / 首页·上页·下页·末页。
+function renderCodePager(total, start, shown, pages) {
+  const box = $('cpPager');
+  if (!box) return;
+  if (!total) { box.innerHTML = ''; return; }
+  const opts = CP_PAGE_SIZES.map(n =>
+    `<option value="${n}"${n === cpPageSize ? ' selected' : ''}>${n === 0 ? '全部' : n + ' 条/页'}</option>`).join('');
+  const atFirst = cpPage <= 1, atLast = cpPage >= pages;
+  box.innerHTML =
+    `<span>第 ${start + 1}–${start + shown} 个 / 共 ${fmt(total)} 个 · 第 ${cpPage} / ${pages} 页</span>` +
+    `<span class="grow"></span>` +
+    `<label>每页 <select id="cpPageSize" aria-label="每页显示条数">${opts}</select></label>` +
+    `<button type="button" class="xs" data-cppage="first"${atFirst ? ' disabled' : ''}>« 首页</button>` +
+    `<button type="button" class="xs" data-cppage="prev"${atFirst ? ' disabled' : ''}>‹ 上一页</button>` +
+    `<button type="button" class="xs" data-cppage="next"${atLast ? ' disabled' : ''}>下一页 ›</button>` +
+    `<button type="button" class="xs" data-cppage="last"${atLast ? ' disabled' : ''}>末页 »</button>`;
+  box.querySelectorAll('[data-cppage]').forEach(b => {
+    b.onclick = () => {
+      const act = b.getAttribute('data-cppage');
+      if (act === 'first') cpPage = 1;
+      else if (act === 'prev') cpPage -= 1;
+      else if (act === 'next') cpPage += 1;
+      else if (act === 'last') cpPage = pages;
+      renderCodePoolRows();
+    };
+  });
+  const sel = box.querySelector('#cpPageSize');
+  if (sel) sel.onchange = () => {
+    const n = Number(sel.value);
+    cpPageSize = CP_PAGE_SIZES.indexOf(n) >= 0 ? n : 20;
+    cpPage = 1;
+    try { localStorage.setItem(LS_CP_PAGE, String(cpPageSize)); } catch (e) {}
+    renderCodePoolRows();
+  };
+}
+
 function renderCodePoolRows() {
-  const rows = (cpData && cpData.accounts) || [];
+  const all = cpSortAccounts();
+  const size = cpPageSize > 0 ? cpPageSize : Math.max(all.length, 1);
+  const pages = Math.max(1, Math.ceil(all.length / size));
+  if (cpPage > pages) cpPage = pages;
+  if (cpPage < 1) cpPage = 1;
+  const start = (cpPage - 1) * size;
+  const rows = all.slice(start, start + size);
   $('cpRows').innerHTML = rows.map(a => {
     const cls = !a.enabled ? 'off' : (a.cooling ? 'cool' : '');
     return `<tr class="${cls}">
@@ -512,6 +643,8 @@ function renderCodePoolRows() {
   $('cpRows').querySelectorAll('[data-cpact]').forEach(b => {
     b.onclick = () => codePoolAction(b.dataset.cpact, b.dataset.id, b.dataset.on === '1');
   });
+  renderCodePager(all.length, start, rows.length, pages);
+  cpSyncSortHeaders();
 }
 
 // quotaCell 额度列只展示「可用余额（含信控）」：Token Plan 的 credits（REWARD 2400/2400 等）
@@ -1097,6 +1230,7 @@ function bind() {
   });
   $('cpNew').onclick = openAddCodeAccount;
   $('cpUsage').onclick = refreshCodeUsage;
+  cpBindSortHeaders();
   document.addEventListener('visibilitychange', codePoolVisibility);
   $('cpQuotaSync').onclick = openQuotaSync;
   $('cpMode').onchange = saveSchedule;

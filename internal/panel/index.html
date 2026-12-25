@@ -159,6 +159,17 @@ table.acc .c-acts { width: 1px; white-space: nowrap; }
 .who .nm { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
 .who .id { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acts { display: flex; gap: 5px; justify-content: flex-end; white-space: nowrap; }
+/* 账号表：可排序表头（点列头三态循环：升序 → 降序 → 池内顺序）+ 底部分页条 */
+table.acc th[data-cpsort] { cursor: pointer; user-select: none; }
+table.acc th[data-cpsort]:hover { color: var(--ink); }
+table.acc th[data-cpsort]::after { content: ' ↕'; opacity: .35; font-size: 10px; font-weight: 400; }
+table.acc th[data-cpsort][data-dir="1"] { color: var(--ink); }
+table.acc th[data-cpsort][data-dir="1"]::after { content: ' ▲'; opacity: .9; }
+table.acc th[data-cpsort][data-dir="-1"] { color: var(--ink); }
+table.acc th[data-cpsort][data-dir="-1"]::after { content: ' ▼'; opacity: .9; }
+.acc-pager { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 9px 14px; border-top: 1px solid var(--line-soft); font-size: 12px; color: var(--ink-3); }
+.acc-pager select { width: auto; padding: 3px 6px; font-size: 12px; }
+.acc-pager button[disabled] { opacity: .4; cursor: default; }
 .acts button { padding: 3.5px 8px; font-size: 12.5px; flex: none; }
 .tag { display: inline-flex; align-items: center; gap: 5px; padding: 1px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500; white-space: nowrap; }
 .tag.ok { background: var(--ok-soft); color: var(--ok); }
@@ -339,18 +350,24 @@ table.acc.err-pairs td { vertical-align: top; }
           <button class="xs primary" id="cpNew">添加账号</button>
         </header>
         <div class="tbl-wrap">
-          <table class="acc">
+          <table class="acc" id="cpTable">
             <thead><tr>
               <th class="mark" aria-label="状态"></th>
-              <th>名称</th><th>已登录</th><th>租约</th><th>状态</th>
-              <th title="快照（点「补额度」刷新）：可用余额 = 充值 + 赠送 + 信控 − 欠费。信控不能用于 Code 通道，能刷的看右侧「预付余额」">额度</th>
-              <th title="预付余额 = 充值余额 + 赠送余额（可用余额扣掉信控）。租约准入只看这一项：0 则取 SAT 恒 402">预付余额</th>
+              <th data-cpsort="name" title="点击排序：名称（升序 → 降序 → 池内顺序）">名称</th>
+              <th data-cpsort="logged" title="点击排序：已登录（未登录优先）">已登录</th>
+              <th>租约</th>
+              <th data-cpsort="state" title="点击排序：状态（可用 → 冷却 → 未登录 → 禁用）">状态</th>
+              <th data-cpsort="balance" title="快照（点「补额度」刷新）：可用余额 = 充值 + 赠送 + 信控 − 欠费。信控不能用于 Code 通道，能刷的看右侧「预付余额」。点击按余额排序">额度</th>
+              <th data-cpsort="prepaid" title="预付余额 = 充值余额 + 赠送余额（可用余额扣掉信控）。租约准入只看这一项：0 则取 SAT 恒 402。点击排序（少 → 多，同调度「先刷」顺序；未知排最后）">预付余额</th>
               <th title="code 凭证 /me 的调用次数限额（非 token / 非金额），不决定能否取 SAT">用量(今日/本月)</th>
-              <th title="取 SAT 成功 / 失败的累计次数（随索引落盘，重启保留；成功计数最多延迟 30 秒落盘）">请求 / 错误</th><th>最近使用</th><th>到期</th><th class="c-acts">操作</th>
+              <th data-cpsort="requests" title="取 SAT 成功 / 失败的累计次数（随索引落盘，重启保留；成功计数最多延迟 30 秒落盘）。点击按请求数排序（大 → 小）">请求 / 错误</th>
+              <th data-cpsort="last_used" title="点击排序：最近使用时间（新 → 旧）">最近使用</th>
+              <th data-cpsort="expires" title="点击排序：凭证到期时间（近 → 远）">到期</th><th class="c-acts">操作</th>
             </tr></thead>
             <tbody id="cpRows"></tbody>
           </table>
         </div>
+        <div class="acc-pager" id="cpPager"></div>
       </div>
       <div class="box">
         <header><h3>最近动态 <span class="hint">选号和成功各显示最近一次 · 换号 / 失败冷却 / 保活 / 启停 · 时间倒序</span></h3><div class="grow"></div><span class="note" id="cpLogNote"></span></header>
